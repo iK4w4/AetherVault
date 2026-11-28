@@ -4,6 +4,13 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     runs-on: windows-latest
@@ -14,17 +21,60 @@ jobs:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - name: Install frontend dependencies
         run: npm ci
       - name: Type-check frontend
         run: npx tsc --noEmit
+      - name: Frontend tests
+        run: npm test
       - name: Build frontend
         run: npm run build
-      - name: Rust tests
+      - name: npm audit
+        run: npm audit --audit-level=high
+      # NOTE: no `cargo fmt --check` step — the codebase is not
+      # rustfmt-clean today (56 pre-existing diffs), so the check
+      # would fail on unrelated code until a dedicated formatting
+      # pass lands.
+      - name: Rust clippy
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Rust tests (release profile, as shipped)
+        working-directory: src-tauri
+        run: cargo test --locked --release
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit
       - name: Rust audit
         working-directory: src-tauri
         run: cargo audit
+      # All 6 version spots must agree: package.json, package-lock.json,
+      # src-tauri/Cargo.toml, src-tauri/Cargo.lock, src-tauri/tauri.conf.json,
+      # and the doc-header lines in src-tauri/src/lib.rs + src-tauri/src/tray.rs.
+      - name: Version pins agree (all 6 spots)
+        shell: pwsh
+        run: |
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $lockJson = Get-Content package-lock.json -Raw | ConvertFrom-Json
+          $lock = $lockJson.packages.PSObject.Properties[""].Value.version
+          $conf = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $cargoLockRaw = Get-Content src-tauri/Cargo.lock -Raw
+          $cargoLock = [regex]::Match($cargoLockRaw, '(?ms)name = "aethervault"\s+version = "(.+?)"').Groups[1].Value
+          $libHeader = Get-Content src-tauri/src/lib.rs -TotalCount 1
+          $trayHeader = Get-Content src-tauri/src/tray.rs -TotalCount 1
+          $bad = @()
+          if ($lock -ne $pkg) { $bad += "package-lock.json=$lock" }
+          if ($conf -ne $pkg) { $bad += "tauri.conf.json=$conf" }
+          if ($cargo -ne $pkg) { $bad += "Cargo.toml=$cargo" }
+          if ($cargoLock -ne $pkg) { $bad += "Cargo.lock=$cargoLock" }
+          if ($libHeader -notmatch [regex]::Escape("AetherVault $pkg")) { $bad += "lib.rs header: $libHeader" }
+          if ($trayHeader -notmatch [regex]::Escape("AetherVault $pkg")) { $bad += "tray.rs header: $trayHeader" }
+          if ($bad.Count -gt 0) {
+            Write-Error "Version mismatch vs package.json=$pkg -> $($bad -join '; ')"
+            exit 1
+          }
+          Write-Host "Versions agree in all 6 spots: $pkg"
