@@ -13,7 +13,7 @@
   <a href="https://github.com/iK4w4/AetherVault/releases/latest"><img src="https://img.shields.io/github/v/release/iK4w4/AetherVault" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Tauri_2_·_Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~10.6_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~10.8_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -50,17 +50,17 @@ and run it. One file, no installer, no admin rights.
 
 | | |
 |---|---|
-| **Encryption** | Argon2id (64 MiB, 3 rounds) + XChaCha20-Poly1305, fresh nonce on every write |
+| **Encryption** | Argon2id (64 MiB, 3 rounds) + XChaCha20-Poly1305, fresh nonce on every write; the vault header is authenticated, so a tampered or damaged file is reported as damaged — not as a wrong password |
 | **Unlock protection** | Failed attempts are counted — 5 failures trigger a lockout that grows each time |
-| **TOTP codes** | Authenticator codes (6, 7, or 8 digits), computed in Rust |
-| **Generator** | Random passwords and passphrases, made fully offline |
-| **Health audit** | Finds weak, reused, and duplicate passwords, insecure http:// sites, and missing 2FA across the vault |
+| **TOTP codes** | Authenticator codes (6, 7, or 8 digits) and Steam Guard codes, computed in Rust |
+| **Generator** | Random passwords and passphrases (from the full 7,776-word EFF list), made fully offline |
+| **Health audit** | Finds weak, reused, and duplicate passwords, insecure http:// sites, and missing 2FA across the vault; findings can be muted per entry |
 | **Clipboard** | Copied entry secrets clear themselves after a delay you set. The master password and recovery key are copied as persistent copies instead (no auto-clear, kept out of cloud sync) so you can paste them where you need them — clear them from Windows clipboard history (Win+V) when done |
 | **Imports** | Bitwarden (incl. encrypted exports), 1Password, Proton, LastPass, KeePassXC, Chrome, Firefox, Safari / Apple Passwords, Dashlane, and generic CSV |
 | **Backups** | Encrypted backup export and import (`.aevbackup`), plus a recovery key |
 | **Appearance** | 16 color palettes, each in light and dark, plus interface zoom (80–150%) |
 | **System tray** | Hide to tray, lock, and quit from the tray menu |
-| **Portable** | One exe — atomic saves with a backup copy protect against interrupted writes |
+| **Portable** | One exe — atomic saves with a backup copy protect against interrupted writes, and if the main vault file is lost, the app can open the backup copy instead |
 
 The interface is neumorphic and fully custom: no browser chrome,
 custom right-click menu, switches, sliders, and dropdowns.
