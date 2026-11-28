@@ -58,6 +58,7 @@ and run it. One file, no installer, no admin rights.
 | **Clipboard** | Copied entry secrets clear themselves after a delay you set. The master password and recovery key are copied as persistent copies instead (no auto-clear, kept out of cloud sync) so you can paste them where you need them — clear them from Windows clipboard history (Win+V) when done |
 | **Imports** | Bitwarden (incl. encrypted exports), 1Password, Proton, LastPass, KeePassXC, Chrome, Firefox, Safari / Apple Passwords, Dashlane, and generic CSV |
 | **Backups** | Encrypted backup export and import (`.aevbackup`), plus a recovery key |
+| **Appearance** | 16 color palettes, each in light and dark, plus interface zoom (80–150%) |
 | **System tray** | Hide to tray, lock, and quit from the tray menu |
 | **Portable** | One exe — atomic saves with a backup copy protect against interrupted writes |
 
@@ -89,7 +90,7 @@ verifying a download.
 
 ## Build from source
 
-You need Node.js 20+, Rust (stable), and the MSVC build tools —
+You need Node.js 22+, Rust (stable), and the MSVC build tools —
 or cross-build from Linux with cargo-xwin (see [BUILD.txt](BUILD.txt)).
 
 ```sh

@@ -3,7 +3,7 @@ How to build AetherVault
 
 Prerequisites
 -------------
-- Node.js 20+ and npm
+- Node.js 22+ and npm
 - Rust (stable, via rustup)
 - Windows: the MSVC build tools (or Visual Studio with the
   "Desktop development with C++" workload)
