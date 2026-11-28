@@ -1,4 +1,4 @@
-//! Real Windows system-tray support for AetherVault 1.0.13.
+//! Real Windows system-tray support for AetherVault 1.1.0.
 //!
 //! The tray icon is built once (lazily, on the first "Hide to Tray") and
 //! kept in managed state. Hiding shows the icon and hides the window;
@@ -30,16 +30,27 @@ fn tray_icon(app: &AppHandle) -> Image<'_> {
         .expect("bundled tray icon is a valid image")
 }
 
-fn restore(app: &AppHandle) {
+pub(crate) fn restore(app: &AppHandle) {
+    // Show the window FIRST and hide the tray icon only once
+    // the window is confirmed to exist: hiding the icon first
+    // left the app unreachable (no window, no icon) if the
+    // window lookup failed. (The hide path already runs in the
+    // safe order: icon visible before the window hides.)
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
     let state = app.state::<TrayState>();
-    if let Ok(guard) = state.0.lock() {
+    // Bind the lock result first: an `if let` scrutinee
+    // temporary would outlive `state` under the current
+    // compiler's temporary-lifetime rules (E0597).
+    let locked = state.0.lock();
+    if let Ok(guard) = locked {
         if let Some(tray) = guard.as_ref() {
             let _ = tray.set_visible(false);
         }
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.set_focus();
     }
 }
 
@@ -72,10 +83,26 @@ pub fn hide_window_to_tray(app: &AppHandle) -> Result<(), String> {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => restore(app),
                     "lock" => {
+                        // Lock in Rust FIRST — dropping the
+                        // session must not depend on the webview
+                        // being alive to hear the event (the same
+                        // rule the auto-lock watchdog follows).
+                        // The emit then lets the UI catch up.
+                        let state = app.state::<crate::AppState>();
+                        crate::commands::lock_now(&state);
+                        crate::log::line("vault locked (tray)");
                         let _ = app.emit(EVENT_TRAY_LOCK, ());
                         restore(app);
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        // app.exit() skips the window's
+                        // CloseRequested handler, which is where
+                        // the exit-time clipboard sweep lives —
+                        // sweep here or a copied secret can
+                        // outlive the app past its TTL.
+                        crate::vault::clipboard::clear_tracked_secret();
+                        app.exit(0)
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {

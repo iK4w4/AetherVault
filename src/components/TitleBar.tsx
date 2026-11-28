@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Maximize2, Minus, Minimize2, ShieldCheck, X } from 'lucide-react';
+import { Copy, Maximize2, Minus, ShieldCheck, X } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 /** Current Tauri window, or null outside the desktop app (browser preview). */
@@ -25,16 +25,22 @@ export const TitleBar: React.FC = () => {
     const win = appWindow();
     if (!win) return;
     let unlisten: (() => void) | undefined;
+    let disposed = false;
     win.isMaximized().then(setMaximized).catch(() => undefined);
     win
       .onResized(() => {
         win.isMaximized().then(setMaximized).catch(() => undefined);
       })
       .then((fn) => {
-        unlisten = fn;
+        // Unmounted before the registration resolved: call
+        // the unlisten immediately instead of leaking the
+        // listener for the app's lifetime.
+        if (disposed) fn();
+        else unlisten = fn;
       })
       .catch(() => undefined);
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
@@ -75,7 +81,7 @@ export const TitleBar: React.FC = () => {
           data-tip-pos="below"
           className="w-11 flex items-center justify-center text-[var(--neu-text-muted)] hover:text-[var(--neu-text)] hover:bg-black/[0.04] dark:hover:bg-white/10 transition-colors"
         >
-          {maximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          {maximized ? <Copy className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
         </button>
         <button
           type="button"

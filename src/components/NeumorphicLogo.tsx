@@ -9,7 +9,7 @@ export const NeumorphicLogo: React.FC<NeumorphicLogoProps> = ({ size = 'md' }) =
     size === 'lg'
       ? 'w-16 h-16 rounded-[20px]'
       : size === 'sm'
-      ? 'w-9 h-9 rounded-[12px]'
+      ? 'w-9 h-9 rounded-[14px]'
       : 'w-12 h-12 rounded-[16px]';
 
   return (

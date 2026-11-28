@@ -11,13 +11,16 @@
 //!   `clear_tracked_secret`. The reaper clears only if the
 //!   clipboard still holds exactly that secret, so a
 //!   clipboard that now holds something else is never wiped.
-//! * Persistent copies (`copy_persistent`): the master
-//!   password and the recovery key ONLY. No reaper, no
+//! * Persistent copies (`copy_persistent`): the recovery
+//!   key ONLY (the command layer enforces this — the text
+//!   must parse as a recovery key). No reaper, no
 //!   tracking, no lock/exit sweep — and written WITHOUT the
 //!   history/cloud exclusion, so they stay in Windows
 //!   clipboard history until something else is copied.
 //!   They can still be cleared deliberately via the
-//!   unconditional `clear_clipboard` command.
+//!   `clear_clipboard` command (session-gated at the command
+//!   layer; unconditional here, for the live session's
+//!   explicit "Clear now" action).
 //!
 //! The reaper thread dies with the process, so the last
 //! copied clearable secret is also tracked in `LAST_SECRET`:
@@ -29,6 +32,11 @@
 //! them.
 //!
 //! The comparison buffer is zeroized after the check.
+//!
+//! Ownership checks use the Windows clipboard sequence number
+//! first (unchanged sequence ⇒ the clipboard provably still
+//! holds our copy, no content read needed) and fall back to
+//! the constant-time text comparison elsewhere.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -119,14 +127,97 @@ fn clip_set_no_cloud(text: &str) -> Result<()> {
     }
 }
 
-fn clip_get() -> Option<String> {
+/// Read the clipboard text into a Zeroizing buffer: comparison
+/// copies of a secret must not linger in freed heap after the
+/// check (previously `clip_get` returned a plain String that
+/// callers dropped un-wiped).
+fn clip_get() -> Option<Zeroizing<String>> {
     #[cfg(test)]
     {
-        TEST_CLIPBOARD.lock().unwrap().clone()
+        TEST_CLIPBOARD.lock().unwrap().clone().map(Zeroizing::new)
     }
     #[cfg(not(test))]
     {
-        arboard::Clipboard::new().ok()?.get_text().ok()
+        arboard::Clipboard::new()
+            .ok()?
+            .get_text()
+            .ok()
+            .map(Zeroizing::new)
+    }
+}
+
+/// The OS clipboard sequence number (Windows): it increments on
+/// EVERY clipboard change, so "sequence unchanged since our
+/// copy" proves the clipboard still holds exactly what we put
+/// there — without reading (and copying) the content at all.
+/// `None` where unsupported or in tests; callers fall back to
+/// the constant-time text comparison.
+#[cfg(not(test))]
+fn clipboard_sequence() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        let seq = unsafe {
+            windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+        };
+        if seq == 0 {
+            None
+        } else {
+            Some(seq)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+fn clipboard_sequence() -> Option<u32> {
+    None
+}
+
+/// Sequence number captured right after the last clearable
+/// copy. Persistent copies reset it (their content is not ours
+/// to sweep).
+static LAST_SEQ: Mutex<Option<u32>> = Mutex::new(None);
+
+fn record_sequence() {
+    if let Ok(mut seq) = LAST_SEQ.lock() {
+        *seq = clipboard_sequence();
+    }
+}
+
+fn drop_sequence() {
+    if let Ok(mut seq) = LAST_SEQ.lock() {
+        *seq = None;
+    }
+}
+
+/// Does the clipboard still hold the secret? Tri-state because
+/// a failed read must not be read as "gone" by the lock sweep
+/// (it keeps tracking and retries next time).
+enum Holds {
+    Yes,
+    No,
+    Unknown,
+}
+
+fn clipboard_holds_state(expected: &[u8]) -> Holds {
+    let recorded = LAST_SEQ.lock().ok().and_then(|s| *s);
+    if let (Some(recorded), Some(current)) = (recorded, clipboard_sequence()) {
+        if recorded == current {
+            return Holds::Yes;
+        }
+    }
+    match clip_get() {
+        Some(current) => {
+            if clipboard_eq(current.as_bytes(), expected) {
+                Holds::Yes
+            } else {
+                Holds::No
+            }
+        }
+        None => Holds::Unknown,
     }
 }
 
@@ -186,30 +277,56 @@ fn set_text_no_cloud(cb: &mut arboard::Clipboard, text: &str) -> Result<()> {
 }
 
 /// Read the current clipboard text — backs the context menu's
-/// Paste action. Reads only; never tracks, never clears.
+/// Paste action. Reads only; never tracks, never clears. The
+/// one deliberate plain-String copy: the user asked to paste
+/// this text into a field.
 pub fn read_clipboard_text() -> Result<String> {
-    clip_get().ok_or_else(|| VaultError::Clipboard("Clipboard is empty or unavailable".to_string()))
+    clip_get()
+        .map(|z| (*z).clone())
+        .ok_or_else(|| VaultError::Clipboard("Clipboard is empty or unavailable".to_string()))
 }
 
 /// Clearable secret: TTL reaper + lock/exit tracking (see the
 /// module docs). The TTL is unchanged (settings
 /// `clipboard_clear_seconds`, default 20 s).
 pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
-    // Bump the generation BEFORE touching the clipboard,
-    // so an older reaper firing mid-copy sees a stale
-    // generation and stands down instead of wiping the secret
-    // being copied (the A, B, A case).
+    // Write FIRST, and touch the generation counter and the
+    // tracking only after the write lands:
+    //
+    // * A failed write must leave the PREVIOUS secret's reaper
+    //   armed and its tracking intact. The old order bumped
+    //   the generation before writing, so one failed copy
+    //   silently disarmed the previous copy's TTL clear.
+    // * The tracking update happens under the LAST_SECRET lock
+    //   held across the write, so a lock/exit sweep cannot slip
+    //   into the gap between "clipboard written" and "tracking
+    //   updated" and miss the new secret (the sweep clones the
+    //   tracked value under the same lock; it now waits for the
+    //   copy to finish, then sweeps the new secret).
+    {
+        let mut last = LAST_SECRET.lock().unwrap_or_else(|e| e.into_inner());
+        clip_set_excluding(secret)?;
+        // Known residual race, accepted: the sequence snapshot
+        // necessarily happens after the write (the number only
+        // exists once the write lands), so a foreign write
+        // inside that sub-millisecond gap would be vouched for
+        // by the sequence fast path in clipboard_holds_state.
+        // The window can't be closed from this side of the
+        // Win32 API, and the alternative (always reading the
+        // clipboard back on every sweep) reintroduces the
+        // multi-second clipboard stalls the fast path exists
+        // to avoid.
+        record_sequence();
+        *last = Some(Zeroizing::new(secret.to_string()));
+    }
+    // Bump the generation AFTER the write. An older reaper
+    // firing in the gap is still safe: it finds the clipboard
+    // holding a value that is not its own secret and stands
+    // down without clearing anything.
     let gen = LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    // The reaper is spawned BEFORE the clipboard is
-    // written: spawning after the write (with `?`) would leave
-    // the secret on the clipboard with no TTL clear if the
-    // spawn failed. Spawning early is safe: the thread sleeps
-    // the whole TTL before it reads anything, and it only
-    // clears if the clipboard still holds exactly this secret
-    // — a failed write is a no-op for it.
     if !clear_after.is_zero() {
         let expected = Zeroizing::new(secret.to_string());
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("aethervault-clipboard-reaper".to_string())
             .spawn(move || {
                 std::thread::sleep(clear_after);
@@ -219,10 +336,8 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
                 if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
                     return;
                 }
-                if let Some(current) = clip_get() {
-                    if clipboard_eq(current.as_bytes(), expected.as_bytes()) {
-                        clip_clear();
-                    }
+                if matches!(clipboard_holds_state(expected.as_bytes()), Holds::Yes) {
+                    clip_clear();
                 }
                 // The TTL fired; the tracked-secret duty moves on.
                 if let Ok(mut last) = LAST_SECRET.lock() {
@@ -235,19 +350,22 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
                     }
                 }
                 // `expected` zeroizes on drop.
-            })
-            .map_err(|e| VaultError::Clipboard(e.to_string()))?;
-    }
-    clip_set_excluding(secret)?;
-
-    if let Ok(mut last) = LAST_SECRET.lock() {
-        *last = Some(Zeroizing::new(secret.to_string()));
+            });
+        // A spawn failure no longer fails the copy (the write
+        // already landed): the secret stays tracked in
+        // LAST_SECRET, so the lock/exit sweep still clears it —
+        // only the TTL auto-clear is degraded, and the log
+        // says so.
+        if let Err(e) = spawned {
+            crate::log::line(&format!("clipboard reaper failed to start: {e}"));
+        }
     }
 
     Ok(())
 }
 
-/// Persistent copy — master password and recovery key ONLY.
+/// Persistent copy — recovery key ONLY (enforced by the
+/// `copy_persistent` command, which rejects any other text).
 /// No reaper, no tracking, no lock/exit sweep, and written
 /// WITHOUT the history exclusion so the copy stays in
 /// Windows clipboard history until something else is copied.
@@ -255,12 +373,15 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
 /// recovery key must not leave the machine via the user's
 /// Microsoft account. Never call this for entry data.
 pub fn copy_persistent(secret: &str) -> Result<()> {
-    // Bump the generation so any pending clearable-secret reaper
-    // stands down, and drop tracking: this copy replaces the
-    // clipboard content, so the lock/exit sweep finds nothing of
-    // the previous secret to remove.
-    LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // Write first, then bump the generation so any pending
+    // clearable-secret reaper stands down, and drop tracking:
+    // this copy replaces the clipboard content, so the
+    // lock/exit sweep finds nothing of the previous secret to
+    // remove. (Write-first, like copy_secret: a failed write
+    // must not disarm the previous secret's reaper.)
     clip_set_no_cloud(secret)?;
+    LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    drop_sequence();
     if let Ok(mut last) = LAST_SECRET.lock() {
         *last = None;
     }
@@ -273,6 +394,7 @@ pub fn copy_persistent(secret: &str) -> Result<()> {
 /// "Clear now" action — it clears persistent copies too.
 pub fn clear_clipboard() {
     LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    drop_sequence();
     if let Ok(mut last) = LAST_SECRET.lock() {
         *last = None;
     }
@@ -304,18 +426,18 @@ pub fn clear_tracked_secret() {
     let Some(tracked) = tracked else {
         return;
     };
-    // Read the clipboard and clear it iff it still holds the secret.
-    // `None` = the read (or the clear) failed: keep tracking.
-    let outcome: Option<bool> = (|| {
-        let current = clip_get()?;
-        if clipboard_eq(current.as_bytes(), tracked.as_bytes()) {
+    // Clear the clipboard iff it still holds the secret. The
+    // sequence fast path answers without reading the content;
+    // the text comparison is the fallback. `None` = the state
+    // could not be determined (read failed): keep tracking.
+    let outcome: Option<bool> = match clipboard_holds_state(tracked.as_bytes()) {
+        Holds::Yes => {
             clip_clear();
             Some(true)
-        } else {
-            // Secret is no longer on the clipboard; nothing to clear.
-            Some(false)
         }
-    })();
+        Holds::No => Some(false),
+        Holds::Unknown => None,
+    };
     if outcome.is_some() {
         if let Ok(mut last) = LAST_SECRET.lock() {
             // Compare-and-take: a newer secret copied while this

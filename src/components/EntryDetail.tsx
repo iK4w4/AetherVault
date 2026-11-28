@@ -27,6 +27,12 @@ import { TotpWidget } from './TotpWidget';
 interface EntryDetailProps {
   entry: VaultEntry | null;
   onCopy: (value: string, label: string) => void;
+  /** Copy a field straight from the backend session cache by
+   * field spec (see the Rust allowlist): the secret never
+   * passes through this component for the copy. */
+  onCopyField?: (field: string, label: string) => void;
+  /** Fetch a field's value from the backend at reveal time. */
+  onRevealField?: (field: string) => Promise<string>;
   onToggleFavorite: (entry: VaultEntry) => void;
   onEdit: (entry: VaultEntry) => void;
   onMoveToTrash: (entry: VaultEntry) => void;
@@ -40,6 +46,8 @@ interface EntryDetailProps {
 export const EntryDetail: React.FC<EntryDetailProps> = ({
   entry,
   onCopy,
+  onCopyField,
+  onRevealField,
   onToggleFavorite,
   onEdit,
   onMoveToTrash,
@@ -58,8 +66,42 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  // Values fetched from the backend at reveal time, by field
+  // spec. The detail view's own copy of the payload still
+  // exists (phase 1), but a revealed secret on screen came
+  // from the backend on demand, and copies by field spec never
+  // pass the value through here at all.
+  const [fetchedReveals, setFetchedReveals] = useState<Record<string, string>>({});
 
-  // Reset all reveal toggles when switching to another entry to avoid leaking secrets
+  // The entry this view is currently showing, in a ref: a
+  // reveal fetch that resolves after the user switched
+  // entries must NOT merge the old entry's secret into the
+  // new entry's map — the rows prefer fetchedReveals over
+  // local values for shared specs like 'password', so a late
+  // result would display (and reveal) entry A's password on
+  // entry B.
+  const currentEntryIdRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    currentEntryIdRef.current = entry?.id;
+  }, [entry?.id]);
+
+  const ensureRevealed = (fieldSpec: string) => {
+    if (!onRevealField || fetchedReveals[fieldSpec] !== undefined) return;
+    const forEntryId = entry?.id;
+    void onRevealField(fieldSpec)
+      .then((value) => {
+        if (currentEntryIdRef.current !== forEntryId) return;
+        setFetchedReveals((p) => ({ ...p, [fieldSpec]: value }));
+      })
+      .catch(() => undefined);
+  };
+
+  // Reset all reveal toggles when switching to another entry
+  // to avoid leaking secrets — AND when the same entry is
+  // edited: the fetched reveals are snapshots, so after a
+  // save they would otherwise keep showing (and copying) the
+  // OLD password as if it were current. updatedAt changes on
+  // every save; the history length catches history restores.
   useEffect(() => {
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     setRevealPassword(false);
@@ -70,7 +112,8 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
     setRevealedHistoryIndices({});
     setCopiedField(null);
     setShowHistory(false);
-  }, [entry?.id]);
+    setFetchedReveals({});
+  }, [entry?.id, entry?.updatedAt, entry?.passwordHistory?.length]);
 
   useEffect(() => {
     return () => {
@@ -94,14 +137,29 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
     );
   }
 
-  const triggerCopy = (value: string, fieldKey: string, label: string) => {
-    if (!value) return;
-    onCopy(value, label);
+  const markCopied = (fieldKey: string) => {
     setCopiedField(fieldKey);
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => {
       setCopiedField((prev) => (prev === fieldKey ? null : prev));
     }, 1600);
+  };
+
+  const triggerCopy = (value: string, fieldKey: string, label: string) => {
+    if (!value) return;
+    onCopy(value, label);
+    markCopied(fieldKey);
+  };
+
+  /** Copy by field spec through the backend; falls back to the
+   * value path when no field handler is wired. */
+  const triggerCopyField = (fieldSpec: string, fieldKey: string, label: string, fallbackValue: string) => {
+    if (onCopyField) {
+      onCopyField(fieldSpec, label);
+      markCopied(fieldKey);
+    } else {
+      triggerCopy(fallbackValue, fieldKey, label);
+    }
   };
 
   const categoryIcon = () => {
@@ -121,7 +179,12 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
     if (!url) return undefined;
     const trimmed = url.trim();
     if (!trimmed) return undefined;
-    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    // A scheme is only a scheme when it has no dot before the
+    // colon: "example.com:8080/path" is a host with a port,
+    // not the "example.com" scheme, and must still get its
+    // Open button.
+    const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):/i);
+    if (schemeMatch && !schemeMatch[1].includes('.')) {
       return /^https?:\/\//i.test(trimmed) ? trimmed : undefined;
     }
     return `https://${trimmed}`;
@@ -140,13 +203,19 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
       revealed?: boolean;
       onToggleReveal?: () => void;
       externalUrl?: string;
+      /** Backend field spec for copy-by-id and reveal-by-id. */
+      fieldSpec?: string;
     }
   ) => {
     if (!value) return null;
     const isMasked = options?.masked && !options?.revealed;
+    const shownValue =
+      !isMasked && options?.fieldSpec
+        ? fetchedReveals[options.fieldSpec] ?? value
+        : value;
     const displayValue = isMasked
       ? options?.maskedDisplay || '•'.repeat(Math.min(Math.max(value.length, 8), 18))
-      : value;
+      : shownValue;
 
     return (
       <div
@@ -172,7 +241,7 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
               type="button"
               onClick={options.onToggleReveal}
               aria-label={options.revealed ? `Hide ${label}` : `Show ${label}`}
-              className="neu-btn w-9 h-9 rounded-[11px] flex items-center justify-center text-[var(--neu-text-muted)]"
+              className="neu-btn w-9 h-9 rounded-[14px] flex items-center justify-center text-[var(--neu-text-muted)]"
             >
               {options.revealed ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
@@ -186,16 +255,20 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
                 )
               }
               aria-label={`Open ${label}`}
-              className="neu-btn w-9 h-9 rounded-[11px] flex items-center justify-center text-[var(--neu-text-muted)]"
+              className="neu-btn w-9 h-9 rounded-[14px] flex items-center justify-center text-[var(--neu-text-muted)]"
             >
               <ExternalLink className="w-4 h-4" />
             </button>
           )}
           <button
             type="button"
-            onClick={() => triggerCopy(value, fieldKey, label)}
+            onClick={() =>
+              options?.fieldSpec
+                ? triggerCopyField(options.fieldSpec, fieldKey, label, value)
+                : triggerCopy(value, fieldKey, label)
+            }
             aria-label={`Copy ${label}`}
-            className="neu-btn px-3 h-9 rounded-[11px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            className="neu-btn px-3 h-9 rounded-[14px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             {copiedField === fieldKey ? (
               <>
@@ -215,14 +288,14 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
   };
 
   return (
-    <div className="flex-1 h-full neu-raised rounded-[22px] p-5 lg:p-8 overflow-y-auto flex flex-col gap-6">
+    <div className="flex-1 h-full neu-raised rounded-[22px] p-6 lg:p-8 overflow-y-auto flex flex-col gap-6">
       {/* Compact back button on mobile/tablet */}
       {onBackToList && (
         <div className="lg:hidden">
           <button
             type="button"
             onClick={onBackToList}
-            className="neu-btn px-3.5 py-2 rounded-[12px] text-xs font-semibold inline-flex items-center gap-1.5"
+            className="neu-btn px-3.5 py-2 rounded-[14px] text-xs font-semibold inline-flex items-center gap-1.5"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Back to list</span>
@@ -260,7 +333,7 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
               <button
                 type="button"
                 onClick={() => onRestoreFromTrash(entry)}
-                className="neu-btn px-4 py-2.5 rounded-[13px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="neu-btn px-4 h-10 rounded-[14px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <RotateCcw className="w-3.5 h-3.5 text-[var(--neu-accent)]" />
                 <span>Restore</span>
@@ -268,7 +341,7 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
               <button
                 type="button"
                 onClick={() => onDeleteForever(entry)}
-                className="neu-btn px-4 py-2.5 rounded-[13px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="neu-btn px-4 h-10 rounded-[14px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 style={{ color: 'var(--neu-danger)' }}
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -281,7 +354,7 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
                 type="button"
                 onClick={() => onToggleFavorite(entry)}
                 aria-label={entry.favorite ? 'Remove from favorites' : 'Add to favorites'}
-                className={`neu-btn w-10 h-10 rounded-[13px] flex items-center justify-center ${
+                className={`neu-btn w-10 h-10 rounded-[14px] flex items-center justify-center ${
                   entry.favorite ? 'neu-btn-pressed' : ''
                 }`}
               >
@@ -296,7 +369,7 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
               <button
                 type="button"
                 onClick={() => onEdit(entry)}
-                className="neu-btn px-4 h-10 rounded-[13px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="neu-btn px-4 h-10 rounded-[14px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Edit3 className="w-3.5 h-3.5 text-[var(--neu-accent)]" />
                 <span>Edit</span>
@@ -305,7 +378,7 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
                 type="button"
                 onClick={() => onMoveToTrash(entry)}
                 aria-label="Move to Trash"
-                className="neu-btn w-10 h-10 rounded-[13px] flex items-center justify-center text-[var(--neu-text-muted)] hover:text-[var(--neu-danger)]"
+                className="neu-btn w-10 h-10 rounded-[14px] flex items-center justify-center text-[var(--neu-text-muted)] hover:text-[var(--neu-danger)]"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -318,35 +391,45 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
       <div className="space-y-3.5">
         {entry.category === 'login' && (
           <>
-            {renderCopyRow('Username / Email', entry.username, 'username')}
+            {renderCopyRow('Username / Email', entry.username, 'username', {
+              fieldSpec: 'username',
+            })}
             {entry.password && (
               <div className="space-y-2.5">
                 {renderCopyRow('Password', entry.password, 'password', {
                   mono: true,
                   masked: true,
                   revealed: revealPassword,
-                  onToggleReveal: () => setRevealPassword((v) => !v),
+                  fieldSpec: 'password',
+                  onToggleReveal: () => {
+                    if (!revealPassword) ensureRevealed('password');
+                    setRevealPassword((v) => !v);
+                  },
                 })}
                 <div className="px-1">
-                  <StrengthMeter password={entry.password} />
+                  <StrengthMeter password={entry.password} userInputs={[entry.title, entry.username || '']} />
                 </div>
               </div>
             )}
             {entry.totpSecret && (
               <TotpWidget
-                secret={entry.totpSecret}
+                key={entry.id}
+                entryId={entry.id}
                 onCopy={(code) => triggerCopy(code, 'totp', '2FA Code')}
               />
             )}
             {renderCopyRow('Website URL', entry.url, 'url', {
               externalUrl: safeHref(entry.url),
+              fieldSpec: 'url',
             })}
           </>
         )}
 
         {entry.category === 'card' && (
           <>
-            {renderCopyRow('Cardholder Name', entry.cardholderName, 'cardholder')}
+            {renderCopyRow('Cardholder Name', entry.cardholderName, 'cardholder', {
+              fieldSpec: 'cardholderName',
+            })}
             {renderCopyRow(
               cardBrand ? `${cardBrand} Number` : 'Card Number',
               entry.cardNumber,
@@ -358,22 +441,37 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
                   ? formatCardNumberMasked(entry.cardNumber)
                   : undefined,
                 revealed: revealCardNumber,
-                onToggleReveal: () => setRevealCardNumber((v) => !v),
+                fieldSpec: 'cardNumber',
+                onToggleReveal: () => {
+                  if (!revealCardNumber) ensureRevealed('cardNumber');
+                  setRevealCardNumber((v) => !v);
+                },
               }
             )}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-              {renderCopyRow('Expiry', entry.cardExpiry, 'cardExpiry', { mono: true })}
+              {renderCopyRow('Expiry', entry.cardExpiry, 'cardExpiry', {
+                mono: true,
+                fieldSpec: 'cardExpiry',
+              })}
               {renderCopyRow('CVV', entry.cardCvv, 'cardCvv', {
                 mono: true,
                 masked: true,
                 revealed: revealCvv,
-                onToggleReveal: () => setRevealCvv((v) => !v),
+                fieldSpec: 'cardCvv',
+                onToggleReveal: () => {
+                  if (!revealCvv) ensureRevealed('cardCvv');
+                  setRevealCvv((v) => !v);
+                },
               })}
               {renderCopyRow('PIN', entry.cardPin, 'cardPin', {
                 mono: true,
                 masked: true,
                 revealed: revealPin,
-                onToggleReveal: () => setRevealPin((v) => !v),
+                fieldSpec: 'cardPin',
+                onToggleReveal: () => {
+                  if (!revealPin) ensureRevealed('cardPin');
+                  setRevealPin((v) => !v);
+                },
               })}
             </div>
           </>
@@ -381,11 +479,23 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
 
         {entry.category === 'identity' && (
           <>
-            {renderCopyRow('Full Name', entry.fullName, 'fullName')}
-            {renderCopyRow('Email Address', entry.email, 'email')}
-            {renderCopyRow('Phone Number', entry.phone, 'phone', { mono: true })}
-            {renderCopyRow('Address', entry.address, 'address')}
-            {renderCopyRow('ID / Passport Number', entry.idNumber, 'idNumber', { mono: true })}
+            {renderCopyRow('Full Name', entry.fullName, 'fullName', {
+              fieldSpec: 'fullName',
+            })}
+            {renderCopyRow('Email Address', entry.email, 'email', {
+              fieldSpec: 'email',
+            })}
+            {renderCopyRow('Phone Number', entry.phone, 'phone', {
+              mono: true,
+              fieldSpec: 'phone',
+            })}
+            {renderCopyRow('Address', entry.address, 'address', {
+              fieldSpec: 'address',
+            })}
+            {renderCopyRow('ID / Passport Number', entry.idNumber, 'idNumber', {
+              mono: true,
+              fieldSpec: 'idNumber',
+            })}
           </>
         )}
 
@@ -400,11 +510,16 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
                 mono: field.hidden,
                 masked: field.hidden,
                 revealed: Boolean(revealedCustomIds[field.id]),
-                onToggleReveal: () =>
+                fieldSpec: `custom:${field.id}`,
+                onToggleReveal: () => {
+                  if (!revealedCustomIds[field.id]) {
+                    ensureRevealed(`custom:${field.id}`);
+                  }
                   setRevealedCustomIds((prev) => ({
                     ...prev,
                     [field.id]: !prev[field.id],
-                  })),
+                  }));
+                },
               })
             )}
           </div>
@@ -417,7 +532,7 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
               <h3 className="text-xs font-semibold text-[var(--neu-text-muted)]">Notes</h3>
               <button
                 type="button"
-                onClick={() => triggerCopy(entry.notes, 'notes', 'Notes')}
+                onClick={() => triggerCopyField('notes', 'notes', 'Notes', entry.notes)}
                 className="text-xs font-medium text-[var(--neu-accent)] hover:underline"
               >
                 {copiedField === 'notes' ? 'Copied' : 'Copy notes'}
@@ -470,7 +585,8 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
               <button
                 type="button"
                 onClick={() => setShowHistory((v) => !v)}
-                className="neu-btn w-full px-4 py-3 rounded-[15px] text-xs font-semibold flex items-center justify-between"
+                aria-expanded={showHistory}
+                className="neu-btn w-full px-4 py-3 rounded-[14px] text-xs font-semibold flex items-center justify-between"
               >
                 <span className="flex items-center gap-2 text-[var(--neu-text-muted)]">
                   <History className="w-4 h-4 text-[var(--neu-accent)]" />
@@ -495,7 +611,7 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
                         <div className="min-w-0">
                           <div className="font-mono text-xs text-[var(--neu-text)] truncate">
                             {isRevealed
-                              ? hist.password
+                              ? fetchedReveals[`history:${index}`] ?? hist.password
                               : '•'.repeat(Math.min(Math.max(hist.password.length, 8), 16))}
                           </div>
                           <div className="text-[11px] text-[var(--neu-text-muted)]">
@@ -505,12 +621,13 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
                         <div className="flex items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              if (!isRevealed) ensureRevealed(`history:${index}`);
                               setRevealedHistoryIndices((prev) => ({
                                 ...prev,
                                 [index]: !prev[index],
-                              }))
-                            }
+                              }));
+                            }}
                             aria-label={isRevealed ? 'Hide historic password' : 'Show historic password'}
                             className="neu-btn w-8 h-8 rounded-[10px] flex items-center justify-center text-[var(--neu-text-muted)]"
                           >
@@ -523,7 +640,12 @@ export const EntryDetail: React.FC<EntryDetailProps> = ({
                           <button
                             type="button"
                             onClick={() =>
-                              triggerCopy(hist.password, `hist-${index}`, 'Previous Password')
+                              triggerCopyField(
+                                `history:${index}`,
+                                `hist-${index}`,
+                                'Previous Password',
+                                hist.password
+                              )
                             }
                             className="neu-btn px-2.5 py-1.5 rounded-[10px] text-xs font-medium"
                           >

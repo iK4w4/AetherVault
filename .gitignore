@@ -1,5 +1,4 @@
 node_modules/
-build/
 dist/
 coverage/
 .DS_Store
@@ -13,6 +12,8 @@ src-tauri/gen/
 # AetherVault user data — NEVER commit a real vault
 vault.dat
 vault.dat.*
+.vault.dat.*
+*.tmp
 vault.throttle.json
 *.aevbackup
 *.exe

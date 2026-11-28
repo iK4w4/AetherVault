@@ -36,6 +36,10 @@ export interface VaultEntry {
   createdAt: number;
   updatedAt: number;
   trashedAt?: number | null;
+  /** User muted this entry in the health audit: its findings
+   * are listed separately and don't affect the score. Cleared
+   * automatically when the password changes. */
+  auditMuted?: boolean;
 
   // Login fields
   username?: string;
@@ -44,6 +48,11 @@ export interface VaultEntry {
   // password value is stripped from the report and only its
   // length is reported.
   passwordLength?: number;
+  /** Audit reports only: true when the (redacted) entry
+   * carries a TOTP secret — the secret itself never rides
+   * along, but the merge dialog needs to know which
+   * duplicate holds the 2FA. */
+  hasTotp?: boolean;
   passwordUpdatedAt?: number;
   passwordHistory?: PasswordHistoryItem[];
   url?: string;
@@ -68,7 +77,8 @@ export type ThemeMode = 'light' | 'dark';
 
 export interface VaultSettings {
   theme: ThemeMode;
-  zoom: number; // 0.9, 1, 1.1, 1.2
+  palette: string; // 'classic' or a palette-stack id, device preference
+  zoom: number; // 0.8–1.5, device preference (slider in Settings)
   autoLockMinutes: number; // 0 means Never
   clipboardClearSeconds: number; // default 20
   lastBackupAt?: number;
@@ -79,7 +89,7 @@ export interface VaultPayload {
   settings: VaultSettings;
 }
 
-export type AuditIssueType = 'weak' | 'reused' | 'old';
+export type AuditIssueType = 'weak' | 'reused' | 'insecure-url' | 'no-2fa';
 
 export interface AuditIssue {
   id: string;
@@ -103,7 +113,11 @@ export interface HealthReport {
   totalLogins: number;
   weakCount: number;
   reusedCount: number;
-  oldCount: number;
+  insecureUrlCount: number;
+  noTwoFactorCount: number;
   issues: AuditIssue[];
+  /** Findings on entries the user muted: shown separately,
+   * excluded from the counts and the score. */
+  mutedIssues: AuditIssue[];
   duplicates: DuplicateGroup[];
 }

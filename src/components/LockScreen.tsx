@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowRight,
@@ -22,21 +22,24 @@ import {
   DEFAULT_SETTINGS,
   EncryptedBackupFile,
   formatRecoveryKeyInput,
+  getThrottleStatus,
   hasLocalVaultAsync,
   unlockVaultWithPassword,
   unlockVaultWithRecoveryKey,
 } from '../utils/crypto';
 import { ThemeMode, VaultPayload } from '../types/vault';
-import { ConfirmDialog } from './ConfirmDialog';
+import { MasterPasswordPrompt } from './ConfirmDialog';
 import { CreatorLinks } from './CreatorLinks';
 import { NeumorphicLogo } from './NeumorphicLogo';
 import { NeuSwitch } from './NeuSwitch';
 import { StrengthMeter } from './StrengthMeter';
+import { masterPasswordProblem } from '../utils/strength';
+import { downloadRecoveryKeyFile } from '../utils/download';
 
 interface LockScreenProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
-  onUnlocked: (payload: VaultPayload, viaRecovery: boolean) => void;
+  onUnlocked: (payload: VaultPayload, viaRecovery: boolean, notice?: string | null) => void;
   onOpenLinkError?: (message: string) => void;
 }
 
@@ -58,6 +61,53 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const [error, setError] = useState('');
   const [shake, setShake] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Unlock-throttle countdown (seconds left of a lockout). The
+  // backend owns the state; this mirrors it for display. The
+  // countdown runs off a deadline timestamp (immune to timer
+  // drift) and re-polls the backend when it expires, because
+  // only the backend knows whether the lockout is really over.
+  const [lockSecondsLeft, setLockSecondsLeft] = useState(0);
+  const [lockDeadline, setLockDeadline] = useState<number | null>(null);
+
+  const refreshThrottle = useCallback(async () => {
+    try {
+      const s = await getThrottleStatus();
+      setLockDeadline(
+        s.remaining_secs > 0 ? Date.now() + s.remaining_secs * 1000 : null
+      );
+    } catch {
+      // Display only — a failed read must not block unlocking.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshThrottle();
+  }, [refreshThrottle]);
+
+  useEffect(() => {
+    if (lockDeadline === null) {
+      setLockSecondsLeft(0);
+      return;
+    }
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((lockDeadline - Date.now()) / 1000));
+      setLockSecondsLeft(left);
+      if (left <= 0) {
+        setLockDeadline(null);
+        void refreshThrottle();
+      }
+    };
+    tick();
+    const t = window.setInterval(tick, 250);
+    return () => window.clearInterval(t);
+  }, [lockDeadline, refreshThrottle]);
+
+  // True when the last unlock failure was a damaged/corrupt
+  // vault file rather than a wrong credential — the backend's
+  // corruption messages all carry one of these words, while a
+  // wrong password never does. A damaged vault needs the
+  // restore/reset guidance below, not "try again".
+  const [vaultDamaged, setVaultDamaged] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
   // Setup state
@@ -94,33 +144,51 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     };
   }, []);
 
+  const [bootError, setBootError] = useState(false);
+  const [bootNonce, setBootNonce] = useState(0);
   useEffect(() => {
     let active = true;
     hasLocalVaultAsync().then(
       (exists) => {
         if (active) {
           setVaultExists(exists);
+          setBootError(false);
           setBooting(false);
         }
       },
       () => {
-        if (active) setBooting(false);
+        // A failed probe used to fall through to the "create a
+        // vault" screen — one step from a user overwriting a
+        // healthy vault they simply couldn't see. Show the
+        // failure and offer a retry instead.
+        if (active) {
+          setBootError(true);
+          setBooting(false);
+        }
       }
     );
     return () => {
       active = false;
     };
-  }, []);
+  }, [bootNonce]);
 
   useEffect(() => {
-    if (!booting) {
-      setTimeout(() => inputRef.current?.focus(), 50);
-    }
+    if (booting) return;
+    const t = window.setTimeout(() => inputRef.current?.focus(), 50);
+    return () => window.clearTimeout(t);
   }, [vaultExists, mode, pendingSetup, booting, pendingRestoreBackup]);
+
+  const shakeTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (shakeTimerRef.current) window.clearTimeout(shakeTimerRef.current);
+    };
+  }, []);
 
   const triggerShake = () => {
     setShake(true);
-    setTimeout(() => setShake(false), 450);
+    if (shakeTimerRef.current) window.clearTimeout(shakeTimerRef.current);
+    shakeTimerRef.current = window.setTimeout(() => setShake(false), 450);
   };
 
   const handleCapsCheck = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -130,6 +198,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setVaultDamaged(false);
 
     if (mode === 'password') {
       if (!password) {
@@ -139,29 +208,35 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       }
       setBusy(true);
       try {
-        const { payload } = await unlockVaultWithPassword(password);
+        const { payload, notice } = await unlockVaultWithPassword(password);
         setPassword('');
-        onUnlocked(payload, false);
+        onUnlocked(payload, false, notice);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Incorrect master password.');
+        const msg = err instanceof Error ? err.message : 'Incorrect master password.';
+        setError(msg);
+        if (/corrupt|damaged|tampered/i.test(msg)) setVaultDamaged(true);
         triggerShake();
+        void refreshThrottle();
       } finally {
         setBusy(false);
       }
     } else {
       if (!recoveryInput.trim()) {
-        setError('Enter your 24-character recovery key.');
+        setError('Enter your full recovery key — 33 characters including the AEV prefix and dashes.');
         triggerShake();
         return;
       }
       setBusy(true);
       try {
-        const { payload } = await unlockVaultWithRecoveryKey(recoveryInput);
+        const { payload, notice } = await unlockVaultWithRecoveryKey(recoveryInput);
         setRecoveryInput('');
-        onUnlocked(payload, true);
+        onUnlocked(payload, true, notice);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Invalid recovery key.');
+        const msg = err instanceof Error ? err.message : 'Invalid recovery key.';
+        setError(msg);
+        if (/corrupt|damaged|tampered/i.test(msg)) setVaultDamaged(true);
         triggerShake();
+        void refreshThrottle();
       } finally {
         setBusy(false);
       }
@@ -175,15 +250,20 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     setSetupConfirmError('');
 
     let hasErr = false;
-    if ([...setupPassword].length < 8) {
-      setSetupPwError('Master password must be at least 8 characters long.');
-      hasErr = true;
-    }
     if (setupPassword !== setupConfirm) {
       setSetupConfirmError('Master passwords do not match.');
       hasErr = true;
     }
     if (hasErr) {
+      triggerShake();
+      return;
+    }
+    // The one strength gate: the same zxcvbn judgment the
+    // meter above the field is showing, so the verdict here
+    // can never contradict it.
+    const problem = await masterPasswordProblem(setupPassword);
+    if (problem) {
+      setSetupPwError(problem);
       triggerShake();
       return;
     }
@@ -210,13 +290,25 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    // Read-size guard: file.text() loads the whole file into
+    // the WebView before any backend cap can apply — a huge
+    // mis-picked file would freeze or OOM the window with no
+    // error path. (The backend enforces its own tighter caps
+    // on what it accepts.)
+    if (file.size > 32 * 1024 * 1024) {
+      setError('That file is too large to be a backup (32 MB limit).');
+      return;
+    }
     setError('');
     setRestoreBackupError('');
     setRestoreNewPwError('');
     setRestoreConfirmError('');
     try {
       const parsed = JSON.parse(await file.text()) as EncryptedBackupFile;
-      if (parsed.app !== 'AetherVault' || parsed.format !== 'aev-backup-v1') {
+      if (
+        parsed.app !== 'AetherVault' ||
+        (parsed.format !== 'aev-backup-v1' && parsed.format !== 'aev-backup-v2')
+      ) {
         setError('Selected file is not a valid AetherVault .aevbackup file.');
         return;
       }
@@ -239,10 +331,6 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       setRestoreBackupError('Enter the password used when exporting this backup.');
       hasErr = true;
     }
-    if ([...restoreNewMasterPw].length < 8) {
-      setRestoreNewPwError('Choose a master password of at least 8 characters for this device.');
-      hasErr = true;
-    }
     if (restoreNewMasterPw !== restoreConfirmPw) {
       setRestoreConfirmError('New master passwords do not match.');
       hasErr = true;
@@ -251,10 +339,26 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       triggerShake();
       return;
     }
+    const problem = await masterPasswordProblem(restoreNewMasterPw);
+    if (problem) {
+      setRestoreNewPwError(problem);
+      triggerShake();
+      return;
+    }
 
     setBusy(true);
+    let restored: VaultPayload;
     try {
-      const restored = await decryptBackupFile(pendingRestoreBackup, restoreBackupPw);
+      restored = await decryptBackupFile(pendingRestoreBackup, restoreBackupPw);
+    } catch (err) {
+      setRestoreBackupError(
+        err instanceof Error ? err.message : 'Incorrect backup password.'
+      );
+      triggerShake();
+      setBusy(false);
+      return;
+    }
+    try {
       const { recoveryKey } = await createNewVault(restoreNewMasterPw, restored);
       setPendingRestoreBackup(null);
       setRestoreBackupPw('');
@@ -262,8 +366,13 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       setRestoreConfirmPw('');
       setPendingSetup({ payload: restored, recoveryKey });
     } catch (err) {
-      setRestoreBackupError(
-        err instanceof Error ? err.message : 'Incorrect backup password.'
+      // The backup decrypted fine; creating the new vault is
+      // what failed (disk/permission) — say so at form level
+      // instead of blaming the backup password.
+      setError(
+        err instanceof Error
+          ? `Backup decrypted, but the new vault could not be created: ${err.message}`
+          : 'Backup decrypted, but the new vault could not be created.'
       );
       triggerShake();
     } finally {
@@ -292,26 +401,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
 
   const handleDownloadRecovery = () => {
     if (!pendingSetup) return;
-    const text = [
-      'AetherVault Emergency Recovery Key',
-      '===================================',
-      '',
-      'Store this key offline in a safe place (printed or hardware-backed).',
-      'It is the only way to unlock your local vault if you forget your master password.',
-      '',
-      `Recovery Key: ${pendingSetup.recoveryKey}`,
-      `Created: ${new Date().toISOString()}`,
-    ].join('\n');
-
-    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'aethervault-recovery-key.txt';
-    a.click();
-    // Revoking immediately can cancel the download in some
-    // WebView2 timings — give it a second to start.
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadRecoveryKeyFile(pendingSetup.recoveryKey, 'Created');
   };
 
   const finishSetup = () => {
@@ -319,8 +409,16 @@ export const LockScreen: React.FC<LockScreenProps> = ({
     onUnlocked(pendingSetup.payload, false);
   };
 
-  const handleResetVault = async () => {
-    await clearLocalVault();
+  const handleResetVault = async (secret: string) => {
+    try {
+      // The backend verifies the credential (throttled) before
+      // erasing — the prompt alone is not the gate.
+      await clearLocalVault(secret);
+    } catch {
+      setError('Could not erase the vault — the credential was refused.');
+      setConfirmReset(false);
+      return;
+    }
     setPassword('');
     setRecoveryInput('');
     setError('');
@@ -341,10 +439,34 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         </button>
       </div>
 
-      {booting ? null : pendingSetup ? (
-        <div className="neu-raised w-full max-w-lg rounded-[24px] p-8 space-y-6 my-auto">
+      {booting ? null : bootError ? (
+        <div className="w-full max-w-md mx-auto my-auto neu-raised rounded-[22px] p-8 space-y-4 text-center">
+          <ShieldAlert className="w-8 h-8 mx-auto text-[var(--neu-danger)]" />
+          <div>
+            <h1 className="text-lg font-semibold text-[var(--neu-text)]">
+              Couldn't check for your vault
+            </h1>
+            <p className="text-xs text-[var(--neu-text-muted)] mt-1 leading-relaxed">
+              Something went wrong while looking for the vault file on this
+              device. Your vault has NOT been changed — don't create a new one
+              over it. Try again.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setBooting(true);
+              setBootNonce((n) => n + 1);
+            }}
+            className="neu-btn-primary px-5 py-2.5 rounded-[14px] text-xs font-semibold"
+          >
+            Retry
+          </button>
+        </div>
+      ) : pendingSetup ? (
+        <div className="neu-raised w-full max-w-lg rounded-[22px] p-8 space-y-6 my-auto">
           <div className="flex items-center gap-4">
-            <div className="neu-inset-sm w-12 h-12 rounded-[16px] flex items-center justify-center shrink-0">
+            <div className="neu-inset-sm w-11 h-11 rounded-[14px] flex items-center justify-center shrink-0">
               <KeyRound className="w-6 h-6 text-[var(--neu-accent)]" />
             </div>
             <div>
@@ -357,7 +479,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             </div>
           </div>
 
-          <div className="neu-inset rounded-[18px] p-5 space-y-3">
+          <div className="neu-inset rounded-[16px] p-5 space-y-3">
             <div className="font-mono text-sm sm:text-base font-semibold tracking-wider text-center text-[var(--neu-text)] break-all select-all">
               {pendingSetup.recoveryKey}
             </div>
@@ -365,7 +487,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               <button
                 type="button"
                 onClick={handleCopyRecovery}
-                className="neu-btn px-4 py-2 rounded-[12px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="neu-btn px-4 py-2.5 rounded-[14px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 {copiedRecovery ? (
                   <>
@@ -382,7 +504,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               <button
                 type="button"
                 onClick={handleDownloadRecovery}
-                className="neu-btn px-4 py-2 rounded-[12px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="neu-btn px-4 py-2.5 rounded-[14px] text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Save as .txt</span>
@@ -393,6 +515,12 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 {copyRecoveryError}
               </p>
             )}
+            <p className="text-[11px] text-[var(--neu-text-muted)] text-center leading-relaxed">
+              Heads up: this copy stays in your Windows clipboard history
+              (Win+V) until you copy something else — that's deliberate, so
+              the key can't be lost to an auto-clear before you've saved
+              it. Once it's saved, copy anything else to push it out.
+            </p>
           </div>
 
           <div className="flex items-start gap-3 text-xs text-[var(--neu-text-muted)] leading-relaxed">
@@ -421,7 +549,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       ) : pendingRestoreBackup ? (
         <form
           onSubmit={handleRestoreInitialVault}
-          className={`neu-raised w-full max-w-md rounded-[24px] p-8 space-y-5 my-auto ${shake ? 'animate-neu-shake' : ''}`}
+          className={`neu-raised w-full max-w-md rounded-[22px] p-8 space-y-5 my-auto ${shake ? 'animate-neu-shake' : ''}`}
         >
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-center gap-3">
@@ -433,7 +561,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   Restore Encrypted Backup
                 </h1>
                 <p className="text-xs text-[var(--neu-text-muted)]">
-                  Backup from {new Date(pendingRestoreBackup.exportedAt).toLocaleDateString()}
+                  Backup from{' '}
+                  {Number.isNaN(Date.parse(pendingRestoreBackup.exportedAt))
+                    ? 'an unknown date'
+                    : new Date(pendingRestoreBackup.exportedAt).toLocaleDateString()}
                 </p>
               </div>
             </div>
@@ -441,7 +572,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               type="button"
               onClick={() => setShowRestorePws((v) => !v)}
               aria-label={showRestorePws ? 'Hide passwords' : 'Show passwords'}
-              className="neu-btn w-9 h-9 rounded-[11px] flex items-center justify-center text-[var(--neu-text-muted)]"
+              className="neu-btn w-9 h-9 rounded-[14px] flex items-center justify-center text-[var(--neu-text-muted)]"
             >
               {showRestorePws ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
@@ -481,6 +612,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               </label>
               <input
                 id="restore-new-pw"
+                autoComplete="new-password"
                 type={showRestorePws ? 'text' : 'password'}
                 value={restoreNewMasterPw}
                 onKeyDown={handleCapsCheck}
@@ -508,6 +640,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               </label>
               <input
                 id="restore-confirm-pw"
+                autoComplete="new-password"
                 type={showRestorePws ? 'text' : 'password'}
                 value={restoreConfirmPw}
                 onKeyDown={handleCapsCheck}
@@ -533,6 +666,12 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               )}
             </div>
           </div>
+
+          {error && (
+            <p className="text-xs font-medium text-[var(--neu-danger)]" role="alert">
+              {error}
+            </p>
+          )}
 
           <div className="flex items-center justify-end gap-3 pt-1">
             <button
@@ -565,7 +704,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       ) : !vaultExists ? (
         <form
           onSubmit={handleCreateVault}
-          className={`neu-raised w-full max-w-md rounded-[24px] p-8 space-y-6 my-auto ${shake ? 'animate-neu-shake' : ''}`}
+          className={`neu-raised w-full max-w-md rounded-[22px] p-8 space-y-6 my-auto ${shake ? 'animate-neu-shake' : ''}`}
         >
           <div className="flex flex-col items-center text-center space-y-3">
             <NeumorphicLogo size="lg" />
@@ -588,16 +727,17 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 <input
                   ref={inputRef}
                   id="setup-pw"
+                  autoComplete="new-password"
                   type={showSetupPw ? 'text' : 'password'}
                   value={setupPassword}
                   onKeyDown={handleCapsCheck}
-                onKeyUp={handleCapsCheck}
+                  onKeyUp={handleCapsCheck}
                   onChange={(e) => {
                     setSetupPassword(e.target.value);
                     if (setupPwError) setSetupPwError('');
                   }}
                   placeholder="Minimum 8 characters"
-                  className={`neu-input w-full rounded-[15px] px-4 py-3 pr-11 text-sm ${
+                  className={`neu-input w-full rounded-[14px] px-4 py-3 pr-11 text-sm ${
                     setupPwError ? 'neu-input-error' : ''
                   }`}
                 />
@@ -615,7 +755,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   {setupPwError}
                 </p>
               )}
-              <StrengthMeter password={setupPassword} />
+              {setupPassword && <StrengthMeter password={setupPassword} />}
             </div>
 
             <div className="space-y-2">
@@ -624,6 +764,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               </label>
               <input
                 id="setup-confirm"
+                autoComplete="new-password"
                 type={showSetupPw ? 'text' : 'password'}
                 value={setupConfirm}
                 onKeyDown={handleCapsCheck}
@@ -633,7 +774,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   if (setupConfirmError) setSetupConfirmError('');
                 }}
                 placeholder="Re-enter master password"
-                className={`neu-input w-full rounded-[15px] px-4 py-3 text-sm ${
+                className={`neu-input w-full rounded-[14px] px-4 py-3 text-sm ${
                   setupConfirmError ? 'neu-input-error' : ''
                 }`}
               />
@@ -647,14 +788,15 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   {setupConfirmError}
                 </p>
               )}
-              {error && (
-                <p className="text-xs font-medium text-[var(--neu-danger)]" role="alert">
-                  {error}
-                </p>
-              )}
             </div>
 
           </div>
+
+          {error && (
+            <p className="text-xs font-medium text-[var(--neu-danger)]" role="alert">
+              {error}
+            </p>
+          )}
 
           <button
             type="submit"
@@ -695,7 +837,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
       ) : (
         <form
           onSubmit={handleUnlock}
-          className={`neu-raised w-full max-w-md rounded-[24px] p-8 space-y-6 my-auto ${shake ? 'animate-neu-shake' : ''}`}
+          className={`neu-raised w-full max-w-md rounded-[22px] p-8 space-y-6 my-auto ${shake ? 'animate-neu-shake' : ''}`}
         >
           <div className="flex flex-col items-center text-center space-y-3">
             <NeumorphicLogo size="lg" />
@@ -706,7 +848,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
               <p className="text-xs text-[var(--neu-text-muted)] mt-1">
                 {mode === 'password'
                   ? 'Enter your master password to unlock'
-                  : 'Enter your one-time recovery key'}
+                  : 'Enter your recovery key'}
               </p>
             </div>
           </div>
@@ -723,14 +865,14 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                   type={showPassword ? 'text' : 'password'}
                   value={password}
                   onKeyDown={handleCapsCheck}
-                onKeyUp={handleCapsCheck}
+                  onKeyUp={handleCapsCheck}
                   onChange={(e) => {
                     setPassword(e.target.value);
                     if (error) setError('');
                   }}
                   placeholder="Enter master password"
                   autoComplete="current-password"
-                  className={`neu-input w-full rounded-[15px] px-4 py-3.5 pr-11 text-sm ${error ? 'neu-input-error' : ''}`}
+                  className={`neu-input w-full rounded-[14px] px-4 py-3.5 pr-11 text-sm ${error ? 'neu-input-error' : ''}`}
                 />
                 <button
                   type="button"
@@ -769,7 +911,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({
                 placeholder="AEV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
                 spellCheck={false}
                 autoComplete="off"
-                className={`neu-input w-full rounded-[15px] px-4 py-3.5 font-mono text-sm ${error ? 'neu-input-error' : ''}`}
+                className={`neu-input w-full rounded-[14px] px-4 py-3.5 font-mono text-sm ${error ? 'neu-input-error' : ''}`}
               />
               {error && (
                 <p className="text-xs font-medium text-[var(--neu-danger)] pt-0.5" role="alert">
@@ -779,9 +921,38 @@ export const LockScreen: React.FC<LockScreenProps> = ({
             </div>
           )}
 
+          {vaultDamaged && (
+            <div className="neu-inset-sm rounded-[14px] p-3.5 space-y-1.5" role="alert">
+              <p className="text-xs font-semibold text-[var(--neu-danger)]">
+                Your vault file appears damaged
+              </p>
+              <p className="text-[11px] text-[var(--neu-text-muted)] leading-relaxed">
+                Retrying the password won't fix this. If you have an
+                .aevbackup export, use "Reset local vault" below, then
+                restore from that backup on the setup screen. Without a
+                backup, resetting starts a new empty vault.
+              </p>
+            </div>
+          )}
+
+          {lockSecondsLeft > 0 && mode === 'password' && (
+            <p className="text-xs font-medium text-[var(--neu-danger)]" role="alert">
+              Too many failed attempts — password unlock is paused for{' '}
+              {Math.floor(lockSecondsLeft / 60) > 0
+                ? `${Math.floor(lockSecondsLeft / 60)}m ${lockSecondsLeft % 60}s`
+                : `${lockSecondsLeft}s`}
+              . Your recovery key still works.
+            </p>
+          )}
+
           <button
             type="submit"
-            disabled={busy || (mode === 'password' ? !password : !recoveryInput.trim())}
+            disabled={
+              busy ||
+              (mode === 'password'
+                ? !password || lockSecondsLeft > 0
+                : !recoveryInput.trim())
+            }
             className="neu-btn-primary w-full py-3.5 rounded-[16px] text-sm font-semibold flex items-center justify-center gap-2"
           >
             {busy ? (
@@ -825,14 +996,14 @@ export const LockScreen: React.FC<LockScreenProps> = ({
         </form>
       )}
 
-      <ConfirmDialog
+      <MasterPasswordPrompt
         open={confirmReset}
-        destructive
         title="Reset Local Vault?"
-        description="This permanently erases the encrypted vault on this device so you can start fresh. Existing encrypted entries cannot be recovered unless you exported a backup."
-        confirmLabel="Erase & Start Fresh"
+        description="This permanently erases the encrypted vault on this device so you can start fresh. Existing encrypted entries cannot be recovered unless you exported a backup. Enter your master password or recovery key to prove this vault is yours."
+        actionLabel="Erase & Start Fresh"
+        allowRecoveryFallback
         onCancel={() => setConfirmReset(false)}
-        onConfirm={handleResetVault}
+        onVerified={handleResetVault}
       />
 
       {/* Creator watermark */}

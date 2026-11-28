@@ -28,7 +28,7 @@ export const NeuSwitch: React.FC<NeuSwitchProps> = ({
       aria-checked={checked}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`neu-inset-sm w-full rounded-[15px] px-4 py-3 flex items-center justify-between gap-4 text-left transition-opacity ${
+      className={`neu-inset-sm w-full rounded-[14px] px-4 py-3 flex items-center justify-between gap-4 text-left transition-opacity ${
         disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
       }`}
     >

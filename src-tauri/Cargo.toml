@@ -1,9 +1,10 @@
 [package]
 name = "aethervault"
-version = "1.0.13"
+version = "1.1.0"
 description = "AetherVault — local-first password manager. Rust vault engine, WebView2 UI."
 authors = ["@iK4w4"]
 edition = "2021"
+rust-version = "1.100.0"
 
 [lib]
 name = "aethervault_lib"
@@ -13,7 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2.11.1", features = ["tray-icon", "image-png", "custom-protocol"] }
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
@@ -24,14 +25,22 @@ rand = "0.10"
 zeroize = { version = "1.8.1", features = ["derive"] }
 secrecy = "0.10.3"
 sha2 = "0.10.8"
+hkdf = "0.12"
+hmac = "0.12"
+aes = "0.8"
+cbc = "0.1"
+pbkdf2 = "0.12"
 subtle = "2.6.1"
-totp-rs = { version = "5.7.0", features = ["otpauth"] }
+totp-rs = { version = "5.7.0", features = ["otpauth", "steam"] }
 base64 = "0.22.1"
 arboard = { version = "3.4.1", default-features = false }
+# Clipboard sequence numbers (ownership fast path in vault/clipboard).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_DataExchange"] }
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true
 opt-level = 3

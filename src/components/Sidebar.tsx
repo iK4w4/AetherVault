@@ -116,7 +116,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
-    <aside className="w-[250px] shrink-0 h-full flex flex-col p-4 select-none">
+    <aside className="w-[15.625rem] shrink-0 h-full flex flex-col p-4 select-none">
       {/* Brand header — pinned at the top, never scrolls away */}
       <div className="flex items-center gap-3 px-1 pt-1 pb-4 border-b border-[var(--neu-divider)] shrink-0">
           <NeumorphicLogo size="sm" />
@@ -128,7 +128,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             onClick={onToggleTheme}
-            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            data-tip={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
             aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
             className="neu-btn w-8 h-8 rounded-[10px] flex items-center justify-center text-[var(--neu-text-muted)] hover:text-[var(--neu-text)] shrink-0"
           >
@@ -171,7 +171,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           type="button"
           onClick={onHideToTray}
           data-tip="Minimize to System Tray"
-          className="w-full px-3 py-2 rounded-[12px] text-xs font-medium text-[var(--neu-text-muted)] hover:text-[var(--neu-text)] flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          className="w-full px-3.5 py-2.5 rounded-[14px] text-xs font-medium text-[var(--neu-text-muted)] hover:text-[var(--neu-text)] flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors"
         >
           <Minimize2 className="w-3.5 h-3.5" />
           <span>Hide to Tray</span>

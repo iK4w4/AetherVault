@@ -1,8 +1,8 @@
 //! AetherVault cryptographic engine.
 //!
-//! Standards, benchmarked against Bitwarden / KeePassXC (KDBX4):
+//! Standards:
 //! * KDF: **Argon2id** — 64 MiB memory, 3 iterations, parallelism 4
-//!   (OWASP / KDBX4-hardened profile), 32-byte output key, 32-byte salt.
+//!   (OWASP-recommended profile), 32-byte output key, 32-byte salt.
 //! * AEAD: **XChaCha20-Poly1305** — 24-byte random nonce per encryption,
 //!   128-bit Poly1305 tag. No nonce is ever reused: every vault write and
 //!   every key-wrap generates a fresh nonce from the OS CSPRNG.
@@ -12,9 +12,12 @@
 //!   second KEK derived from the recovery key. Changing the password or
 //!   rotating the recovery key only re-wraps the MK — the payload is
 //!   never re-encrypted and the old password learns nothing.
-//! * Memory hygiene: every key, KEK and intermediate buffer lives in a
-//!   `Zeroizing` / `secrecy::SecretBox` container and is wiped on drop.
-//!   Plaintext passwords never touch disk, logs, or swap-intent paths.
+//! * Memory hygiene: every key, KEK and intermediate byte buffer
+//!   lives in a `Zeroizing` / `secrecy::SecretBox` container and is
+//!   wiped on drop. (The parsed payload `Value` the frontend works
+//!   with is not zeroized — serde values can't be wiped portably,
+//!   and the WebView holds the same plaintext while unlocked by
+//!   design.) Plaintext passwords never touch disk or logs.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
@@ -28,12 +31,81 @@ use zeroize::Zeroizing;
 
 use crate::errors::{Result, VaultError};
 
-/// Argon2id memory cost in KiB (64 MiB).
-pub const ARGON2_M_COST_KIB: u32 = 65_536;
-/// Argon2id time cost (iterations).
-pub const ARGON2_T_COST: u32 = 3;
-/// Argon2id parallelism lanes.
-pub const ARGON2_P_COST: u32 = 4;
+/// Argon2id parameters for one key slot (or one backup file).
+///
+/// Since format v3 the parameters are STORED with the data they
+/// protect (per slot in the vault header, per file in a backup),
+/// never assumed from the binary: the day the defaults rise,
+/// files written with weaker parameters still derive correctly,
+/// and a `below_floor` slot can be strengthened at unlock.
+/// `LEGACY` pins the exact profile every pre-v3 file was written
+/// with (RFC 9106's second RECOMMENDED option) — it is part of
+/// the v2 format forever and must never change value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdfParams {
+    pub m_kib: u32,
+    pub t: u32,
+    pub p: u32,
+}
+
+impl KdfParams {
+    /// The pre-v3 compile-time profile: 64 MiB / 3 / 4.
+    pub const LEGACY: KdfParams = KdfParams {
+        m_kib: 65_536,
+        t: 3,
+        p: 4,
+    };
+    /// What new wraps use today. Equal to LEGACY for now; when
+    /// it rises, stored parameters keep old files working.
+    pub const DEFAULT: KdfParams = KdfParams::LEGACY;
+
+    /// Reject hostile or absurd parameters BEFORE any derivation
+    /// runs — a crafted header must not make the app allocate
+    /// gigabytes pre-authentication. Out-of-range reads as file
+    /// corruption, not a credential failure.
+    pub fn check_bounds(&self) -> Result<()> {
+        // The ceiling is a pre-authentication resource cap: the
+        // header hash guarding these params is unkeyed, so a
+        // crafted file sets them. 256 MiB × 3 iterations is 4x
+        // the app's own default (64 MiB × 3) — far above any
+        // legitimate interactive setting, far below the gigabytes
+        // an uncapped header could demand before any password
+        // is even checked.
+        let ok = (8 * 1024..=256 * 1024).contains(&self.m_kib)
+            && (1..=10).contains(&self.t)
+            && (1..=16).contains(&self.p)
+            && self.m_kib >= 8 * self.p
+            && (self.m_kib as u64) * (self.t as u64) <= 256 * 1024 * 3;
+        if ok {
+            Ok(())
+        } else {
+            Err(VaultError::CorruptVault(
+                "stored key-derivation parameters are out of range — the file was modified"
+                    .into(),
+            ))
+        }
+    }
+
+    /// Below the current strength floor (RFC 9106's second
+    /// profile): such a slot is re-wrapped with DEFAULT
+    /// parameters the next time it is used to unlock.
+    pub fn below_floor(&self) -> bool {
+        (self.m_kib as u64) * (self.t as u64) < (65_536u64) * 3
+    }
+
+    /// Short human description for Settings, e.g.
+    /// "64 MiB · 3 passes · 4 lanes".
+    pub fn describe(&self) -> String {
+        format!(
+            "{} MiB · {} pass{} · {} lane{}",
+            self.m_kib / 1024,
+            self.t,
+            if self.t == 1 { "" } else { "es" },
+            self.p,
+            if self.p == 1 { "" } else { "s" }
+        )
+    }
+}
 /// Salt length in bytes.
 pub const SALT_LEN: usize = 32;
 /// XChaCha20-Poly1305 nonce length in bytes.
@@ -65,22 +137,53 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     b
 }
 
-/// Derive a 32-byte KEK from a password (or recovery key) + salt using
-/// Argon2id with the hardened parameter profile above.
-pub fn derive_kek(secret: &str, salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-    let params = Params::new(
-        ARGON2_M_COST_KIB,
-        ARGON2_T_COST,
-        ARGON2_P_COST,
-        Some(KEY_LEN),
-    )
-    .map_err(|e| VaultError::KdfFailed(e.to_string()))?;
-    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+/// Derive a 32-byte KEK from a password (or recovery key) + salt
+/// using Argon2id with the given parameters. Callers reading
+/// parameters from a file must `check_bounds()` first.
+pub fn derive_kek(
+    secret: &str,
+    salt: &[u8; SALT_LEN],
+    params: &KdfParams,
+) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    let argon_params = Params::new(params.m_kib, params.t, params.p, Some(KEY_LEN))
+        .map_err(|e| VaultError::KdfFailed(e.to_string()))?;
+    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
     let mut out = Zeroizing::new([0u8; KEY_LEN]);
     argon
         .hash_password_into(secret.as_bytes(), salt, &mut *out)
         .map_err(|e| VaultError::KdfFailed(e.to_string()))?;
     Ok(out)
+}
+
+/// HMAC-SHA-256 header MAC for format v3, keyed by an
+/// HKDF-SHA-256 derivation from the master key (the age/KDBX4
+/// pattern): proves the credential was right AND the header was
+/// not modified — a verdict a bare slot unwrap cannot give.
+pub fn header_mac(mk: &[u8; KEY_LEN], header: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let hk = hkdf::Hkdf::<Sha256>::new(None, mk);
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"aethervault-header-v3", &mut *mac_key)
+        .expect("32-byte HKDF output is always in range");
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*mac_key)
+        .expect("HMAC accepts a 32-byte key");
+    mac.update(header);
+    mac.finalize().into_bytes().into()
+}
+
+/// Verify a v3 header MAC in constant time.
+pub fn header_mac_verify(mk: &[u8; KEY_LEN], header: &[u8], expected: &[u8; 32]) -> bool {
+    use subtle::ConstantTimeEq;
+    header_mac(mk, header).ct_eq(expected).into()
+}
+
+/// Unkeyed SHA-256 of a header — catches accidental corruption
+/// and tampering BEFORE the expensive KDF runs (and before the
+/// unlock throttle can be fed by a damaged file).
+pub fn header_hash(header: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(header).into()
 }
 
 /// AEAD-encrypt `plaintext` under `key` with a fresh random nonce.
@@ -256,6 +359,14 @@ fn is_common_word(lower: &str) -> bool {
 /// "qwerty" x2. A generated 6-word passphrase is never a
 /// repetition of one unit, so this never fires on it.
 fn is_repeated_common(lower: &str) -> bool {
+    // The scan below is O(n^2) in the input length, and every
+    // true positive has a SHORT unit (the unit must itself be a
+    // common password). A candidate longer than 512 bytes can
+    // therefore be skipped outright — without the cap, a
+    // 100k-character input would hang validation.
+    if lower.len() > 512 {
+        return false;
+    }
     let b = lower.as_bytes();
     let n = b.len();
     for unit_len in 1..=n / 2 {
@@ -380,11 +491,37 @@ mod tests {
     #[test]
     fn kdf_is_deterministic_per_salt() {
         let salt = [7u8; SALT_LEN];
-        let a = derive_kek("correct horse battery staple", &salt).expect("kdf a");
-        let b = derive_kek("correct horse battery staple", &salt).expect("kdf b");
+        let a = derive_kek("correct horse battery staple", &salt, &KdfParams::LEGACY).expect("kdf a");
+        let b = derive_kek("correct horse battery staple", &salt, &KdfParams::LEGACY).expect("kdf b");
         assert_eq!(&*a, &*b);
-        let c = derive_kek("wrong horse", &salt).expect("kdf c");
+        let c = derive_kek("wrong horse", &salt, &KdfParams::LEGACY).expect("kdf c");
         assert_ne!(&*a, &*c);
+    }
+
+    #[test]
+    fn kdf_params_bounds() {
+        assert!(KdfParams::LEGACY.check_bounds().is_ok());
+        assert!(KdfParams { m_kib: 512 * 1024 * 1024, t: 3, p: 4 }
+            .check_bounds()
+            .is_err());
+        assert!(KdfParams { m_kib: 1024, t: 3, p: 4 }
+            .check_bounds()
+            .is_err());
+        assert!(KdfParams { m_kib: 65_536, t: 99, p: 4 }
+            .check_bounds()
+            .is_err());
+        assert!(!KdfParams::LEGACY.below_floor());
+        assert!(KdfParams { m_kib: 19_456, t: 2, p: 1 }.below_floor());
+    }
+
+    #[test]
+    fn header_mac_binds_key_and_bytes() {
+        let mk = random_bytes::<KEY_LEN>();
+        let mac = header_mac(&mk, b"header-bytes");
+        assert!(header_mac_verify(&mk, b"header-bytes", &mac));
+        assert!(!header_mac_verify(&mk, b"header-bytes!", &mac));
+        let other = random_bytes::<KEY_LEN>();
+        assert!(!header_mac_verify(&other, b"header-bytes", &mac));
     }
 
     #[test]
@@ -402,7 +539,7 @@ mod tests {
     #[test]
     fn wrap_unwrap_round_trip() {
         let salt = random_bytes::<SALT_LEN>();
-        let kek = derive_kek("hunter2-but-longer", &salt).expect("kdf");
+        let kek = derive_kek("hunter2-but-longer", &salt, &KdfParams::LEGACY).expect("kdf");
         let mk = random_bytes::<KEY_LEN>();
         let (nonce, wrapped) = wrap_master_key(&kek, &mk, b"slot-password").expect("wrap");
         let back = unwrap_master_key(&kek, &nonce, &wrapped, b"slot-password").expect("unwrap");

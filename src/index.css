@@ -147,7 +147,7 @@ input[type="password"]::-ms-clear {
 
 .neu-btn-primary {
   background-color: var(--neu-accent);
-  color: #ffffff;
+  color: var(--neu-on-accent, #ffffff);
   box-shadow: var(--neu-shadow-btn-primary);
   transition: background-color 150ms ease, box-shadow 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 150ms cubic-bezier(0.16, 1, 0.3, 1), opacity 150ms ease;
 }
@@ -181,11 +181,95 @@ input[type="password"]::-ms-clear {
 }
 
 .neu-input:focus {
-  box-shadow: var(--neu-shadow-inset), 0 0 0 2px var(--neu-accent-soft);
+  box-shadow: var(--neu-shadow-inset), 0 0 0 2px color-mix(in srgb, var(--neu-accent) 55%, transparent);
 }
 
 .neu-input-error {
   box-shadow: var(--neu-shadow-inset), 0 0 0 2px rgba(212, 61, 72, 0.48);
+}
+
+/* Neumorphic range slider (interface zoom), second design.
+   The first version read as a hollow ring floating over a
+   hairline. This one is a real groove with a filled run and
+   a solid knob:
+   - Track: a deep inset groove; the part left of the knob is
+     filled with the accent gradient. The fill width arrives
+     as the --fill custom property (percent of the range),
+     set inline by the component.
+   - Knob: a solid raised disc with a soft top light and an
+     accent core dot — it reads as a physical control, and it
+     grows slightly while dragged.
+   Sizes are rem-based so the control scales with the very
+   zoom it sets (in the font-size fallback path). */
+.neu-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 1.75rem;
+  background: transparent;
+  cursor: pointer;
+  --fill: 0%;
+}
+.neu-range::-webkit-slider-runnable-track {
+  height: 0.625rem;
+  border-radius: 999px;
+  background:
+    linear-gradient(
+      to right,
+      var(--neu-accent) 0%,
+      var(--neu-accent) var(--fill),
+      rgba(0, 0, 0, 0) var(--fill)
+    ),
+    var(--neu-surface);
+  box-shadow: var(--neu-shadow-inset);
+}
+.neu-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 1.375rem;
+  height: 1.375rem;
+  margin-top: -0.375rem;
+  border-radius: 50%;
+  border: none;
+  background:
+    radial-gradient(circle, var(--neu-accent) 0 21%, rgba(0, 0, 0, 0) 22%),
+    radial-gradient(circle at 35% 28%, rgba(255, 255, 255, 0.5), rgba(255, 255, 255, 0) 55%),
+    var(--neu-surface);
+  box-shadow: var(--neu-shadow-raised-sm);
+  transition: transform 120ms ease;
+}
+.neu-range:active::-webkit-slider-thumb {
+  transform: scale(1.12);
+}
+.neu-range::-moz-range-track {
+  height: 0.625rem;
+  border-radius: 999px;
+  background-color: var(--neu-surface);
+  box-shadow: var(--neu-shadow-inset);
+}
+.neu-range::-moz-range-progress {
+  height: 0.625rem;
+  border-radius: 999px;
+  background-color: var(--neu-accent);
+}
+.neu-range::-moz-range-thumb {
+  width: 1.375rem;
+  height: 1.375rem;
+  border-radius: 50%;
+  border: none;
+  background:
+    radial-gradient(circle, var(--neu-accent) 0 21%, rgba(0, 0, 0, 0) 22%),
+    radial-gradient(circle at 35% 28%, rgba(255, 255, 255, 0.5), rgba(255, 255, 255, 0) 55%),
+    var(--neu-surface);
+  box-shadow: var(--neu-shadow-raised-sm);
+  transition: transform 120ms ease;
+}
+.neu-range:active::-moz-range-thumb {
+  transform: scale(1.12);
+}
+.neu-range:focus-visible {
+  outline: 2px solid var(--neu-accent);
+  outline-offset: 2px;
+  border-radius: 999px;
 }
 
 /* Themed text selection. */
@@ -267,71 +351,20 @@ input[type="password"]::-ms-clear {
 
 /* Top fade for scroll views — content fades out at the top edge instead
    of being sliced mid-glyph by an invisible header. Apply to the
-   scroll container itself. */
-.neu-scroll-fade {
+   scroll container itself. The mask applies only once the container
+   is scrolled (useScrollFade toggles .is-scrolled): at rest the
+   first row used to sit permanently washed out under the fade. */
+.neu-scroll-fade.is-scrolled {
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 26px);
   mask-image: linear-gradient(to bottom, transparent 0, #000 26px);
 }
 
-/* Tactile Neumorphic Range Slider */
-input[type="range"].neu-range {
-  -webkit-appearance: none;
-  appearance: none;
-  height: 10px;
-  border-radius: 999px;
-  background-color: var(--neu-surface);
-  background-image: linear-gradient(
-    to right,
-    var(--neu-accent) 0 var(--fill, 50%),
-    transparent var(--fill, 50%) 100%
-  );
-  box-shadow: var(--neu-shadow-inset-sm);
-  outline: none;
-}
-
-input[type="range"].neu-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background-color: var(--neu-surface);
-  border: 2.5px solid var(--neu-accent);
-  box-shadow: var(--neu-shadow-raised-xs);
-  cursor: pointer;
-  transition: transform 140ms ease;
-}
-
-input[type="range"].neu-range::-webkit-slider-thumb:hover {
-  transform: scale(1.12);
-}
-
-input[type="range"].neu-range::-webkit-slider-thumb:active {
-  transform: scale(1.02);
-}
-
-input[type="range"].neu-range::-moz-range-track {
-  height: 10px;
-  border-radius: 999px;
-  background-color: var(--neu-surface);
-  box-shadow: var(--neu-shadow-inset-sm);
-}
-
-input[type="range"].neu-range::-moz-range-progress {
-  height: 10px;
-  border-radius: 999px;
-  background-color: var(--neu-accent);
-}
-
-input[type="range"].neu-range::-moz-range-thumb {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  border: 2.5px solid var(--neu-accent);
-  background-color: var(--neu-surface);
-  box-shadow: var(--neu-shadow-raised-xs);
-  cursor: pointer;
-}
+/* NOTE: an earlier slider generation's ruleset used to live
+   here (input[type="range"].neu-range, 10px track, hollow
+   ring thumb). Its higher specificity silently overrode the
+   current .neu-range design above — the shipped slider was
+   a blend of two designs, ring knob included. Deleted; the
+   one ruleset above is the slider's whole definition. */
 
 /* Wrong password shake */
 @keyframes neu-shake {

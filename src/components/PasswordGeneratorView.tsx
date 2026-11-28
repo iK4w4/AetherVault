@@ -1,8 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Plus, RefreshCw, Wand2 } from 'lucide-react';
 import { generatePassphrase, generateRandomPassword } from '../utils/password';
 import { NeuSwitch } from './NeuSwitch';
-import { StrengthMeter } from './StrengthMeter';
+import { useScrollFade } from './useScrollFade';
+
+/** Session history, held at module level: App unmounts this
+ * view on every section switch, and component state alone
+ * lost the whole history each time the user peeked at
+ * another section and came back. */
+let sessionHistory: string[] = [];
 
 interface PasswordGeneratorViewProps {
   onCopy: (value: string, label: string) => void;
@@ -24,23 +30,54 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
   const [excludeAmbiguous, setExcludeAmbiguous] = useState(false);
 
   // Passphrase mode
-  const [wordCount, setWordCount] = useState(8);
+  const [wordCount, setWordCount] = useState(6);
   const [separator, setSeparator] = useState('-');
   const [capitalize, setCapitalize] = useState(false);
   const [includeNumber, setIncludeNumber] = useState(true);
 
   const [generated, setGenerated] = useState('');
-  const [history, setHistory] = useState<string[]>([]);
+  const [generatedBits, setGeneratedBits] = useState(0);
+  const [history, setHistory] = useState<string[]>(sessionHistory);
   const [copiedMain, setCopiedMain] = useState(false);
   const [copiedHistIdx, setCopiedHistIdx] = useState<number | null>(null);
   const [generateError, setGenerateError] = useState('');
 
   const regenSeqRef = React.useRef(0);
+  const historyTimerRef = useRef<number | null>(null);
+  const copiedMainTimerRef = useRef<number | null>(null);
+  const copiedHistTimerRef = useRef<number | null>(null);
+  const scrollFadeRef = useScrollFade<HTMLDivElement>();
 
-  const regenerate = async () => {
+  useEffect(() => {
+    return () => {
+      if (historyTimerRef.current) window.clearTimeout(historyTimerRef.current);
+      if (copiedMainTimerRef.current) window.clearTimeout(copiedMainTimerRef.current);
+      if (copiedHistTimerRef.current) window.clearTimeout(copiedHistTimerRef.current);
+    };
+  }, []);
+
+  const recordHistory = (value: string) => {
+    setHistory((prev) => {
+      const nextHist = [value, ...prev.filter((p) => p !== value)].slice(0, 6);
+      sessionHistory = nextHist;
+      return nextHist;
+    });
+  };
+
+  /** Option changes (above all slider drags) regenerate on
+   * every tick; recording each one flooded the history with
+   * throwaway values nobody chose. A drag's final value is
+   * recorded once it settles; an explicit Generate click
+   * records immediately. */
+  const scheduleHistoryRecord = (value: string) => {
+    if (historyTimerRef.current) window.clearTimeout(historyTimerRef.current);
+    historyTimerRef.current = window.setTimeout(() => recordHistory(value), 700);
+  };
+
+  const regenerate = async (fromUser = false) => {
     const seq = ++regenSeqRef.current;
     try {
-      const next =
+      const result =
         mode === 'password'
           ? await generateRandomPassword({
               length,
@@ -58,15 +95,25 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
             });
       // Ignore stale results if the options changed while generating.
       if (seq !== regenSeqRef.current) return;
+      const next = result.value;
       setGenerateError('');
       setGenerated(next);
-      setHistory((prev) => [next, ...prev.filter((p) => p !== next)].slice(0, 6));
+      setGeneratedBits(result.entropyBits);
+      if (fromUser) {
+        if (historyTimerRef.current) window.clearTimeout(historyTimerRef.current);
+        recordHistory(next);
+      } else {
+        scheduleHistoryRecord(next);
+      }
     } catch (err) {
       if (seq !== regenSeqRef.current) return;
       setGenerateError(
         err instanceof Error ? err.message : 'Could not generate a password.'
       );
-      setGenerated('');
+      // Keep the last good password on screen: clearing it
+      // (the old behavior) destroyed a value the user may
+      // already have copied into a signup form, over a
+      // failure that says nothing about that value.
     }
   };
 
@@ -90,18 +137,19 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
     if (!generated) return;
     onCopy(generated, 'Generated Password');
     setCopiedMain(true);
-    setTimeout(() => setCopiedMain(false), 1600);
+    if (copiedMainTimerRef.current) window.clearTimeout(copiedMainTimerRef.current);
+    copiedMainTimerRef.current = window.setTimeout(() => setCopiedMain(false), 1600);
   };
 
   const enabledPoolCount = [uppercase, lowercase, numbers, symbols].filter(Boolean).length;
 
   return (
-    <div className="flex-1 h-full overflow-y-auto pr-1 neu-scroll-fade">
-      <div className="max-w-3xl mx-auto space-y-6 pt-3 pb-8">
+    <div ref={scrollFadeRef} className="flex-1 h-full overflow-y-auto pr-1 neu-scroll-fade">
+      <div className="max-w-3xl mx-auto space-y-6 pt-3 pb-10">
         <div className="neu-raised rounded-[22px] p-6 lg:p-8 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3.5">
-              <div className="neu-inset-sm w-12 h-12 rounded-[16px] flex items-center justify-center shrink-0">
+              <div className="neu-inset-sm w-11 h-11 rounded-[14px] flex items-center justify-center shrink-0">
                 <Wand2 className="w-5 h-5 text-[var(--neu-accent)]" />
               </div>
               <div>
@@ -118,7 +166,7 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
               <button
                 type="button"
                 onClick={() => setMode('password')}
-                className={`px-4 py-2 rounded-[11px] text-xs font-semibold transition-all whitespace-nowrap ${
+                className={`px-4 py-2 rounded-[10px] text-xs font-semibold transition-all whitespace-nowrap ${
                   mode === 'password'
                     ? 'neu-raised-xs text-[var(--neu-accent)]'
                     : 'text-[var(--neu-text-muted)]'
@@ -129,7 +177,7 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
               <button
                 type="button"
                 onClick={() => setMode('passphrase')}
-                className={`px-4 py-2 rounded-[11px] text-xs font-semibold transition-all whitespace-nowrap ${
+                className={`px-4 py-2 rounded-[10px] text-xs font-semibold transition-all whitespace-nowrap ${
                   mode === 'passphrase'
                     ? 'neu-raised-xs text-[var(--neu-accent)]'
                     : 'text-[var(--neu-text-muted)]'
@@ -149,7 +197,7 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
               <div className="flex items-center gap-2.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => void regenerate()}
+                  onClick={() => void regenerate(true)}
                   aria-label="Generate new password"
                   className="neu-btn w-11 h-11 rounded-[14px] flex items-center justify-center text-[var(--neu-text-muted)] hover:text-[var(--neu-accent)]"
                 >
@@ -180,7 +228,15 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
                 {generateError}
               </p>
             )}
-            <StrengthMeter password={generated} showCrackTime />
+            {generated && (
+              <p className="text-xs text-[var(--neu-text-muted)]">
+                Strength:{' '}
+                <span className="font-semibold text-[var(--neu-text)]">
+                  at least {Math.floor(generatedBits)} bits
+                </span>{' '}
+                — computed from how this was generated, not estimated.
+              </p>
+            )}
 
             {onUseInNewEntry && (
               <div className="flex justify-end pt-1">
@@ -188,7 +244,7 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
                   type="button"
                   onClick={() => onUseInNewEntry(generated)}
                   disabled={!generated}
-                  className="neu-btn px-4 py-2 rounded-[12px] text-xs font-semibold text-[var(--neu-accent)] flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+                  className="neu-btn px-4 py-2 rounded-[14px] text-xs font-semibold text-[var(--neu-accent)] flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Save as New Login</span>
@@ -282,7 +338,7 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
                 <span className="block text-sm font-medium text-[var(--neu-text)]">
                   Word Separator
                 </span>
-                <div className="grid grid-cols-4 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   {[
                     { val: '-', label: 'Dash (-)' },
                     { val: '.', label: 'Dot (.)' },
@@ -292,8 +348,9 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
                     <button
                       key={sep.val}
                       type="button"
+                      aria-pressed={separator === sep.val}
                       onClick={() => setSeparator(sep.val)}
-                      className={`py-2.5 px-3 rounded-[12px] text-xs font-medium whitespace-nowrap transition-all ${
+                      className={`py-2.5 px-3 rounded-[14px] text-xs font-medium whitespace-nowrap transition-all ${
                         separator === sep.val
                           ? 'neu-inset-sm text-[var(--neu-accent)] font-semibold'
                           : 'neu-btn text-[var(--neu-text-muted)]'
@@ -323,7 +380,7 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
 
         {/* Session Generated History */}
         {history.length > 1 && (
-          <div className="neu-raised rounded-[22px] p-6 space-y-3">
+          <div className="neu-raised rounded-[22px] p-6 lg:p-8 space-y-3">
             <h2 className="text-sm font-semibold text-[var(--neu-text)]">
               Recent This Session
             </h2>
@@ -341,7 +398,8 @@ export const PasswordGeneratorView: React.FC<PasswordGeneratorViewProps> = ({
                     onClick={() => {
                       onCopy(item, 'Password');
                       setCopiedHistIdx(idx);
-                      setTimeout(() => setCopiedHistIdx(null), 1500);
+                      if (copiedHistTimerRef.current) window.clearTimeout(copiedHistTimerRef.current);
+                      copiedHistTimerRef.current = window.setTimeout(() => setCopiedHistIdx(null), 1500);
                     }}
                     className="neu-btn px-3 py-1.5 rounded-[10px] text-xs font-medium whitespace-nowrap shrink-0"
                   >

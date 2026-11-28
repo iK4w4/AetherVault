@@ -23,6 +23,7 @@ import {
 } from '../utils/password';
 import { formatTotpStorage, isValidTotpSecret } from '../utils/totp';
 import { MasterPasswordPrompt } from './ConfirmDialog';
+import { useFocusTrap } from './useFocusTrap';
 import { StrengthMeter } from './StrengthMeter';
 import { TotpWidget } from './TotpWidget';
 
@@ -33,7 +34,12 @@ interface EntryEditorModalProps {
   prefillPassword?: string;
   existingTags?: string[];
   unlockedViaRecovery?: boolean;
-  onSave: (entryData: VaultEntry, previousPassword?: string) => Promise<void>;
+  /** Resolves true only when the entry actually reached
+   * disk — the master-password prompt stays open on false so
+   * a failed save can be retried without re-entering
+   * everything (and without a second prompt round-trip being
+   * the only feedback). */
+  onSave: (entryData: VaultEntry, previousPassword?: string) => Promise<boolean>;
   onClose: () => void;
   onCopy: (value: string, label: string) => void;
 }
@@ -97,14 +103,28 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
   } | null>(null);
 
   const titleInputRef = useRef<HTMLInputElement>(null);
+  const focusTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (focusTimerRef.current) window.clearTimeout(focusTimerRef.current);
+      if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) {
-      // Don't leave secrets in state after the modal closes.
+      // Don't leave secrets in state after the modal closes —
+      // ALL of them: the card number and ID/passport number
+      // used to survive here (only password/TOTP/CVV/PIN were
+      // cleared), as did custom-field values.
       setPassword('');
       setTotpSecret('');
+      setCardNumber('');
       setCardCvv('');
       setCardPin('');
+      setIdNumber('');
+      setCustomFields([]);
       return;
     }
     setErrors({});
@@ -158,10 +178,21 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
       setCustomFields([]);
     }
     setTagInput('');
-    setTimeout(() => titleInputRef.current?.focus(), 40);
+    if (focusTimerRef.current) window.clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = window.setTimeout(() => titleInputRef.current?.focus(), 40);
   }, [open, initialEntry, defaultCategory, prefillPassword]);
 
-  const validate = (): boolean => {
+  /** Field key -> input element id, for aria-describedby
+   * wiring and focus-first-invalid after a failed save. */
+  const FIELD_IDS: Record<string, string> = {
+    title: 'entry-title',
+    url: 'entry-url',
+    totpSecret: 'entry-totp',
+    cardExpiry: 'card-expiry',
+    email: 'id-email',
+  };
+
+  const validate = (): Record<string, string> => {
     const nextErrors: Record<string, string> = {};
     if (!title.trim()) {
       nextErrors.title = 'Please enter a title for this entry.';
@@ -172,7 +203,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
       }
       if (totpSecret.trim() && !isValidTotpSecret(totpSecret)) {
         nextErrors.totpSecret =
-          'Enter a valid Base32 secret (A-Z, 2-7) or an otpauth:// authenticator URI.';
+          'Enter a valid Base32 secret (A-Z, 2-7), a Steam secret (steam:// or base64), or an otpauth:// authenticator URI.';
       }
     }
     if (category === 'card' && cardExpiry.trim()) {
@@ -185,11 +216,21 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
       nextErrors.email = 'Enter a valid email address.';
     }
     setErrors(nextErrors);
-    return Object.keys(nextErrors).length === 0;
+    return nextErrors;
   };
 
   const prepareSave = () => {
-    if (!validate()) return;
+    const nextErrors = validate();
+    const firstInvalidKey = Object.keys(nextErrors)[0];
+    if (firstInvalidKey) {
+      // Move focus to the first invalid field: the errors
+      // render below their inputs, and a keyboard user
+      // submitting from the footer otherwise gets no signal
+      // about where the problem is.
+      const targetId = FIELD_IDS[firstInvalidKey];
+      if (targetId) document.getElementById(targetId)?.focus();
+      return;
+    }
     const now = Date.now();
     const extraTags = tagInput
       .split(',')
@@ -230,6 +271,12 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
       createdAt: initialEntry?.createdAt || now,
       updatedAt: now,
       trashedAt: initialEntry?.trashedAt || null,
+      // The mute is a property of the entry, not of the
+      // password: carrying it through is what lets App clear
+      // it ONLY when the password actually changed (its
+      // documented rule). Rebuilding without it silently
+      // un-muted the entry on any edit at all.
+      auditMuted: initialEntry?.auditMuted,
       ...(category === 'login'
         ? {
             username: username.trim(),
@@ -271,8 +318,13 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
 
   const prepareSaveRef = useRef(prepareSave);
   const onCloseRef = useRef(onClose);
-  prepareSaveRef.current = prepareSave;
-  onCloseRef.current = onClose;
+  useEffect(() => {
+    prepareSaveRef.current = prepareSave;
+    onCloseRef.current = onClose;
+  });
+
+  const modalRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(modalRef, open && !askMasterPassword);
 
   useEffect(() => {
     if (!open || askMasterPassword) return;
@@ -304,7 +356,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
 
   const handleQuickGenerate = async () => {
     try {
-      const generated =
+      const generated = (
         genMode === 'chars'
           ? await generateRandomPassword({
               length: genLength,
@@ -319,7 +371,8 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
               separator: '-',
               capitalize: false,
               includeNumber: true,
-            });
+            })
+      ).value;
       setGenError('');
       setPassword(generated);
       setShowPassword(true);
@@ -334,7 +387,8 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
     if (!password) return;
     onCopy(password, 'Password');
     setCopiedPw(true);
-    setTimeout(() => setCopiedPw(false), 1500);
+    if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = window.setTimeout(() => setCopiedPw(false), 1500);
   };
 
   const addCustomField = () => {
@@ -376,7 +430,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
           if (e.target === e.currentTarget) onClose();
         }}
       >
-        <div className="neu-raised w-full max-w-2xl max-h-[90vh] rounded-[24px] flex flex-col overflow-hidden">
+        <div ref={modalRef} className="neu-raised w-full max-w-2xl max-h-[90vh] rounded-[22px] flex flex-col overflow-hidden">
           <div className="px-6 py-5 flex items-center justify-between gap-4 border-b border-[var(--neu-divider)] shrink-0">
             <h2 id="editor-modal-title" className="text-lg font-semibold text-[var(--neu-text)]">
               {initialEntry ? 'Edit Entry' : 'New Vault Entry'}
@@ -386,7 +440,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                 type="button"
                 onClick={() => setFavorite((v) => !v)}
                 aria-label={favorite ? 'Remove favorite' : 'Mark as favorite'}
-                className={`neu-btn w-9 h-9 rounded-[12px] flex items-center justify-center ${
+                className={`neu-btn w-9 h-9 rounded-[14px] flex items-center justify-center ${
                   favorite ? 'neu-btn-pressed' : ''
                 }`}
               >
@@ -400,7 +454,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                 type="button"
                 onClick={onClose}
                 aria-label="Close editor"
-                className="neu-btn w-9 h-9 rounded-[12px] flex items-center justify-center text-[var(--neu-text-muted)]"
+                className="neu-btn w-9 h-9 rounded-[14px] flex items-center justify-center text-[var(--neu-text-muted)]"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -415,13 +469,13 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
             className="flex-1 overflow-y-auto px-6 py-5 space-y-5"
           >
             {!initialEntry && (
-              <div className="neu-inset-sm p-1.5 rounded-[16px] grid grid-cols-4 gap-1.5">
+              <div className="neu-inset-sm p-1.5 rounded-[16px] grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                 {categories.map((cat) => (
                   <button
                     key={cat.id}
                     type="button"
                     onClick={() => setCategory(cat.id)}
-                    className={`py-2 rounded-[12px] text-xs font-semibold transition-all whitespace-nowrap ${
+                    className={`py-2 rounded-[14px] text-xs font-semibold transition-all whitespace-nowrap ${
                       category === cat.id
                         ? 'neu-raised-xs text-[var(--neu-accent)]'
                         : 'text-[var(--neu-text-muted)] hover:text-[var(--neu-text)]'
@@ -449,12 +503,14 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                 placeholder="e.g. GitHub, Corporate Card, Passport"
                 spellCheck={false}
                 autoComplete="off"
+                aria-invalid={errors.title ? true : undefined}
+                aria-describedby={errors.title ? 'entry-title-error' : undefined}
                 className={`neu-input w-full rounded-[14px] px-4 py-3 text-sm ${
                   errors.title ? 'neu-input-error' : ''
                 }`}
               />
               {errors.title && (
-                <p className="text-xs font-medium text-[var(--neu-danger)]">{errors.title}</p>
+                <p id="entry-title-error" role="alert" className="text-xs font-medium text-[var(--neu-danger)]">{errors.title}</p>
               )}
             </div>
 
@@ -507,7 +563,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                   )}
 
                   {showInlineGen && (
-                    <div className="neu-inset-sm rounded-[15px] p-3.5 space-y-3">
+                    <div className="neu-inset-sm rounded-[14px] p-3.5 space-y-3">
                       <div className="flex items-center justify-between gap-3">
                         <div className="flex items-center gap-1.5">
                           <button
@@ -604,7 +660,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                       )}
                     </button>
                   </div>
-                  <StrengthMeter password={password} />
+                  <StrengthMeter password={password} userInputs={[title, username]} />
                 </div>
 
                 <div className="space-y-1.5">
@@ -622,12 +678,14 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                     placeholder="https://example.com"
                     spellCheck={false}
                     autoComplete="off"
+                    aria-invalid={errors.url ? true : undefined}
+                    aria-describedby={errors.url ? 'entry-url-error' : undefined}
                     className={`neu-input w-full rounded-[14px] px-4 py-3 text-sm ${
                       errors.url ? 'neu-input-error' : ''
                     }`}
                   />
                   {errors.url && (
-                    <p className="text-xs font-medium text-[var(--neu-danger)]">{errors.url}</p>
+                    <p id="entry-url-error" role="alert" className="text-xs font-medium text-[var(--neu-danger)]">{errors.url}</p>
                   )}
                 </div>
 
@@ -644,12 +702,14 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                       if (errors.totpSecret) setErrors((prev) => ({ ...prev, totpSecret: '' }));
                     }}
                     placeholder="e.g. JBSWY3DPEHPK3PXP or otpauth://totp/..."
+                    aria-invalid={errors.totpSecret ? true : undefined}
+                    aria-describedby={errors.totpSecret ? 'entry-totp-error' : undefined}
                     className={`neu-input w-full rounded-[14px] px-4 py-3 font-mono text-sm ${
                       errors.totpSecret ? 'neu-input-error' : ''
                     }`}
                   />
                   {errors.totpSecret && (
-                    <p className="text-xs font-medium text-[var(--neu-danger)]">
+                    <p id="entry-totp-error" role="alert" className="text-xs font-medium text-[var(--neu-danger)]">
                       {errors.totpSecret}
                     </p>
                   )}
@@ -724,12 +784,14 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                         if (errors.cardExpiry) setErrors((prev) => ({ ...prev, cardExpiry: '' }));
                       }}
                       placeholder="MM/YY"
+                      aria-invalid={errors.cardExpiry ? true : undefined}
+                      aria-describedby={errors.cardExpiry ? 'card-expiry-error' : undefined}
                       className={`neu-input w-full rounded-[14px] px-4 py-3 font-mono text-sm ${
                         errors.cardExpiry ? 'neu-input-error' : ''
                       }`}
                     />
                     {errors.cardExpiry && (
-                      <p className="text-xs font-medium text-[var(--neu-danger)]">
+                      <p id="card-expiry-error" role="alert" className="text-xs font-medium text-[var(--neu-danger)]">
                         {errors.cardExpiry}
                       </p>
                     )}
@@ -802,12 +864,14 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                         setEmail(e.target.value);
                         if (errors.email) setErrors((prev) => ({ ...prev, email: '' }));
                       }}
+                      aria-invalid={errors.email ? true : undefined}
+                      aria-describedby={errors.email ? 'id-email-error' : undefined}
                       className={`neu-input w-full rounded-[14px] px-4 py-3 text-sm ${
                         errors.email ? 'neu-input-error' : ''
                       }`}
                     />
                     {errors.email && (
-                      <p className="text-xs font-medium text-[var(--neu-danger)]">{errors.email}</p>
+                      <p id="id-email-error" role="alert" className="text-xs font-medium text-[var(--neu-danger)]">{errors.email}</p>
                     )}
                   </div>
                   <div className="space-y-1.5">
@@ -883,7 +947,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                   placeholder="Add tag & press Enter..."
                   spellCheck={false}
                   autoComplete="off"
-                  className="neu-input flex-1 min-w-[160px] rounded-[12px] px-3.5 py-2 text-xs"
+                  className="neu-input flex-1 min-w-[160px] rounded-[14px] px-3.5 py-2 text-xs"
                 />
               </div>
               {existingTags.filter((t) => !tags.includes(t)).length > 0 && (
@@ -929,20 +993,20 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                     value={field.label}
                     onChange={(e) => updateCustomField(field.id, { label: e.target.value })}
                     placeholder="Label"
-                    className="neu-input w-1/3 rounded-[12px] px-3 py-2.5 text-xs"
+                    className="neu-input w-1/3 rounded-[14px] px-3 py-2.5 text-xs"
                   />
                   <input
                     type={field.hidden ? 'password' : 'text'}
                     value={field.value}
                     onChange={(e) => updateCustomField(field.id, { value: e.target.value })}
                     placeholder="Value"
-                    className="neu-input flex-1 rounded-[12px] px-3 py-2.5 text-xs font-mono"
+                    className="neu-input flex-1 rounded-[14px] px-3 py-2.5 text-xs font-mono"
                   />
                   <button
                     type="button"
                     onClick={() => updateCustomField(field.id, { hidden: !field.hidden })}
                     aria-label={field.hidden ? 'Show field value' : 'Mask field value'}
-                    className="neu-btn w-9 h-9 rounded-[11px] flex items-center justify-center text-[var(--neu-text-muted)] shrink-0"
+                    className="neu-btn w-9 h-9 rounded-[14px] flex items-center justify-center text-[var(--neu-text-muted)] shrink-0"
                   >
                     {field.hidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                   </button>
@@ -950,7 +1014,7 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
                     type="button"
                     onClick={() => removeCustomField(field.id)}
                     aria-label="Remove custom field"
-                    className="neu-btn w-9 h-9 rounded-[11px] flex items-center justify-center text-[var(--neu-text-muted)] hover:text-[var(--neu-danger)] shrink-0"
+                    className="neu-btn w-9 h-9 rounded-[14px] flex items-center justify-center text-[var(--neu-text-muted)] hover:text-[var(--neu-danger)] shrink-0"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -1008,7 +1072,18 @@ export const EntryEditorModal: React.FC<EntryEditorModalProps> = ({
         onCancel={() => setAskMasterPassword(false)}
         onVerified={async () => {
           if (!pendingEntry) return;
-          await onSave(pendingEntry.entry, pendingEntry.previousPassword);
+          const saved = await onSave(pendingEntry.entry, pendingEntry.previousPassword);
+          if (!saved) {
+            // Keep the prompt OPEN with the failure visible
+            // inside it: closing here (the old behavior) threw
+            // the user back to the editor with nothing but a
+            // transient toast, and retrying cost a second full
+            // password prompt. Throwing routes the message into
+            // the prompt's own error line.
+            throw new Error(
+              'The vault file could not be written — nothing was saved. Check the file is not locked by another program, then try again.'
+            );
+          }
           setAskMasterPassword(false);
         }}
       />

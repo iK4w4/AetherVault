@@ -82,8 +82,53 @@ interface ContextMenuProviderProps {
 export const ContextMenuProvider: React.FC<ContextMenuProviderProps> = ({ onCopy }) => {
   const [menu, setMenu] = useState<MenuState | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
 
-  const close = useCallback(() => setMenu(null), []);
+  // Focus returns to whatever had it before the menu opened
+  // only for deliberate closes (item picked, Escape). Passive
+  // closes — scroll, resize, clicking elsewhere — must not
+  // yank focus back into the field the user just scrolled
+  // away from to read something else.
+  const close = useCallback((restoreFocus = true) => {
+    setMenu(null);
+    if (restoreFocus && previouslyFocusedRef.current?.isConnected) {
+      previouslyFocusedRef.current.focus();
+    }
+    previouslyFocusedRef.current = null;
+  }, []);
+
+  // Keyboard support for the menu: focus the first enabled
+  // item when it opens (it declares role="menu" — a keyboard
+  // user must be able to reach it), arrows/Home/End move
+  // between items.
+  useEffect(() => {
+    if (!menu) return;
+    const items = Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled])'
+      ) || []
+    );
+    items[0]?.focus();
+  }, [menu]);
+
+  const handleMenuKeyDown = (e: React.KeyboardEvent) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const items = Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled])'
+      ) || []
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    let next = current;
+    if (e.key === 'ArrowDown') next = (current + 1) % items.length;
+    else if (e.key === 'ArrowUp')
+      next = (current - 1 + items.length) % items.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = items.length - 1;
+    items[next]?.focus();
+  };
 
   const copyText = useCallback(
     (text: string) => {
@@ -219,6 +264,13 @@ export const ContextMenuProvider: React.FC<ContextMenuProviderProps> = ({ onCopy
         setMenu(null);
         return;
       }
+      // Capture the focused element NOW, at open time: by the
+      // time an effect runs, the menu has already taken focus,
+      // and a re-open while the menu is up would record one of
+      // the menu's own (about to be detached) items as the
+      // element to restore focus to.
+      previouslyFocusedRef.current =
+        (document.activeElement as HTMLElement | null) ?? null;
       // Clamp to the viewport so the menu never runs off-screen.
       const w = 224;
       const h = items.length * 37 + 14;
@@ -228,12 +280,12 @@ export const ContextMenuProvider: React.FC<ContextMenuProviderProps> = ({ onCopy
     };
 
     const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) close();
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) close(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
     };
-    const onScroll = () => close();
+    const onScroll = () => close(false);
 
     window.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('mousedown', onPointerDown);
@@ -256,6 +308,7 @@ export const ContextMenuProvider: React.FC<ContextMenuProviderProps> = ({ onCopy
       ref={menuRef}
       data-context-menu
       role="menu"
+      onKeyDown={handleMenuKeyDown}
       className="neu-raised fixed z-[200] w-56 rounded-[14px] p-1.5"
       style={{ left: menu.x, top: menu.y }}
     >

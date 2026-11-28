@@ -6,6 +6,14 @@
 //! (not `Instant`) is used throughout so the lockout survives
 //! restarts. A successful unlock resets the file; an expired
 //! lockout is treated as a fresh count.
+//!
+//! Honesty note: the sidecar is NOT authenticated. Anyone who
+//! can write the vault's folder can delete or rewrite it and
+//! reset the lockout — it is a speed bump against guessing
+//! through this app's UI, not a security boundary. The actual
+//! barrier against an attacker holding `vault.dat` is the
+//! Argon2id derivation itself; the throttle only slows down
+//! attempts made through the app.
 
 use std::path::{Path, PathBuf};
 

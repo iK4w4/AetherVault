@@ -20,13 +20,18 @@ Build (Windows)
 
 Output: src-tauri/target/release/aethervault.exe
         (rename to AetherVault.exe) — PE32+ GUI x86-64,
-        portable, ~4.8 MB, no installer.
+        portable, ~10.6 MB, no installer.
 
 Build (Linux, cross-compiling for Windows)
 -------------------------------------------
   npm install
   npm run tauri build -- --runner cargo-xwin \
       --target x86_64-pc-windows-msvc
+
+  Output: src-tauri/target/x86_64-pc-windows-msvc/release/aethervault.exe
+          (rename to AetherVault.exe) — the target-triple folder
+          is part of the path; there is no plain target/release
+          output on a cross-build.
 
   Run with: PATH including ~/.cargo/bin and the llvm-mingw
   bin/ directory; XWIN_ACCEPT_LICENSE=1; CARGO_TARGET_DIR

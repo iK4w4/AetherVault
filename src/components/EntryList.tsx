@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { DuplicateGroup, SidebarSection, VaultEntry } from '../types/vault';
+import { useScrollFade } from './useScrollFade';
 
 export type SortMode = 'recent' | 'title';
 
@@ -58,7 +59,7 @@ const EMPTY_CATEGORY_COPY: Partial<
 > = {
   favorites: {
     title: 'No favorites pinned yet',
-    subtitle: 'Star your most-used logins or cards to keep them at the top and in the system tray.',
+    subtitle: 'Star your most-used logins or cards to keep them at the top of every list.',
     cta: 'Add Entry',
   },
   totp: {
@@ -83,6 +84,98 @@ const EMPTY_CATEGORY_COPY: Partial<
   },
 };
 
+function entrySubtitle(entry: VaultEntry): string {
+  if (entry.category === 'login') return entry.username || entry.url || 'Login credential';
+  if (entry.category === 'card') {
+    const digits = (entry.cardNumber || '').replace(/\D/g, '');
+    return digits.length >= 4 ? `•••• ${digits.slice(-4)}` : entry.cardholderName || 'Payment card';
+  }
+  if (entry.category === 'identity') return entry.email || entry.fullName || 'Identity profile';
+  return entry.notes?.split('\n')[0]?.slice(0, 48) || 'Secure note';
+}
+
+function CategoryAvatar({ entry }: { entry: VaultEntry }) {
+  if (entry.category === 'login') {
+    const initial = entry.title.trim().charAt(0).toUpperCase();
+    return initial ? (
+      <span className="text-sm font-bold text-[var(--neu-accent)]">{initial}</span>
+    ) : (
+      <Globe className="w-4 h-4 text-[var(--neu-accent)]" />
+    );
+  }
+  switch (entry.category) {
+    case 'card':
+      return <CreditCard className="w-4 h-4 text-[var(--neu-accent)]" />;
+    case 'identity':
+      return <UserCheck className="w-4 h-4 text-[var(--neu-accent)]" />;
+    default:
+      return <FileText className="w-4 h-4 text-[var(--neu-accent)]" />;
+  }
+}
+
+interface EntryRowProps {
+  entry: VaultEntry;
+  selected: boolean;
+  /** Roving tabindex: only the selected row (or the first,
+   * when nothing is selected) is a Tab stop — the listbox
+   * model. Arrow keys move the selection, not Tab. */
+  tabbable: boolean;
+  onSelectEntry: (id: string) => void;
+  registerRef: (id: string, el: HTMLButtonElement | null) => void;
+}
+
+/**
+ * One list row, memoized: with the old inline map, any state
+ * change in the list (a keystroke in search, a selection
+ * change) re-rendered every row. Rows now re-render only when
+ * their own entry object or selection flag changes.
+ * `content-visibility` lets the browser skip layout/paint for
+ * off-screen rows in long lists.
+ */
+const EntryRow = React.memo<EntryRowProps>(({ entry, selected, tabbable, onSelectEntry, registerRef }) => {
+  return (
+    <button
+      ref={(el) => registerRef(entry.id, el)}
+      type="button"
+      role="option"
+      aria-selected={selected}
+      tabIndex={tabbable ? 0 : -1}
+      onClick={() => onSelectEntry(entry.id)}
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 64px' }}
+      className={`w-full text-left rounded-[16px] px-3.5 py-3 flex items-center gap-3 transition-all ${
+        selected ? 'neu-inset-sm' : 'hover:bg-black/[0.025] dark:hover:bg-white/[0.025]'
+      }`}
+    >
+      <div className="neu-raised-xs w-10 h-10 rounded-[14px] flex items-center justify-center shrink-0">
+        <CategoryAvatar entry={entry} />
+      </div>
+
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center justify-between gap-2">
+          <span
+            className={`text-sm font-semibold truncate ${
+              selected ? 'text-[var(--neu-accent)]' : 'text-[var(--neu-text)]'
+            }`}
+          >
+            {entry.title}
+          </span>
+          <span className="flex items-center gap-1.5 shrink-0">
+            {entry.totpSecret && (
+              <ShieldCheck className="w-3.5 h-3.5 text-[var(--neu-accent)]" role="img" aria-label="2FA enabled" />
+            )}
+            {entry.favorite && (
+              <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" role="img" aria-label="Favorite" />
+            )}
+          </span>
+        </div>
+        <div className="text-xs text-[var(--neu-text-muted)] truncate mt-0.5">
+          {entrySubtitle(entry)}
+        </div>
+      </div>
+    </button>
+  );
+});
+
 export const EntryList: React.FC<EntryListProps> = ({
   entries,
   totalVaultCount,
@@ -103,40 +196,33 @@ export const EntryList: React.FC<EntryListProps> = ({
   searchInputRef,
 }) => {
   const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const scrollFadeRef = useScrollFade<HTMLDivElement>();
 
   useEffect(() => {
     if (!selectedId) return;
-    itemRefs.current[selectedId]?.scrollIntoView({ block: 'nearest' });
+    const el = itemRefs.current[selectedId];
+    el?.scrollIntoView({ block: 'nearest' });
+    // Focus follows the selection only when focus is already
+    // inside the list (arrow-key browsing): yanking focus out
+    // of the search box or the detail pane on every selection
+    // change would be worse than the gap this closes.
+    const active = document.activeElement as HTMLElement | null;
+    if (
+      el &&
+      active &&
+      active !== el &&
+      Object.values(itemRefs.current).includes(active as HTMLButtonElement)
+    ) {
+      el.focus();
+    }
   }, [selectedId]);
 
-  const getSubtitle = (entry: VaultEntry) => {
-    if (entry.category === 'login') return entry.username || entry.url || 'Login credential';
-    if (entry.category === 'card') {
-      const digits = (entry.cardNumber || '').replace(/\D/g, '');
-      return digits.length >= 4 ? `•••• ${digits.slice(-4)}` : entry.cardholderName || 'Payment card';
-    }
-    if (entry.category === 'identity') return entry.email || entry.fullName || 'Identity profile';
-    return entry.notes?.split('\n')[0]?.slice(0, 48) || 'Secure note';
-  };
-
-  const renderCategoryAvatar = (entry: VaultEntry) => {
-    if (entry.category === 'login') {
-      const initial = entry.title.trim().charAt(0).toUpperCase();
-      return initial ? (
-        <span className="text-sm font-bold text-[var(--neu-accent)]">{initial}</span>
-      ) : (
-        <Globe className="w-4 h-4 text-[var(--neu-accent)]" />
-      );
-    }
-    switch (entry.category) {
-      case 'card':
-        return <CreditCard className="w-4 h-4 text-[var(--neu-accent)]" />;
-      case 'identity':
-        return <UserCheck className="w-4 h-4 text-[var(--neu-accent)]" />;
-      default:
-        return <FileText className="w-4 h-4 text-[var(--neu-accent)]" />;
-    }
-  };
+  const registerRef = React.useCallback(
+    (id: string, el: HTMLButtonElement | null) => {
+      itemRefs.current[id] = el;
+    },
+    []
+  );
 
   const handleListKeyDown = (e: React.KeyboardEvent) => {
     if (entries.length === 0) return;
@@ -170,7 +256,7 @@ export const EntryList: React.FC<EntryListProps> = ({
     <section
       aria-label="Vault entries"
       onKeyDown={handleListKeyDown}
-      className="w-full lg:w-[340px] xl:w-[370px] shrink-0 h-full flex flex-col neu-raised rounded-[22px] p-4 gap-3.5"
+      className="w-full lg:w-[21.25rem] xl:w-[23.125rem] shrink-0 h-full flex flex-col neu-raised rounded-[22px] p-4 gap-3.5"
     >
       <div className="flex items-center justify-between gap-2 px-1">
         <div>
@@ -199,7 +285,7 @@ export const EntryList: React.FC<EntryListProps> = ({
             type="button"
             disabled={entries.length === 0}
             onClick={onEmptyTrash}
-            className="neu-btn px-3.5 py-2 rounded-[12px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            className="neu-btn px-3.5 py-2 rounded-[14px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
             style={{ color: entries.length > 0 ? 'var(--neu-danger)' : undefined }}
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -210,7 +296,7 @@ export const EntryList: React.FC<EntryListProps> = ({
             type="button"
             onClick={onAddEntry}
             data-tip="New Entry (Ctrl+N)"
-            className="neu-btn-primary px-3.5 py-2 rounded-[12px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            className="neu-btn-primary px-3.5 py-2 rounded-[14px] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>New Entry</span>
@@ -292,7 +378,12 @@ export const EntryList: React.FC<EntryListProps> = ({
         </button>
       )}
 
-      <div className="flex-1 overflow-y-auto space-y-2 pr-1 pt-2 neu-scroll-fade">
+      <div
+        ref={scrollFadeRef}
+        role={entries.length > 0 ? 'listbox' : undefined}
+        aria-label={entries.length > 0 ? 'Entries' : undefined}
+        className="flex-1 overflow-y-auto space-y-2 pr-1 pt-2 neu-scroll-fade"
+      >
         {entries.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-4 py-10 space-y-4">
             <div className="neu-inset w-14 h-14 rounded-[18px] flex items-center justify-center">
@@ -358,7 +449,7 @@ export const EntryList: React.FC<EntryListProps> = ({
                       onSearchChange('');
                       onSelectTag(null);
                     }}
-                    className="neu-btn px-4 py-2 rounded-[12px] text-xs font-medium"
+                    className="neu-btn px-4 py-2 rounded-[14px] text-xs font-medium"
                   >
                     Clear Filters
                   </button>
@@ -367,58 +458,16 @@ export const EntryList: React.FC<EntryListProps> = ({
             )}
           </div>
         ) : (
-          entries.map((entry) => {
-            const selected = entry.id === selectedId;
-            return (
-              <button
-                key={entry.id}
-                ref={(el) => {
-                  itemRefs.current[entry.id] = el;
-                }}
-                type="button"
-                aria-current={selected ? 'true' : undefined}
-                onClick={() => onSelectEntry(entry.id)}
-                className={`w-full text-left rounded-[16px] px-3.5 py-3 flex items-center gap-3 transition-all ${
-                  selected
-                    ? 'neu-inset-sm'
-                    : 'hover:bg-black/[0.025] dark:hover:bg-white/[0.025]'
-                }`}
-              >
-                <div className="neu-raised-xs w-10 h-10 rounded-[12px] flex items-center justify-center shrink-0">
-                  {renderCategoryAvatar(entry)}
-                </div>
-
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`text-sm font-semibold truncate ${
-                        selected ? 'text-[var(--neu-accent)]' : 'text-[var(--neu-text)]'
-                      }`}
-                    >
-                      {entry.title}
-                    </span>
-                    <span className="flex items-center gap-1.5 shrink-0">
-                      {entry.totpSecret && (
-                        <ShieldCheck
-                          className="w-3.5 h-3.5 text-[var(--neu-accent)]"
-                          aria-label="2FA enabled"
-                        />
-                      )}
-                      {entry.favorite && (
-                        <Star
-                          className="w-3.5 h-3.5 fill-amber-500 text-amber-500"
-                          aria-label="Favorite"
-                        />
-                      )}
-                    </span>
-                  </div>
-                  <div className="text-xs text-[var(--neu-text-muted)] truncate mt-0.5">
-                    {getSubtitle(entry)}
-                  </div>
-                </div>
-              </button>
-            );
-          })
+          entries.map((entry, idx) => (
+            <EntryRow
+              key={entry.id}
+              entry={entry}
+              selected={entry.id === selectedId}
+              tabbable={selectedId ? entry.id === selectedId : idx === 0}
+              onSelectEntry={onSelectEntry}
+              registerRef={registerRef}
+            />
+          ))
         )}
       </div>
     </section>

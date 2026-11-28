@@ -40,59 +40,125 @@ pub fn clamp_digits(digits: u32) -> usize {
     }
 }
 
-pub fn parse_algorithm(raw: &str) -> Algorithm {
+/// Parse a TOTP hash algorithm name. SHA1 is the RFC default
+/// and is what an absent/empty value means — but an unknown
+/// NON-empty value (MD5, SHA384, a typo) is rejected, not
+/// silently clamped to SHA1: the old clamp produced plausible
+/// but wrong codes with no explanation.
+pub fn parse_algorithm(raw: &str) -> Result<Algorithm> {
     let upper: String = raw
         .to_uppercase()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
     match upper.as_str() {
-        "SHA256" => Algorithm::SHA256,
-        "SHA512" => Algorithm::SHA512,
-        _ => Algorithm::SHA1,
+        "" | "SHA1" => Ok(Algorithm::SHA1),
+        "SHA256" => Ok(Algorithm::SHA256),
+        "SHA512" => Ok(Algorithm::SHA512),
+        other => Err(VaultError::InvalidTotpSecret(format!(
+            "unsupported TOTP algorithm {other} (expected SHA1, SHA256 or SHA512)"
+        ))),
+    }
+}
+
+/// Clean a user-typed base32 secret at PARSE time only (stored
+/// bytes are never rewritten): uppercase, drop whitespace and
+/// hyphens, and map the classic confusables 0→O, 1→L, 8→B the
+/// way peer authenticators do — one mistyped character should
+/// not silently produce wrong codes forever. Anything else
+/// outside the base32 alphabet still fails decoding below.
+pub fn sanitize_secret(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| match c.to_ascii_uppercase() {
+            '0' => 'O',
+            '1' => 'L',
+            '8' => 'B',
+            other => other,
+        })
+        .collect()
+}
+
+fn decode_secret(cleaned: &str) -> Result<Vec<u8>> {
+    let secret = Secret::Encoded(cleaned.to_string()).to_bytes().map_err(|_| {
+        VaultError::InvalidTotpSecret(
+            "not valid base32 (check for typos — the secret itself is never shown)".into(),
+        )
+    })?;
+    if secret.len() < 10 {
+        return Err(VaultError::InvalidTotpSecret(format!(
+            "TOTP secret is only {} bytes — at least 10 bytes (80 bits) are required",
+            secret.len()
+        )));
+    }
+    Ok(secret)
+}
+
+/// Steam Guard secrets come in two shapes: base32, and base64 —
+/// the shared secret Steam itself issues (e.g. from a maFile).
+/// Try base32 first (the historical behaviour); on failure, try
+/// base64 on the RAW value: `sanitize_secret` uppercases and
+/// remaps characters, which would destroy a base64 secret. The
+/// frontend validator accepts exactly these two shapes.
+fn decode_steam_secret(raw: &str) -> Result<Vec<u8>> {
+    if let Ok(secret) = decode_secret(&sanitize_secret(raw)) {
+        return Ok(secret);
+    }
+    use base64::Engine as _;
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let engine = base64::engine::general_purpose::STANDARD;
+    let decoded = engine.decode(&compact).or_else(|_| {
+        // Tolerate missing padding, like the frontend validator.
+        let mut padded = compact.clone();
+        while !padded.len().is_multiple_of(4) {
+            padded.push('=');
+        }
+        engine.decode(&padded)
+    });
+    match decoded {
+        Ok(bytes) if bytes.len() >= 10 => Ok(bytes),
+        _ => Err(VaultError::InvalidTotpSecret(
+            "not valid base32 or base64 (check for typos — the secret itself is never shown)"
+                .into(),
+        )),
     }
 }
 
 /// Generate the current code for a secret that may be a bare base32
-/// string or a full `otpauth://totp/...` URI, with explicit
-/// period/digits/algorithm from the caller.
+/// string, a full `otpauth://totp/...` URI, or a Steam Guard
+/// secret (`steam://...` or an otpauth URI whose host is `steam`).
+/// Returns (code, seconds remaining, step) — all derived from ONE
+/// clock sample, so the code and the countdown can never disagree
+/// about which window they belong to.
 ///
-/// Precedence: parameters present in the URI win (clamped);
+/// Precedence: parameters present in the URI win (validated —
+/// a malformed URI parameter is an error, not a silent clamp);
 /// parameters absent from the URI fall back to the caller's
-/// values (clamped the same way); a bare secret always uses the
-/// caller's values. `otpauth://hotp/...` URIs are rejected —
-/// HOTP is counter-based, not time-based.
+/// values (clamped); a bare secret always uses the caller's
+/// values. `otpauth://hotp/...` URIs are rejected — HOTP is
+/// counter-based, not time-based.
 pub fn code_with_params(
     secret_field: &str,
     period: u32,
     digits: u32,
     algorithm: &str,
-) -> Result<(String, u64)> {
+) -> Result<(String, u64, u64)> {
     let field = secret_field.trim();
     if field.is_empty() {
         return Err(VaultError::InvalidTotpSecret("empty secret".into()));
     }
-    let totp = if field.to_lowercase().starts_with("otpauth://") {
+    let lower = field.to_lowercase();
+    let totp = if lower.starts_with("steam://") {
+        // Steam Guard: the whole remainder is the secret (base32,
+        // or base64 as Steam itself issues it).
+        let secret = decode_steam_secret(&field["steam://".len()..])?;
+        TOTP::new_unchecked(Algorithm::Steam, 5, 1, TOTP_PERIOD, secret, None, "Steam".to_string())
+    } else if lower.starts_with("otpauth://") {
         build_from_uri_with_params(field, period, digits, algorithm)?
     } else {
-        let cleaned: String = field
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_uppercase();
-        let secret = Secret::Encoded(cleaned).to_bytes().map_err(|_| {
-            VaultError::InvalidTotpSecret(
-                "not valid base32 (check for typos — the secret itself is never shown)".into(),
-            )
-        })?;
-        if secret.len() < 10 {
-            return Err(VaultError::InvalidTotpSecret(format!(
-                "TOTP secret is only {} bytes — at least 10 bytes (80 bits) are required",
-                secret.len()
-            )));
-        }
+        let secret = decode_secret(&sanitize_secret(field))?;
         TOTP::new_unchecked(
-            parse_algorithm(algorithm),
+            parse_algorithm(algorithm)?,
             clamp_digits(digits),
             1,
             clamp_period(period),
@@ -101,11 +167,11 @@ pub fn code_with_params(
             "AetherVault".to_string(),
         )
     };
-    let code = totp
-        .generate_current()
-        .map_err(|e| VaultError::InvalidTotpSecret(e.to_string()))?;
-    let remaining = seconds_remaining_in(now_unix_secs(), totp.step);
-    Ok((code, remaining))
+    // One clock sample for both the code and the countdown.
+    let now = now_unix_secs();
+    let code = totp.generate(now);
+    let remaining = seconds_remaining_in(now, totp.step);
+    Ok((code, remaining, totp.step))
 }
 
 fn now_unix_secs() -> u64 {
@@ -187,50 +253,62 @@ fn build_from_uri_with_params(
             "HOTP (counter-based) URIs are not supported — only TOTP.".into(),
         ));
     }
+    let (secret_raw, uri_period, uri_digits, uri_algo) = parse_otpauth_query(uri);
+    if secret_raw.trim().is_empty() {
+        return Err(VaultError::InvalidTotpSecret("missing secret".into()));
+    }
+    if host.eq_ignore_ascii_case("steam") {
+        let secret = decode_steam_secret(&secret_raw)?;
+        return Ok(TOTP::new_unchecked(
+            Algorithm::Steam,
+            5,
+            1,
+            TOTP_PERIOD,
+            secret,
+            None,
+            "Steam".to_string(),
+        ));
+    }
     if !host.eq_ignore_ascii_case("totp") {
         return Err(VaultError::InvalidTotpSecret(
             "not an otpauth://totp URI".into(),
         ));
     }
-    let (secret_raw, uri_period, uri_digits, uri_algo) = parse_otpauth_query(uri);
-    let cleaned: String = secret_raw
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_uppercase();
-    if cleaned.is_empty() {
-        return Err(VaultError::InvalidTotpSecret("missing secret".into()));
-    }
-    let secret = Secret::Encoded(cleaned).to_bytes().map_err(|_| {
-        VaultError::InvalidTotpSecret(
-            "not valid base32 (check for typos — the secret itself is never shown)".into(),
-        )
-    })?;
-    if secret.len() < 10 {
-        return Err(VaultError::InvalidTotpSecret(format!(
-            "TOTP secret is only {} bytes — at least 10 bytes (80 bits) are required",
-            secret.len()
-        )));
-    }
-    // URI params win when present (clamped); otherwise the
-    // caller's values (same clamping).
-    let step = match uri_period
-        .as_deref()
-        .and_then(|p| p.parse::<u32>().ok())
-    {
-        Some(p) => clamp_period(p),
+    let secret = decode_secret(&sanitize_secret(&secret_raw))?;
+    // URI params win when present, but they are VALIDATED, not
+    // silently clamped: a pasted URI saying digits=7.5 or
+    // period=0 is broken input, and quietly substituting other
+    // values would produce wrong codes with no explanation.
+    // Absent params fall back to the caller's (clamped) values.
+    let step = match uri_period.as_deref() {
+        Some(p) => p
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (1..=86_400).contains(v))
+            .map(|v| v as u64)
+            .ok_or_else(|| {
+                VaultError::InvalidTotpSecret(
+                    "the URI's period must be a whole number of seconds (1–86400)".into(),
+                )
+            })?,
         None => clamp_period(period),
     };
-    let dig = match uri_digits
-        .as_deref()
-        .and_then(|d| d.parse::<u32>().ok())
-    {
-        Some(d) => clamp_digits(d),
+    let dig = match uri_digits.as_deref() {
+        Some(d) => d
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (6..=8).contains(v))
+            .map(|v| v as usize)
+            .ok_or_else(|| {
+                VaultError::InvalidTotpSecret(
+                    "the URI's digits must be a whole number from 6 to 8".into(),
+                )
+            })?,
         None => clamp_digits(digits),
     };
     let algo = match uri_algo.as_deref() {
-        Some(a) => parse_algorithm(a),
-        None => parse_algorithm(algorithm),
+        Some(a) => parse_algorithm(a)?,
+        None => parse_algorithm(algorithm)?,
     };
     Ok(TOTP::new_unchecked(algo, dig, 1, step, secret, None, "AetherVault".to_string()))
 }
@@ -262,7 +340,7 @@ mod tests {
 
     #[test]
     fn bare_secret_generates_six_digits() {
-        let (code, _) = code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("code");
+        let (code, _, _) = code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("code");
         assert_eq!(code.len(), 6);
         assert!(code.chars().all(|c| c.is_ascii_digit()));
     }
@@ -274,7 +352,7 @@ mod tests {
         // totp-rs's 128-bit floor, so a checked constructor
         // would reject this URI outright.
         let uri = "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&issuer=Example";
-        let (code, _) = code_with_params(uri, 30, 6, "SHA1").expect("code from uri");
+        let (code, _, _) = code_with_params(uri, 30, 6, "SHA1").expect("code from uri");
         assert_eq!(code.len(), 6);
         assert_eq!(code, code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("bare").0);
     }
@@ -318,7 +396,7 @@ mod tests {
         // back to 30, digits outside 6-8 fall back to 6, and
         // unknown algorithms fall back to SHA-1. URI params win
         // when present (also clamped).
-        let (_, rem) = code_with_params(
+        let (_, rem, _) = code_with_params(
             "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&digits=8&period=15&algorithm=SHA256",
             30,
             6,
@@ -330,8 +408,8 @@ mod tests {
         // A nonsense period is clamped to the 30 s default, not an error.
         assert!(code_with_params("JBSWY3DPEHPK3PXP", 3, 6, "SHA1").is_ok());
         assert!(code_with_params("JBSWY3DPEHPK3PXP", 7200, 6, "SHA1").is_ok());
-        // MD5 falls back to SHA-1.
-        assert!(code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "MD5").is_ok());
+        // MD5 is rejected, not silently treated as SHA-1.
+        assert!(code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "MD5").is_err());
     }
 
     #[test]
@@ -368,18 +446,18 @@ mod tests {
     fn code_with_params_clamps_and_rejects_hotp() {
         // Bare secret: caller params apply; out-of-range period
         // falls back to 30, digits outside 6-8 fall back to 6.
-        let (code, remaining) =
+        let (code, remaining, _) =
             code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA-1").expect("code");
         assert_eq!(code.len(), 6);
         assert!((1..=30).contains(&remaining));
-        let (code8, _) = code_with_params("JBSWY3DPEHPK3PXP", 30, 8, "SHA-1").expect("code8");
+        let (code8, _, _) = code_with_params("JBSWY3DPEHPK3PXP", 30, 8, "SHA-1").expect("code8");
         assert_eq!(code8.len(), 8);
-        let (code_bad_period, rem) =
+        let (code_bad_period, rem, _) =
             code_with_params("JBSWY3DPEHPK3PXP", 1, 6, "SHA-1").expect("clamped");
         assert_eq!(code_bad_period.len(), 6);
         assert!((1..=30).contains(&rem));
         // URI params win over caller params.
-        let (uri_code, _) = code_with_params(
+        let (uri_code, _, _) = code_with_params(
             "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&digits=8&period=60&algorithm=SHA256",
             30,
             6,
@@ -395,14 +473,136 @@ mod tests {
             "SHA-1"
         )
         .is_err());
-        // Unknown algorithm falls back to SHA-1.
-        assert_eq!(parse_algorithm("MD5"), Algorithm::SHA1);
-        assert_eq!(parse_algorithm("sha256"), Algorithm::SHA256);
+        // Unknown algorithm is REJECTED, not clamped to SHA-1
+        // (a clamp would silently generate wrong codes); an
+        // absent/empty value still means the SHA-1 default.
+        assert!(parse_algorithm("MD5").is_err());
+        assert!(parse_algorithm("SHA-384").is_err());
+        assert_eq!(parse_algorithm("").unwrap(), Algorithm::SHA1);
+        assert_eq!(parse_algorithm("SHA-1").unwrap(), Algorithm::SHA1);
+        assert_eq!(parse_algorithm("sha256").unwrap(), Algorithm::SHA256);
+        assert!(code_with_params(
+            "otpauth://totp/Example:alice?secret=<redacted>&algorithm=MD5",
+            30,
+            6,
+            "SHA-1"
+        )
+        .is_err());
         assert_eq!(clamp_period(0), 30);
         assert_eq!(clamp_period(300), 300);
         assert_eq!(clamp_period(301), 30);
         assert_eq!(clamp_digits(7), 7);
         assert_eq!(clamp_digits(9), 6);
+    }
+
+    #[test]
+    fn steam_codes() {
+        // Steam Guard vector (verified against the totp-rs steam
+        // implementation in the sister codebase): this secret at
+        // T=1511200518 yields FR8RV.
+        let totp = TOTP::new_unchecked(
+            Algorithm::Steam,
+            5,
+            1,
+            30,
+            Secret::Encoded("63BEDWCQZKTQWPESARIERL5DTTQFCJTK".to_string())
+                .to_bytes()
+                .expect("base32"),
+            None,
+            "Steam".to_string(),
+        );
+        assert_eq!(totp.generate(1_511_200_518), "FR8RV");
+        // Through the public path: steam:// prefix and an
+        // otpauth://steam URI both yield 5 chars from the Steam
+        // alphabet (never digits-only codes).
+        const STEAM_CHARS: &str = "23456789BCDFGHJKMNPQRTVWXY";
+        let (code, _, step) =
+            code_with_params("steam://63BEDWCQZKTQWPESARIERL5DTTQFCJTK", 30, 6, "SHA1")
+                .expect("steam code");
+        assert_eq!(step, 30);
+        assert_eq!(code.len(), 5);
+        assert!(code.chars().all(|c| STEAM_CHARS.contains(c)));
+        let (code2, _, _) = code_with_params(
+            "otpauth://steam/Steam?secret=63BEDWCQZKTQWPESARIERL5DTTQFCJTK",
+            30,
+            6,
+            "SHA1",
+        )
+        .expect("steam uri code");
+        assert_eq!(code, code2);
+    }
+
+    #[test]
+    fn steam_base64_secret_decodes_to_the_same_bytes() {
+        // Steam itself issues base64 shared secrets; the frontend
+        // validator accepts them, so the backend must decode them
+        // to the same bytes as the base32 form.
+        use base64::Engine as _;
+        let bytes = decode_secret(&sanitize_secret("63BEDWCQZKTQWPESARIERL5DTTQFCJTK"))
+            .expect("base32 bytes");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert_eq!(decode_steam_secret(&b64).expect("base64 steam"), bytes);
+        // Unpadded base64 is tolerated too.
+        let unpadded = b64.trim_end_matches('=');
+        assert_eq!(decode_steam_secret(unpadded).expect("unpadded"), bytes);
+        // And through the public path it yields a Steam code.
+        let (code, _, _) = code_with_params(&format!("steam://{b64}"), 30, 6, "SHA1")
+            .expect("steam base64 code");
+        assert_eq!(code.len(), 5);
+        // Garbage that is neither base32 nor base64 still fails.
+        assert!(decode_steam_secret("!!!not-a-secret!!!").is_err());
+    }
+
+    #[test]
+    fn confusable_secret_characters_are_mapped() {
+        // 0→O, 1→L, 8→B at parse time: a secret typed with the
+        // confusable characters produces the same code as the
+        // canonical form.
+        let (a, _, _) = code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("a");
+        let (b, _, _) = code_with_params("jbswy3dpehpk3pxp", 30, 6, "SHA1").expect("b");
+        assert_eq!(a, b);
+        let (c, _, _) = code_with_params("JBSWY3DPEHPK3PXP ", 30, 6, "SHA1").expect("c");
+        assert_eq!(a, c);
+        assert_eq!(sanitize_secret("0 1 8"), "OLB");
+        // Garbage still fails — the sanitizer maps known
+        // confusables only, it does not drop unknown characters.
+        assert!(code_with_params("!!!not-base32!!!", 30, 6, "SHA1").is_err());
+    }
+
+    #[test]
+    fn uri_params_are_validated_not_clamped() {
+        // Fractional digits in a pasted URI: an error, not a
+        // silent substitution.
+        assert!(code_with_params(
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&digits=7.5",
+            30,
+            6,
+            "SHA1"
+        )
+        .is_err());
+        assert!(code_with_params(
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&digits=10",
+            30,
+            6,
+            "SHA1"
+        )
+        .is_err());
+        assert!(code_with_params(
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&period=0",
+            30,
+            6,
+            "SHA1"
+        )
+        .is_err());
+        // The HOTP message survives the trip through the URI path.
+        let err = code_with_params(
+            "otpauth://hotp/X?secret=JBSWY3DPEHPK3PXP&counter=1",
+            30,
+            6,
+            "SHA1",
+        )
+        .expect_err("hotp");
+        assert!(err.to_string().contains("HOTP"), "got: {err}");
     }
 
     #[test]

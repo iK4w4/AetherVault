@@ -1,16 +1,17 @@
 //! Smart password generator — three modes:
 //! 1. **Cryptographic random** — CSPRNG characters with class toggles
 //!    and an unambiguous-only filter (no `0/O`, `1/l/I`, …).
-//! 2. **Diceware passphrase** — words drawn uniformly from an embedded
-//!    256-word list (exactly 8 bits of entropy per word), custom
-//!    separator, optional capitalization and trailing digit.
+//! 2. **Diceware passphrase** — words drawn uniformly from the
+//!    embedded EFF large wordlist (7,776 words, ~12.92 bits of
+//!    entropy per word), custom separator, optional
+//!    capitalization and trailing digit.
 //! 3. **Recovery key** — 120-bit key (24 random bytes, 5 bits per
 //!    character) rendered as grouped characters for the
 //!    Emergency Recovery Sheet.
 //!
 //! All randomness comes from `rand::rngs::SysRng`. No `thread_rng`, no
-//! seeded PRNG, no modulo bias in word/char selection (rejection
-//! sampling via `random_range`).
+//! seeded PRNG; word/char selection uses `random_range` (uniform
+//! Lemire sampling, bias below 2^-48).
 
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -24,9 +25,47 @@ const DIGITS: &str = "0123456789";
 const SYMBOLS: &str = "!@#$%^&*()-_=+[]{};:,.<>?";
 const UNAMBIGUOUS_DROP: &[char] = &['0', 'O', '1', 'l', 'I', '|', '`', '\''];
 
+/// Entropy of the construction `generate_random` actually
+/// performs, as a lower bound: one guaranteed pick from each
+/// enabled class (log2 of that class's filtered size each),
+/// the remaining positions drawn from the full pool
+/// (log2(pool) each). The Fisher–Yates shuffle adds further
+/// permutation entropy on top, which this ignores — so the
+/// figure never overstates. (The naive `length * log2(pool)`
+/// does overstate it: the guaranteed picks are conditioned
+/// on their class, not free draws from the pool.)
+pub fn random_entropy_bits(opts: &RandomOptions) -> f64 {
+    let class = |set: &str| -> usize {
+        set.chars()
+            .filter(|c| !opts.unambiguous_only || !UNAMBIGUOUS_DROP.contains(c))
+            .count()
+    };
+    let mut bits = 0.0f64;
+    let mut guaranteed = 0usize;
+    for (on, set) in [
+        (opts.lowercase, LOWER),
+        (opts.uppercase, UPPER),
+        (opts.digits, DIGITS),
+        (opts.symbols, SYMBOLS),
+    ] {
+        if on {
+            let n = class(set);
+            if n > 0 {
+                bits += (n as f64).log2();
+                guaranteed += 1;
+            }
+        }
+    }
+    let pool = random_charset_size(opts);
+    let fills = opts.length.saturating_sub(guaranteed);
+    if pool > 0 && fills > 0 {
+        bits += fills as f64 * (pool as f64).log2();
+    }
+    bits
+}
+
 /// Size of the character pool `generate_random` draws from for
-/// these options (after the unambiguous filter). The `generate_password`
-/// command reports entropy as `length * log2(pool size)` from this.
+/// these options (after the unambiguous filter).
 pub fn random_charset_size(opts: &RandomOptions) -> usize {
     let mut size = 0usize;
     let class = |set: &str| -> usize {
@@ -137,8 +176,12 @@ pub fn generate_random(opts: &RandomOptions) -> Result<String> {
     for c in required.iter().take(opts.length) {
         out.push(*c);
     }
-    while out.chars().count() < opts.length {
+    // Track the count instead of recounting the whole string
+    // per pushed char (that made generation O(n²) in length).
+    let mut count = out.chars().count();
+    while count < opts.length {
         out.push(chars[rng.random_range(0..chars.len())]);
+        count += 1;
     }
     let mut v: Vec<char> = out.chars().collect();
     for i in (1..v.len()).rev() {
@@ -159,9 +202,9 @@ pub struct PassphraseOptions {
 impl Default for PassphraseOptions {
     fn default() -> Self {
         Self {
-            // 8 words by default (64 bits from the words
-            // alone, ~67.3 with the digit).
-            words: 8,
+            // 6 words by default (~77.5 bits from the words
+            // alone, ~80.9 with the digit).
+            words: 6,
             separator: "-".to_string(),
             capitalize: false,
             append_digit: true,
@@ -196,7 +239,7 @@ pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<String> {
 }
 
 /// Exact entropy of a passphrase under this generator:
-/// `words * log2(256)` plus the optional digit.
+/// `words * log2(7776)` plus the optional digit.
 pub fn passphrase_entropy_bits(opts: &PassphraseOptions) -> f64 {
     let mut bits = opts.words as f64 * (WORDLIST.len() as f64).log2();
     if opts.append_digit {
@@ -270,278 +313,34 @@ pub fn try_normalize_recovery_key(input: &str) -> Result<String> {
     Ok(regroup_recovery(body))
 }
 
-/// Embedded 256-word Diceware-style list (8.00 bits/word). Short,
-/// common, unambiguous English words; no duplicates.
-pub const WORDLIST: &[&str] = &[
-    "apple",
-    "anchor",
-    "arrow",
-    "artist",
-    "autumn",
-    "bacon",
-    "badge",
-    "balloon",
-    "banana",
-    "basket",
-    "battery",
-    "beach",
-    "beaver",
-    "bicycle",
-    "bishop",
-    "blanket",
-    "blossom",
-    "breeze",
-    "bridge",
-    "bronze",
-    "bubble",
-    "bucket",
-    "butter",
-    "cabin",
-    "cactus",
-    "camera",
-    "candle",
-    "canyon",
-    "carpet",
-    "castle",
-    "cattle",
-    "cedar",
-    "celery",
-    "cement",
-    "chapel",
-    "cherry",
-    "chess",
-    "chimney",
-    "cider",
-    "cinnamon",
-    "circle",
-    "citrus",
-    "cliff",
-    "clock",
-    "cloud",
-    "clover",
-    "coast",
-    "coffee",
-    "coin",
-    "comet",
-    "compass",
-    "copper",
-    "coral",
-    "cotton",
-    "couch",
-    "cougar",
-    "coyote",
-    "cradle",
-    "crane",
-    "crayon",
-    "creek",
-    "cricket",
-    "crown",
-    "crystal",
-    "cupboard",
-    "curtain",
-    "cushion",
-    "dagger",
-    "daisy",
-    "dancer",
-    "dandelion",
-    "desert",
-    "diamond",
-    "dolphin",
-    "donkey",
-    "dove",
-    "dragon",
-    "drawer",
-    "dream",
-    "drizzle",
-    "drum",
-    "dune",
-    "dust",
-    "eagle",
-    "ember",
-    "emerald",
-    "engine",
-    "falcon",
-    "feather",
-    "fennel",
-    "fern",
-    "ferry",
-    "fig",
-    "finch",
-    "fjord",
-    "flame",
-    "flannel",
-    "flask",
-    "flint",
-    "flute",
-    "foam",
-    "fog",
-    "foil",
-    "forest",
-    "fork",
-    "fossil",
-    "fountain",
-    "fox",
-    "frost",
-    "garlic",
-    "garnet",
-    "gate",
-    "gecko",
-    "gem",
-    "ginger",
-    "giraffe",
-    "glacier",
-    "glade",
-    "glass",
-    "globe",
-    "glove",
-    "glow",
-    "goat",
-    "gold",
-    "goose",
-    "gorilla",
-    "granite",
-    "grape",
-    "grass",
-    "gravel",
-    "grove",
-    "guitar",
-    "gull",
-    "hammer",
-    "hamster",
-    "harbor",
-    "harvest",
-    "hat",
-    "haven",
-    "hawk",
-    "hazel",
-    "heather",
-    "hedge",
-    "helm",
-    "heron",
-    "hill",
-    "hippo",
-    "hive",
-    "holly",
-    "honey",
-    "hood",
-    "hoof",
-    "horizon",
-    "horn",
-    "horse",
-    "hotel",
-    "hound",
-    "house",
-    "huckle",
-    "iceberg",
-    "icicle",
-    "icon",
-    "igloo",
-    "ink",
-    "inn",
-    "iris",
-    "iron",
-    "island",
-    "ivory",
-    "jacket",
-    "jade",
-    "jaguar",
-    "jam",
-    "jasmine",
-    "jasper",
-    "jazz",
-    "jelly",
-    "jet",
-    "jewel",
-    "jigsaw",
-    "jungle",
-    "juniper",
-    "kayak",
-    "kettle",
-    "key",
-    "kick",
-    "kidney",
-    "kite",
-    "kitten",
-    "kiwi",
-    "knight",
-    "knot",
-    "koala",
-    "ladder",
-    "lagoon",
-    "lake",
-    "lamp",
-    "lantern",
-    "larch",
-    "lark",
-    "laser",
-    "latch",
-    "laurel",
-    "lava",
-    "lawn",
-    "leaf",
-    "leather",
-    "ledger",
-    "leek",
-    "lemon",
-    "lens",
-    "leopard",
-    "letter",
-    "lettuce",
-    "level",
-    "lever",
-    "liberty",
-    "lilac",
-    "lily",
-    "lime",
-    "linen",
-    "lion",
-    "lizard",
-    "llama",
-    "lobster",
-    "locket",
-    "lodge",
-    "loft",
-    "logic",
-    "lonely",
-    "lotus",
-    "lounge",
-    "lucky",
-    "lunar",
-    "lunch",
-    "lute",
-    "lynx",
-    "lyric",
-    "magnet",
-    "maiden",
-    "mallard",
-    "mallow",
-    "mango",
-    "manor",
-    "maple",
-    "marble",
-    "march",
-    "marina",
-    "marlin",
-    "marrow",
-    "marsh",
-    "mason",
-    "meadow",
-    "melon",
-    "mesa",
-    "meteor",
-];
+/// The EFF large wordlist: 7,776 words (log2 = 12.92 bits of
+/// entropy per word), embedded verbatim from `eff_wordlist.txt`
+/// (one word per line, dice numbers stripped). The list is
+/// published by the Electronic Frontier Foundation under CC BY
+/// 3.0 (attribution in THIRD-PARTY.md).
+const EFF_WORDLIST_TEXT: &str = include_str!("eff_wordlist.txt");
+
+pub static WORDLIST: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| EFF_WORDLIST_TEXT.lines().collect());
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn wordlist_is_256_unique() {
-        assert_eq!(WORDLIST.len(), 256);
-        let mut sorted = WORDLIST.to_vec();
+    fn wordlist_is_7776_unique() {
+        assert_eq!(WORDLIST.len(), 7_776);
+        let mut sorted = WORDLIST.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 256);
+        assert_eq!(sorted.len(), 7_776);
+        // ~12.92 bits per word: 6 words ≈ 77.5 bits.
+        let bits = passphrase_entropy_bits(&PassphraseOptions {
+            words: 6,
+            append_digit: false,
+            ..Default::default()
+        });
+        assert!((bits - 77.55).abs() < 0.1, "bits: {bits}");
     }
 
     #[test]
@@ -587,8 +386,8 @@ mod tests {
     fn passphrase_shape_and_entropy() {
         let opts = PassphraseOptions::default();
         let pp = generate_passphrase(&opts).expect("gen");
-        assert_eq!(pp.split('-').count(), 9); // 8 words + digit
-        assert!((passphrase_entropy_bits(&opts) - 67.32).abs() < 0.1);
+        assert_eq!(pp.split('-').count(), 7); // 6 words + digit
+        assert!((passphrase_entropy_bits(&opts) - 80.87).abs() < 0.1);
     }
 
     #[test]

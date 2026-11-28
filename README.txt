@@ -25,7 +25,7 @@ sends it to the real Windows system tray instead: right-click the
 tray icon for Show / Lock Vault / Quit, left-click to bring the
 window back. No installer.
 
-One file, ~4.8 MB. No extra DLLs, no admin rights, no network,
+One file, ~10.6 MB. No extra DLLs, no admin rights, no network,
 no account. Fonts included.
 
 Created by iK4w4

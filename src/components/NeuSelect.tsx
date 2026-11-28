@@ -42,7 +42,13 @@ export const NeuSelect: React.FC<NeuSelectProps> = ({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        // Contained: an ancestor Escape handler (a dialog's,
+        // say) must not also fire for the same keypress.
+        e.stopPropagation();
+        setOpen(false);
+        buttonRef.current?.focus();
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -51,6 +57,36 @@ export const NeuSelect: React.FC<NeuSelectProps> = ({
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [open ]);
+
+  // On open, move focus to the selected option so keyboard
+  // users land inside the list instead of Tab-walking it.
+  useEffect(() => {
+    if (!open) return;
+    const optionsEls =
+      rootRef.current?.querySelectorAll<HTMLElement>('[role="option"]');
+    if (!optionsEls || optionsEls.length === 0) return;
+    const selectedIdx = options.findIndex(
+      (o) => String(o.value) === String(value)
+    );
+    (optionsEls[selectedIdx >= 0 ? selectedIdx : 0] as HTMLElement).focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open ]);
+
+  const handleListKeyDown = (e: React.KeyboardEvent) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const optionsEls = Array.from(
+      rootRef.current?.querySelectorAll<HTMLElement>('[role="option"]') || []
+    );
+    if (optionsEls.length === 0) return;
+    e.preventDefault();
+    const current = optionsEls.indexOf(document.activeElement as HTMLElement);
+    let next = current;
+    if (e.key === 'ArrowDown') next = Math.min(optionsEls.length - 1, current + 1);
+    else if (e.key === 'ArrowUp') next = Math.max(0, current - 1);
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = optionsEls.length - 1;
+    optionsEls[next]?.focus();
+  };
 
   const toggle = () => {
     if (!open && buttonRef.current) {
@@ -85,6 +121,7 @@ export const NeuSelect: React.FC<NeuSelectProps> = ({
       {open && (
         <div
           role="listbox"
+          onKeyDown={handleListKeyDown}
           className={`neu-raised absolute left-0 right-0 z-50 rounded-[14px] p-1.5 max-h-56 overflow-y-auto ${
             openUp ? 'bottom-[calc(100%+6px)]' : 'top-[calc(100%+6px)]'
           }`}
@@ -97,9 +134,11 @@ export const NeuSelect: React.FC<NeuSelectProps> = ({
                 type="button"
                 role="option"
                 aria-selected={isSelected}
+                tabIndex={-1}
                 onClick={() => {
                   onChange(opt.value);
                   setOpen(false);
+                  buttonRef.current?.focus();
                 }}
                 className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-[10px] text-sm text-left transition-colors ${
                   isSelected

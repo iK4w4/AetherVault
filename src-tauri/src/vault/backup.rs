@@ -1,16 +1,19 @@
 //! Encrypted JSON backup.
 //!
-//! Format:
+//! Current format (written by every export):
 //!
 //! ```json
-//! {"app": "AetherVault", "format": "aev-backup-v1",
+//! {"app": "AetherVault", "format": "aev-backup-v2",
 //!  "exportedAt": "<ISO-8601 UTC>", "salt": "<base64 32B>",
-//!  "iv": "<base64 24B nonce>", "ciphertext": "<base64>"}
+//!  "iv": "<base64 24B nonce>", "ciphertext": "<base64>",
+//!  "kdf": {"mKib": 65536, "t": 3, "p": 4}}
 //! ```
 //!
-//! Primitives: Argon2id (64 MiB/3/4) KDF
-//! over the backup password + fresh 32-byte salt, XChaCha20-Poly1305
-//! with AAD `aethervault-export-v1` over the plaintext payload JSON.
+//! v2 stores the Argon2id parameters in the file (bounds-checked
+//! on import) and binds the salt into the AEAD's AAD
+//! (`aethervault-export-v2` || salt). The v1 format — no stored
+//! parameters, AAD `aethervault-export-v1`, parameters pinned to
+//! `KdfParams::LEGACY` — imports forever.
 //! The payload is the frontend's `VaultPayload` JSON (opaque here),
 //! validated on import to be an object with an `entries` array.
 //! No canary field is stored in the payload — the AEAD tag is the
@@ -27,7 +30,17 @@ use crate::errors::{Result, VaultError};
 
 pub const BACKUP_APP: &str = "AetherVault";
 pub const BACKUP_FORMAT: &str = "aev-backup-v1";
+pub const BACKUP_FORMAT_V2: &str = "aev-backup-v2";
 const EXPORT_AAD: &[u8] = b"aethervault-export-v1";
+const EXPORT_AAD_V2: &[u8] = b"aethervault-export-v2";
+
+#[derive(Serialize, Deserialize)]
+struct BackupKdf {
+    #[serde(rename = "mKib")]
+    m_kib: u32,
+    t: u32,
+    p: u32,
+}
 
 #[derive(Serialize, Deserialize)]
 struct BackupDoc {
@@ -38,6 +51,8 @@ struct BackupDoc {
     salt: String,
     iv: String,
     ciphertext: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf: Option<BackupKdf>,
 }
 
 /// ISO-8601 UTC timestamp (`2023-11-14T22:13:20Z`) from unix
@@ -64,39 +79,60 @@ pub fn iso8601_utc(unix_secs: i64) -> String {
 /// Encrypt the plaintext payload JSON under the backup password.
 /// Returns the backup document as a JSON string.
 pub fn export_backup(payload_json: &str, password: &str) -> Result<String> {
-    // Same gate as the master password: 8-character floor, no
-    // breached passwords, minimum strength score. The backup file
-    // is self-contained and attacked offline at Argon2id speed, so
-    // a common password the vault would reject must not protect it.
+    // Same floor as the master password: 8-character minimum,
+    // no breached passwords. The backup file is self-contained
+    // and attacked offline at Argon2id speed, so a common
+    // password the vault would reject must not protect it.
     if password.chars().count() < 8 {
         return Err(VaultError::Validation(
             "Backup password must be at least 8 characters.".into(),
         ));
     }
+    // Same floor as the master password (length, checked
+    // above, + the common-password list). Strength judgment is
+    // the frontend zxcvbn gate's alone — see
+    // `validate_master_password` for why there is one judge.
     let eval = crate::crypto::evaluate_strength(password);
     if eval.breached {
         return Err(VaultError::Validation(
             "That backup password is in a list of commonly breached passwords — pick a different one.".into(),
         ));
     }
-    if eval.score < 2 {
-        return Err(VaultError::Validation(
-            "That backup password is too weak — use a longer password with mixed letters, numbers, and symbols.".into(),
-        ));
-    }
+    let params = crypto::KdfParams::DEFAULT;
     let salt = crypto::random_bytes::<{ crypto::SALT_LEN }>();
-    let kek = crypto::derive_kek(password, &salt)?;
+    let kek = crypto::derive_kek(password, &salt, &params)?;
     let json = Zeroizing::new(payload_json.as_bytes().to_vec());
-    let (nonce, ct) = crypto::encrypt(&kek, &json, EXPORT_AAD)?;
+    let mut aad = EXPORT_AAD_V2.to_vec();
+    aad.extend_from_slice(&salt);
+    let (nonce, ct) = crypto::encrypt(&kek, &json, &aad)?;
     let doc = BackupDoc {
         app: BACKUP_APP.to_string(),
-        format: BACKUP_FORMAT.to_string(),
+        format: BACKUP_FORMAT_V2.to_string(),
         exported_at: iso8601_utc(crate::vault::now_unix()),
         salt: STANDARD.encode(salt),
         iv: STANDARD.encode(nonce),
         ciphertext: STANDARD.encode(ct),
+        kdf: Some(BackupKdf {
+            m_kib: params.m_kib,
+            t: params.t,
+            p: params.p,
+        }),
     };
     serde_json::to_string_pretty(&doc).map_err(|e| VaultError::Serialization(e.to_string()))
+}
+
+/// Why a backup import failed — INTERNAL classification only.
+/// The user always sees one message (wrong password and corrupt
+/// file are indistinguishable at the AEAD layer, and the UI must
+/// not become an oracle), but the unlock throttle needs to know
+/// whether a password was actually judged: only the AEAD
+/// decrypt step renders a credential verdict. Structural
+/// failures (bad JSON, wrong app marker, bad lengths) must not
+/// feed the lockout — five pasted wrong files are not five
+/// password guesses.
+pub(crate) enum ImportFailure {
+    Credential,
+    Structural,
 }
 
 /// Decrypt a backup document and return the payload JSON string.
@@ -104,11 +140,18 @@ pub fn export_backup(payload_json: &str, password: &str) -> Result<String> {
 /// an `entries` array. Wrong password and corrupt file share one
 /// message (they are indistinguishable at the AEAD layer).
 pub fn import_backup(backup_json: &str, password: &str) -> Result<String> {
-    let wrong_or_corrupt = || {
+    import_backup_classified(backup_json, password).map_err(|_| {
         VaultError::Validation(
             "Incorrect backup password or corrupted backup file.".into(),
         )
-    };
+    })
+}
+
+pub(crate) fn import_backup_classified(
+    backup_json: &str,
+    password: &str,
+) -> std::result::Result<String, ImportFailure> {
+    let wrong_or_corrupt = || ImportFailure::Structural;
     // Untrusted input: cap the sizes before any parse/decode/
     // decrypt allocates, or a pasted multi-hundred-MB backup
     // OOMs the process.
@@ -117,9 +160,19 @@ pub fn import_backup(backup_json: &str, password: &str) -> Result<String> {
         return Err(wrong_or_corrupt());
     }
     let doc: BackupDoc = serde_json::from_str(backup_json).map_err(|_| wrong_or_corrupt())?;
-    if doc.app != BACKUP_APP || doc.format != BACKUP_FORMAT {
+    if doc.app != BACKUP_APP {
         return Err(wrong_or_corrupt());
     }
+    // Format dispatch: v1 is pinned to the legacy parameters and
+    // AAD forever; v2 reads its parameters from the file
+    // (bounds-checked before deriving, so a hostile file cannot
+    // force a huge allocation) and binds the salt into the AAD.
+    // Every failure maps to the same message — no oracle.
+    let is_v2 = match doc.format.as_str() {
+        BACKUP_FORMAT => false,
+        BACKUP_FORMAT_V2 => true,
+        _ => return Err(wrong_or_corrupt()),
+    };
     let salt_b = STANDARD.decode(&doc.salt).map_err(|_| wrong_or_corrupt())?;
     let nonce_b = STANDARD.decode(&doc.iv).map_err(|_| wrong_or_corrupt())?;
     let ct = STANDARD
@@ -135,8 +188,24 @@ pub fn import_backup(backup_json: &str, password: &str) -> Result<String> {
     salt.copy_from_slice(&salt_b);
     let mut nonce = [0u8; crypto::NONCE_LEN];
     nonce.copy_from_slice(&nonce_b);
-    let kek = crypto::derive_kek(password, &salt).map_err(|_| wrong_or_corrupt())?;
-    let pt = crypto::decrypt(&kek, &nonce, &ct, EXPORT_AAD).map_err(|_| wrong_or_corrupt())?;
+    let (params, aad) = if is_v2 {
+        let kdf = doc.kdf.as_ref().ok_or_else(wrong_or_corrupt)?;
+        let params = crypto::KdfParams {
+            m_kib: kdf.m_kib,
+            t: kdf.t,
+            p: kdf.p,
+        };
+        params.check_bounds().map_err(|_| wrong_or_corrupt())?;
+        let mut aad = EXPORT_AAD_V2.to_vec();
+        aad.extend_from_slice(&salt);
+        (params, aad)
+    } else {
+        (crypto::KdfParams::LEGACY, EXPORT_AAD.to_vec())
+    };
+    let kek = crypto::derive_kek(password, &salt, &params).map_err(|_| wrong_or_corrupt())?;
+    // The one credential verdict in this function: the password
+    // was derived and the AEAD tag either verifies or it doesn't.
+    let pt = crypto::decrypt(&kek, &nonce, &ct, &aad).map_err(|_| ImportFailure::Credential)?;
     let payload: serde_json::Value =
         serde_json::from_slice(&pt).map_err(|_| wrong_or_corrupt())?;
     if !payload.is_object() || !payload.get("entries").map(|e| e.is_array()).unwrap_or(false) {
@@ -163,7 +232,10 @@ mod tests {
         assert!(!doc.contains("hunter2"));
         let parsed: serde_json::Value = serde_json::from_str(&doc).expect("doc json");
         assert_eq!(parsed["app"], "AetherVault");
-        assert_eq!(parsed["format"], "aev-backup-v1");
+        assert_eq!(parsed["format"], "aev-backup-v2");
+        assert_eq!(parsed["kdf"]["mKib"], 65_536);
+        assert_eq!(parsed["kdf"]["t"], 3);
+        assert_eq!(parsed["kdf"]["p"], 4);
         assert!(parsed["exportedAt"].as_str().unwrap().ends_with('Z'));
         let back = import_backup(&doc, "export passphrase 42!").expect("import");
         let back_v: serde_json::Value = serde_json::from_str(&back).expect("payload json");
@@ -182,5 +254,58 @@ mod tests {
         // Payload without an entries array is rejected.
         let bad_payload = export_backup(r#"{"nope":true}"#, "export passphrase 42!").expect("export bad");
         assert!(import_backup(&bad_payload, "export passphrase 42!").is_err());
+    }
+
+    /// Frozen fixture: a real aev-backup-v1 document produced by
+    /// the 1.0.13 code (password "backup passphrase 42!"). It must
+    /// import forever — v1 is pinned to the legacy KDF profile.
+    const FIXTURE_V1: &str = r#"{
+  "app": "AetherVault",
+  "format": "aev-backup-v1",
+  "exportedAt": "2026-11-27T15:40:56Z",
+  "salt": "IYUwWD4zYaKdtC1eQ84xbY7f4uQ60NBHhaVIeX3M34g=",
+  "iv": "9+ngCgxXuluieAvb+Z6Ou5styyAJLW7J",
+  "ciphertext": "PqL5PWVNucDvtjPKIunz2wUGjbQA+LnPCjp1sBj/GOpKJF/LsD1xQZ2bYBYV7tMy8fjI/bPXIjs6/EaM34ThOKd/KzhPcgh6957qm4o/LNJyXUTaaADgOtB0httM3p41MmlgCnpHiK9SgAlYOyNTYreNEv9WyTo4cwbxB/6cswWqug1Fdn18AzNTlXdANIRblQl+JCGkzDewLpp5ujl4lQg1SquQ3kNaE1gRCI3IMT8R0D0V+DuCM3Xgusp3mrLrQh9JkCO/fqd139/A2emdAZZzMAWrDMYt7k7ZGmoHBE6I5uzdQY+ynKmE8GUkTqP6nCkWtMITaexW"
+}"#;
+
+    #[test]
+    fn v1_fixture_still_imports() {
+        let back = import_backup(FIXTURE_V1, "backup passphrase 42!").expect("v1 fixture");
+        let v: serde_json::Value = serde_json::from_str(&back).expect("payload json");
+        assert_eq!(v["entries"][0]["title"], "GitHub");
+        assert_eq!(v["entries"][0]["password"], "s3cret-value");
+        assert!(import_backup(FIXTURE_V1, "wrong passphrase").is_err());
+    }
+
+    #[test]
+    fn backup_import_never_panics_on_mutated_input() {
+        let doc = export_backup(r#"{"entries":[]}"#, "export passphrase 42!").expect("export");
+        // Character flips across the whole document: parse,
+        // base64 decode, bounds checks and decrypt must all fail
+        // (or succeed) without ever panicking.
+        let bytes = doc.as_bytes();
+        for i in (0..bytes.len()).step_by(3) {
+            let mut mutated = bytes.to_vec();
+            mutated[i] ^= 0x20;
+            let text = String::from_utf8_lossy(&mutated).into_owned();
+            let _ = import_backup(&text, "export passphrase 42!");
+        }
+        for cut in [0usize, 1, 10, 50, bytes.len() / 2] {
+            let _ = import_backup(&doc[..cut.min(doc.len())], "export passphrase 42!");
+        }
+    }
+
+    #[test]
+    fn v2_hostile_kdf_params_rejected_before_deriving() {
+        let doc = export_backup(r#"{"entries":[]}"#, "export passphrase 42!").expect("export");
+        let mut v: serde_json::Value = serde_json::from_str(&doc).expect("doc json");
+        v["kdf"]["mKib"] = serde_json::json!(512 * 1024 * 1024);
+        let hostile = serde_json::to_string(&v).expect("reserialize");
+        let started = std::time::Instant::now();
+        assert!(import_backup(&hostile, "export passphrase 42!").is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "hostile params must be rejected before the KDF runs"
+        );
     }
 }
