@@ -58,8 +58,8 @@ jobs:
         shell: pwsh
         run: |
           $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $lockJson = Get-Content package-lock.json -Raw | ConvertFrom-Json
-          $lock = $lockJson.packages.PSObject.Properties[""].Value.version
+          $lockJson = Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          $lock = $lockJson.packages[""].version
           $conf = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $cargoLockRaw = Get-Content src-tauri/Cargo.lock -Raw
