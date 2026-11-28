@@ -41,6 +41,12 @@ impl AppState {
     }
 }
 
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Install `session` only if no lock/erase bumped the epoch
 /// since `epoch_at_start` was captured. The check runs under
 /// the session mutex, so a lock that arrives after a successful
@@ -383,13 +389,19 @@ pub async fn erase_vault(state: State<'_, AppState>, secret: String) -> Result<(
     // resurrecting the vault being erased.
     state.epoch.fetch_add(1, Ordering::SeqCst);
     let secret = Zeroizing::new(secret);
-    let ok = if generator::try_normalize_recovery_key(&secret).is_ok() {
-        state.store.verify_recovery_throttled(&secret)
-            || state.store.verify_password_throttled(&secret)
-    } else {
-        state.store.verify_password_throttled(&secret)
-            || state.store.verify_recovery_throttled(&secret)
-    };
+    // Shape picks only the ORDER: the likely slot is checked
+    // first (saves a KDF run on the common path), the other
+    // slot is the fallback. Written as an ordered pair of
+    // checks rather than two mirrored branches.
+    let by_recovery = || state.store.verify_recovery_throttled(&secret);
+    let by_password = || state.store.verify_password_throttled(&secret);
+    let checks: [&dyn Fn() -> bool; 2] =
+        if generator::try_normalize_recovery_key(&secret).is_ok() {
+            [&by_recovery, &by_password]
+        } else {
+            [&by_password, &by_recovery]
+        };
+    let ok = checks.iter().any(|check| check());
     if !ok {
         crate::log::line("erase refused: credential check failed");
         return Err(
