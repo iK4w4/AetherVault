@@ -32,7 +32,7 @@ cbc = "0.1"
 pbkdf2 = "0.12"
 subtle = "2.6.1"
 totp-rs = { version = "5.7.0", features = ["otpauth", "steam"] }
-base64 = "0.22.1"
+base64 = "0.23.1"
 arboard = { version = "3.4.1", default-features = false }
 # Clipboard sequence numbers (ownership fast path in vault/clipboard).
 [target.'cfg(windows)'.dependencies]
