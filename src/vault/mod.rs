@@ -1,0 +1,2420 @@
+//! Vault envelope, persistence, session, and key slots.
+//!
+//! On-disk envelope (`vault.dat`, always next to the executable).
+//! Current format is version 3; version 2 files (written by
+//! 1.0.13 and earlier) still parse and are migrated to v3 at the
+//! first successful unlock.
+//!
+//! Version 3 layout:
+//!
+//! ```text
+//! offset  size  field
+//! 0       4     magic "AVLT"
+//! 4       1     format version (= 3)
+//! 5       24    payload nonce (XChaCha20-Poly1305, fresh per write)
+//! 29      1     slot flags: bit0 = password slot present (always),
+//!               bit1 = recovery slot present
+//! 30      16    generation id (random, rotated on every payload
+//!               write; bound into the payload AAD so header and
+//!               payload from different writes cannot be mixed)
+//! 46      ..    per slot: KDF id (1 = Argon2id) | m u32 LE |
+//!               t u32 LE | p u32 LE | salt 32 | wrap nonce 24 |
+//!               wrapped master key 48 — parameters are STORED
+//!               per slot and bounds-checked before deriving
+//! ..      32    header hash (unkeyed SHA-256 of every header byte
+//!               before it — damage is reported before the KDF
+//!               runs and never feeds the unlock throttle)
+//! ..      32    header MAC (HMAC-SHA-256, key = HKDF-SHA-256 of
+//!               the MK — verified after a slot unwraps, before
+//!               the payload decrypts)
+//! ..      ..    ciphertext || Poly1305 tag (JSON payload, key = MK,
+//!               AAD = "aethervault-payload-v3" || generation id)
+//! ```
+//!
+//! Version 2 layout (frozen): magic | version 2 | payload nonce
+//! 24 | flags | per slot (salt 32 | wrap nonce 24 | wrapped 48,
+//! KDF parameters = `KdfParams::LEGACY`) | ciphertext with AAD
+//! "aethervault-payload-v2".
+//!
+//! Design notes:
+//!
+//! * The payload is the frontend's `VaultPayload` JSON, treated as
+//!   an opaque value — the entry schema has card/identity fields,
+//!   `trashedAt`, `customFields`, …. Before encryption the payload
+//!   is wrapped as
+//!   `{"canary": "aethervault-canary-v2", "payload": <payload JSON>}`.
+//! * The unlock throttle is persisted (`vault.throttle.json`
+//!   sidecar — see `throttle.rs`), not in-memory only.
+//! * Master-password floor: at least 8 characters and not in
+//!   the embedded common-password list (see
+//!   `validate_master_password`). Strength judgment beyond
+//!   that is the frontend zxcvbn gate's alone, so the meter
+//!   and the gate can never contradict each other.
+//! * The session caches the last plaintext payload JSON
+//!   (`last_payload`, a `Zeroizing<String>`) so `export_backup`
+//!   can encrypt it without the frontend re-supplying it, plus
+//!   the same payload parsed (`parsed_payload`). On lock the
+//!   session is dropped: the master key and `last_payload`
+//!   zeroize, and every string inside `parsed_payload` is
+//!   overwritten before it is freed (see `Session`'s `Drop`).
+//!   Copies made while unlocked are not covered by that wipe.
+//!
+//! Writes are atomic: serialize → encrypt → write a per-target
+//! temp in the same directory → flush + fsync → rename over
+//! `vault.dat`. A crash leaves either the old or the new vault,
+//! never a torn one. Every save first rotates the current vault
+//! into `vault.dat.bak` (one generation back); a corrupt primary
+//! unlock falls back to the backup.
+
+pub mod backup;
+pub mod bwimport;
+pub mod clipboard;
+pub mod generator;
+pub mod throttle;
+pub mod totp;
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::crypto::{self, KdfParams, MasterKey, KEY_LEN, NONCE_LEN, SALT_LEN, WRAPPED_KEY_LEN};
+use crate::errors::{io_at, Result, VaultError};
+
+pub use throttle::ThrottleStore;
+
+pub const MAGIC: &[u8; 4] = b"AVLT";
+/// The frozen pre-revamp format: still parsed, migrated on unlock.
+pub const FORMAT_VERSION: u8 = 2;
+/// The current format, written by every save.
+pub const FORMAT_VERSION_V3: u8 = 3;
+pub const PAYLOAD_AAD: &[u8] = b"aethervault-payload-v2";
+pub const PAYLOAD_AAD_V3: &[u8] = b"aethervault-payload-v3";
+/// Length of the v3 generation id.
+pub const GENERATION_LEN: usize = 16;
+pub const SLOT_PASSWORD_AAD: &[u8] = b"aethervault-slot-password-v2";
+pub const SLOT_RECOVERY_AAD: &[u8] = b"aethervault-slot-recovery-v2";
+/// Canary inside the encrypted payload: a second line of defence
+/// that detects a payload decrypted under the wrong key even if the
+/// format ever changes.
+pub const CANARY: &str = "aethervault-canary-v2";
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The initial payload `create_vault` writes. The frontend
+/// immediately overwrites it with its own payload via
+/// `save_vault` after onboarding.
+pub fn default_payload() -> Value {
+    serde_json::json!({
+        "entries": [],
+        "settings": {
+            "theme": "light",
+            "palette": "classic",
+            "zoom": 1,
+            "autoLockMinutes": 5,
+            "clipboardClearSeconds": 20
+        }
+    })
+}
+
+/// Master-password floor: at least 8 characters and not in
+/// the embedded common-password list. That is ALL the backend
+/// judges. Strength judgment lives in ONE place — the
+/// frontend's zxcvbn gate, the same evaluation the strength
+/// meter shows — after the revamp's first build shipped a
+/// contradiction: the meter (zxcvbn) called a password
+/// "Excellent" while this backend's separate Shannon estimate
+/// rejected it as "too weak". Two judges always drift; the
+/// floor here is set so it can never overrule a zxcvbn pass:
+/// zxcvbn scores every common-list password 0, and the
+/// frontend requires a score of at least 2.
+pub fn validate_master_password(pw: &str) -> Result<()> {
+    if pw.chars().count() < 8 {
+        return Err(VaultError::Validation(
+            "Master password must be at least 8 characters.".into(),
+        ));
+    }
+    // Argon2id does not save a password that is in every
+    // wordlist: reject breached passwords outright.
+    let eval = crate::crypto::evaluate_strength(pw);
+    if eval.breached {
+        return Err(VaultError::Validation(
+            "That password is in a list of commonly breached passwords — pick a different one.".into(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Key slots
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct KeySlot {
+    pub salt: [u8; SALT_LEN],
+    pub wrap_nonce: [u8; NONCE_LEN],
+    pub wrapped: [u8; WRAPPED_KEY_LEN],
+    /// Argon2id parameters this slot's KEK was derived with.
+    /// Stored in the v3 header; v2 slots read as `LEGACY`.
+    pub params: KdfParams,
+}
+
+impl std::fmt::Debug for KeySlot {
+    /// Manual Debug: the derived impl would print the salt and
+    /// the wrapped master key bytes — wrapped key material must
+    /// never reach a log line through a stray `{:?}`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeySlot")
+            .field("salt", &"[redacted]")
+            .field("wrap_nonce", &"[redacted]")
+            .field("wrapped", &"[redacted]")
+            .field("params", &self.params)
+            .finish()
+    }
+}
+
+impl Drop for KeySlot {
+    fn drop(&mut self) {
+        // Wrapped key material is overwritten, not just freed —
+        // including when a slot is replaced on password change or
+        // recovery rotation.
+        self.salt.zeroize();
+        self.wrap_nonce.zeroize();
+        self.wrapped.zeroize();
+    }
+}
+
+impl KeySlot {
+    /// Build a slot from a plaintext secret: fresh salt → Argon2id
+    /// KEK → wrap the master key. Uses the current default KDF
+    /// parameters.
+    fn create(secret: &str, mk: &[u8; KEY_LEN], aad: &[u8]) -> Result<KeySlot> {
+        Self::create_with_params(secret, mk, aad, KdfParams::DEFAULT)
+    }
+
+    fn create_with_params(
+        secret: &str,
+        mk: &[u8; KEY_LEN],
+        aad: &[u8],
+        params: KdfParams,
+    ) -> Result<KeySlot> {
+        let salt = crypto::random_bytes::<SALT_LEN>();
+        let kek = crypto::derive_kek(secret, &salt, &params)?;
+        let (wrap_nonce, wrapped) = crypto::wrap_master_key(&kek, mk, aad)?;
+        Ok(KeySlot {
+            salt,
+            wrap_nonce,
+            wrapped,
+            params,
+        })
+    }
+
+    fn unlock(&self, secret: &str, aad: &[u8]) -> Result<MasterKey> {
+        let kek = crypto::derive_kek(secret, &self.salt, &self.params)?;
+        crypto::unwrap_master_key(&kek, &self.wrap_nonce, &self.wrapped, aad)
+            .map_err(|_| VaultError::InvalidCredentials)
+    }
+
+    /// Pure probe: does this secret unwrap the slot? No session
+    /// change, no throttle recording — for `verify_*` commands.
+    fn probes(&self, secret: &str, aad: &[u8]) -> bool {
+        self.unlock(secret, aad).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Envelope read/write
+// ---------------------------------------------------------------------------
+
+struct Envelope {
+    version: u8,
+    /// v3 generation id; all-zero for v2 envelopes.
+    generation: [u8; GENERATION_LEN],
+    payload_nonce: [u8; NONCE_LEN],
+    password_slot: KeySlot,
+    recovery_slot: Option<KeySlot>,
+    ciphertext: Vec<u8>,
+    /// v3 only: every header byte before the header-hash field,
+    /// kept so the header MAC can be verified after a slot
+    /// unwraps (the MAC input is prefix || header_hash).
+    header_prefix: Vec<u8>,
+    header_hash: Option<[u8; 32]>,
+    header_mac: Option<[u8; 32]>,
+}
+
+/// The payload AAD for an envelope: v2 used a bare constant;
+/// v3 binds the generation id so a payload from another write
+/// of the same vault cannot be spliced under this header.
+fn payload_aad(env: &Envelope) -> Vec<u8> {
+    if env.version >= FORMAT_VERSION_V3 {
+        let mut aad = PAYLOAD_AAD_V3.to_vec();
+        aad.extend_from_slice(&env.generation);
+        aad
+    } else {
+        PAYLOAD_AAD.to_vec()
+    }
+}
+
+/// Verify the v3 header MAC. Runs after a slot has unwrapped
+/// (the MAC key derives from the MK) and before the payload
+/// decrypts: a mismatch means the credential was RIGHT and the
+/// header was modified — corruption, never a wrong password.
+fn verify_header_mac(env: &Envelope, mk: &MasterKey) -> Result<()> {
+    if env.version < FORMAT_VERSION_V3 {
+        return Ok(());
+    }
+    let (Some(hash), Some(mac)) = (env.header_hash, env.header_mac) else {
+        return Err(VaultError::CorruptVault(
+            "missing header authentication — the vault file may be corrupt or tampered; restore from backup".into(),
+        ));
+    };
+    let mut mac_input = env.header_prefix.clone();
+    mac_input.extend_from_slice(&hash);
+    if crypto::header_mac_verify(mk.expose(), &mac_input, &mac) {
+        Ok(())
+    } else {
+        Err(VaultError::CorruptVault(
+            "header authentication failed — the vault file was modified after it was written; restore from backup".into(),
+        ))
+    }
+}
+
+/// Prove an on-disk envelope belongs to THIS session's master
+/// key before a rewrap reuses its payload ciphertext. Without
+/// the tie-in, a vault file swapped mid-session (another
+/// vault's file copied over ours, a sync tool restoring a
+/// foreign copy) would pair a slot wrapping our MK with a
+/// payload encrypted under a different MK — a well-formed
+/// file that can never decrypt, written silently. v3 proves
+/// it with the header MAC; v2 has no MAC, so the payload
+/// itself must decrypt under the session key.
+fn assert_envelope_belongs_to(env: &Envelope, mk: &MasterKey) -> Result<()> {
+    if env.version >= FORMAT_VERSION_V3 {
+        return verify_header_mac(env, mk);
+    }
+    decrypt_payload(env, mk).map(|_| ())
+}
+
+fn serialize_envelope(env: &Envelope, mk: &MasterKey) -> Vec<u8> {
+    if env.version >= FORMAT_VERSION_V3 {
+        return serialize_envelope_v3(env, mk);
+    }
+    // Frozen v2 writer: only used by sessions that unlocked a
+    // v2 file whose migration write has not landed yet.
+    let mut out = Vec::with_capacity(256 + env.ciphertext.len());
+    out.extend_from_slice(MAGIC);
+    out.push(FORMAT_VERSION);
+    out.extend_from_slice(&env.payload_nonce);
+    let mut flags = 0b0000_0001u8;
+    if env.recovery_slot.is_some() {
+        flags |= 0b0000_0010;
+    }
+    out.push(flags);
+    let write_slot = |out: &mut Vec<u8>, s: &KeySlot| {
+        out.extend_from_slice(&s.salt);
+        out.extend_from_slice(&s.wrap_nonce);
+        out.extend_from_slice(&s.wrapped);
+    };
+    write_slot(&mut out, &env.password_slot);
+    if let Some(r) = &env.recovery_slot {
+        write_slot(&mut out, r);
+    }
+    out.extend_from_slice(&env.ciphertext);
+    out
+}
+
+fn serialize_envelope_v3(env: &Envelope, mk: &MasterKey) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(384);
+    prefix.extend_from_slice(MAGIC);
+    prefix.push(FORMAT_VERSION_V3);
+    prefix.extend_from_slice(&env.payload_nonce);
+    let mut flags = 0b0000_0001u8;
+    if env.recovery_slot.is_some() {
+        flags |= 0b0000_0010;
+    }
+    prefix.push(flags);
+    prefix.extend_from_slice(&env.generation);
+    let write_slot = |out: &mut Vec<u8>, s: &KeySlot| {
+        out.push(1u8); // KDF id 1 = Argon2id (version 0x13)
+        out.extend_from_slice(&s.params.m_kib.to_le_bytes());
+        out.extend_from_slice(&s.params.t.to_le_bytes());
+        out.extend_from_slice(&s.params.p.to_le_bytes());
+        out.extend_from_slice(&s.salt);
+        out.extend_from_slice(&s.wrap_nonce);
+        out.extend_from_slice(&s.wrapped);
+    };
+    write_slot(&mut prefix, &env.password_slot);
+    if let Some(r) = &env.recovery_slot {
+        write_slot(&mut prefix, r);
+    }
+    let hash = crypto::header_hash(&prefix);
+    let mut mac_input = prefix.clone();
+    mac_input.extend_from_slice(&hash);
+    let mac = crypto::header_mac(mk.expose(), &mac_input);
+    let mut out = prefix;
+    out.extend_from_slice(&hash);
+    out.extend_from_slice(&mac);
+    out.extend_from_slice(&env.ciphertext);
+    out
+}
+
+fn parse_envelope(bytes: &[u8]) -> Result<Envelope> {
+    let corrupt = |why: &str| VaultError::CorruptVault(why.to_string());
+    if bytes.len() < 5 {
+        return Err(corrupt("file too short"));
+    }
+    if &bytes[0..4] != MAGIC {
+        return Err(corrupt("bad magic — not an AetherVault file"));
+    }
+    match bytes[4] {
+        FORMAT_VERSION => parse_envelope_v2(bytes),
+        FORMAT_VERSION_V3 => parse_envelope_v3(bytes),
+        _ => Err(corrupt("unsupported format version")),
+    }
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    cur: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8], start: usize) -> Self {
+        Self { bytes, cur: start }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.bytes.len() < self.cur + n {
+            return Err(VaultError::CorruptVault("truncated header".into()));
+        }
+        let v = &self.bytes[self.cur..self.cur + n];
+        self.cur += n;
+        Ok(v)
+    }
+    fn take_u32(&mut self) -> Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn take_arr<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let v = self.take(N)?;
+        let mut a = [0u8; N];
+        a.copy_from_slice(v);
+        Ok(a)
+    }
+}
+
+fn check_flags(flags: u8) -> Result<()> {
+    if flags & !0b11 != 0 {
+        return Err(VaultError::CorruptVault(
+            "unknown envelope flags — file may be from a newer version".into(),
+        ));
+    }
+    // Bit 0 (password slot present) is documented as ALWAYS
+    // set — the parser unconditionally reads a password slot
+    // next, so a clear bit0 makes the rest of the header mean
+    // something other than what the parser will read. Reject
+    // instead of silently misparsing.
+    if flags & 0b01 == 0 {
+        return Err(VaultError::CorruptVault(
+            "envelope flags say no password slot — the vault file is damaged".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_envelope_v2(bytes: &[u8]) -> Result<Envelope> {
+    let mut cur = Cursor::new(bytes, 5);
+    let payload_nonce = cur.take_arr::<NONCE_LEN>()?;
+    let flags = cur.take(1)?[0];
+    check_flags(flags)?;
+    let read_slot = |cur: &mut Cursor| -> Result<KeySlot> {
+        Ok(KeySlot {
+            salt: cur.take_arr::<SALT_LEN>()?,
+            wrap_nonce: cur.take_arr::<NONCE_LEN>()?,
+            wrapped: cur.take_arr::<WRAPPED_KEY_LEN>()?,
+            params: KdfParams::LEGACY,
+        })
+    };
+    let password_slot = read_slot(&mut cur)?;
+    let recovery_slot = if flags & 0b10 != 0 {
+        Some(read_slot(&mut cur)?)
+    } else {
+        None
+    };
+    if bytes.len() <= cur.cur {
+        return Err(VaultError::CorruptVault("missing payload".into()));
+    }
+    Ok(Envelope {
+        version: FORMAT_VERSION,
+        generation: [0u8; GENERATION_LEN],
+        payload_nonce,
+        password_slot,
+        recovery_slot,
+        ciphertext: bytes[cur.cur..].to_vec(),
+        header_prefix: Vec::new(),
+        header_hash: None,
+        header_mac: None,
+    })
+}
+
+fn parse_envelope_v3(bytes: &[u8]) -> Result<Envelope> {
+    let mut cur = Cursor::new(bytes, 5);
+    let payload_nonce = cur.take_arr::<NONCE_LEN>()?;
+    let flags = cur.take(1)?[0];
+    check_flags(flags)?;
+    let generation = cur.take_arr::<GENERATION_LEN>()?;
+    let read_slot = |cur: &mut Cursor| -> Result<KeySlot> {
+        let kdf_id = cur.take(1)?[0];
+        if kdf_id != 1 {
+            return Err(VaultError::CorruptVault(
+                "unknown key-derivation id — file may be from a newer version".into(),
+            ));
+        }
+        let params = KdfParams {
+            m_kib: cur.take_u32()?,
+            t: cur.take_u32()?,
+            p: cur.take_u32()?,
+        };
+        // Bounds BEFORE any derivation runs: a hostile header
+        // must not force a huge allocation pre-authentication.
+        params.check_bounds()?;
+        Ok(KeySlot {
+            params,
+            salt: cur.take_arr::<SALT_LEN>()?,
+            wrap_nonce: cur.take_arr::<NONCE_LEN>()?,
+            wrapped: cur.take_arr::<WRAPPED_KEY_LEN>()?,
+        })
+    };
+    let password_slot = read_slot(&mut cur)?;
+    let recovery_slot = if flags & 0b10 != 0 {
+        Some(read_slot(&mut cur)?)
+    } else {
+        None
+    };
+    // Unkeyed header hash: damage anywhere in the header is
+    // reported HERE — before the ~0.5 s KDF and before the
+    // unlock throttle can record a "failure" the user never made.
+    let hash_offset = cur.cur;
+    let stored_hash = cur.take_arr::<32>()?;
+    if crypto::header_hash(&bytes[..hash_offset]) != stored_hash {
+        return Err(VaultError::CorruptVault(
+            "the vault file is damaged — its header check failed; restore from backup".into(),
+        ));
+    }
+    let header_mac = cur.take_arr::<32>()?;
+    if bytes.len() <= cur.cur {
+        return Err(VaultError::CorruptVault("missing payload".into()));
+    }
+    Ok(Envelope {
+        version: FORMAT_VERSION_V3,
+        generation,
+        payload_nonce,
+        password_slot,
+        recovery_slot,
+        ciphertext: bytes[cur.cur..].to_vec(),
+        header_prefix: bytes[..hash_offset].to_vec(),
+        header_hash: Some(stored_hash),
+        header_mac: Some(header_mac),
+    })
+}
+
+/// Wrap the opaque frontend payload as
+/// `{"canary": ..., "payload": ...}` and serialize to bytes.
+fn wrap_payload(payload: &Value) -> Result<Vec<u8>> {
+    let wrapped = serde_json::json!({ "canary": CANARY, "payload": payload });
+    serde_json::to_vec(&wrapped).map_err(|e| VaultError::Serialization(e.to_string()))
+}
+
+/// Decrypt + unwrap a payload. Returns the payload JSON and its
+/// canonical re-serialized string (cached in the session for
+/// `export_backup`). Payload failures after a proven credential are
+/// CORRUPTION, never wrong credentials.
+fn decrypt_payload(env: &Envelope, mk: &MasterKey) -> Result<(Value, String)> {
+    let aad = payload_aad(env);
+    // `crypto::decrypt` already returns a `Zeroizing` buffer —
+    // no second wrap needed.
+    let pt = crypto::decrypt(mk.expose(), &env.payload_nonce, &env.ciphertext, &aad).map_err(
+        |_| {
+            VaultError::CorruptVault(
+                "payload decryption failed — the vault file may be corrupt or tampered; restore from backup"
+                    .into(),
+            )
+        },
+    )?;
+    // AEAD-valid plaintext that isn't JSON is corruption by
+    // this function's own contract (a proven credential +
+    // an unparseable payload), not a serialization bug: the
+    // unlock path must treat it as CorruptVault so the .bak
+    // fallback and the restore guidance engage.
+    let wrapped: Value = serde_json::from_slice(&pt).map_err(|e| {
+        VaultError::CorruptVault(format!(
+            "payload is not valid JSON ({e}) — the vault file may be corrupt; restore from backup"
+        ))
+    })?;
+    if wrapped.get("canary").and_then(|c| c.as_str()) != Some(CANARY) {
+        return Err(VaultError::CorruptVault(
+            "payload canary mismatch — the vault file may be corrupt or tampered; restore from backup"
+                .into(),
+        ));
+    }
+    let payload = wrapped
+        .get("payload")
+        .cloned()
+        .ok_or_else(|| VaultError::CorruptVault("payload wrapper has no payload".into()))?;
+    let payload_str =
+        serde_json::to_string(&payload).map_err(|e| VaultError::Serialization(e.to_string()))?;
+    Ok((payload, payload_str))
+}
+
+// ---------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------
+
+/// The live unlocked session. The master key lives in a `SecretBox`
+/// (zeroized on drop); `last_payload` is the plaintext payload JSON
+/// cached for `export_backup` (a `Zeroizing<String>`), and
+/// `parsed_payload`'s strings are overwritten in `Drop`, so
+/// locking (which drops the session) wipes both caches. Numbers,
+/// booleans and copies made while unlocked are not wiped.
+pub struct Session {
+    pub master_key: MasterKey,
+    pub unlocked_via_recovery: bool,
+    pub password_slot: KeySlot,
+    pub recovery_slot: Option<KeySlot>,
+    pub last_payload: Zeroizing<String>,
+    /// The same payload, parsed once. `entry_field` runs per
+    /// reveal/copy/TOTP request; re-parsing `last_payload`'s
+    /// JSON on every call was wasted work. Kept in step with
+    /// `last_payload` at every site that sets it (create,
+    /// unlock, save) — those are the only writers.
+    pub parsed_payload: Value,
+    /// Set when the last `save()` failed to reach disk: the frontend
+    /// already applied the edit, so `last_payload` is stale and
+    /// `export_backup` must refuse until the vault is re-synced.
+    pub save_failed: bool,
+    /// True when this session was unlocked from `vault.dat.bak`
+    /// because the primary was corrupt. The first save of such
+    /// a session must NOT rotate the primary into `.bak` —
+    /// rotation would copy the corrupt bytes over the only
+    /// good copy. Cleared by the first successful save.
+    pub from_backup: bool,
+    /// Envelope format this session writes (2 until a v2 file's
+    /// migration write lands, then 3).
+    pub version: u8,
+    /// The generation id of the last envelope written (v3).
+    pub generation: [u8; GENERATION_LEN],
+    /// One-time plain-words note set when an unlock upgraded the
+    /// file format or strengthened a weak slot; the unlock
+    /// command surfaces it once and clears it.
+    pub upgrade_note: Option<String>,
+}
+
+/// Field specs the IPC-minimization commands accept. Direct
+/// string properties of an entry, plus two indexed forms:
+/// `custom:<field-id>` (a custom field's value) and
+/// `history:<index>` (a password-history entry). Anything else
+/// — above all the entry's full JSON — is refused, so a
+/// compromised webview cannot use this as a generic payload
+/// reader beyond what the detail view already shows.
+const ENTRY_FIELD_ALLOWLIST: &[&str] = &[
+    "password",
+    "username",
+    "url",
+    "totpSecret",
+    "cardholderName",
+    "cardNumber",
+    "cardExpiry",
+    "cardCvv",
+    "cardPin",
+    "fullName",
+    "email",
+    "phone",
+    "address",
+    "idNumber",
+    "notes",
+];
+
+/// Resolve one field of one entry out of a payload, by id.
+/// Returns `None` for an unknown entry, an unknown or
+/// disallowed field spec, or a non-string value.
+pub fn entry_field_value(
+    payload: &Value,
+    entry_id: &str,
+    field: &str,
+) -> Option<Zeroizing<String>> {
+    let entry = payload
+        .get("entries")?
+        .as_array()?
+        .iter()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some(entry_id))?;
+    let value = if let Some(custom_id) = field.strip_prefix("custom:") {
+        entry
+            .get("customFields")?
+            .as_array()?
+            .iter()
+            .find(|f| f.get("id").and_then(Value::as_str) == Some(custom_id))?
+            .get("value")?
+    } else if let Some(index) = field.strip_prefix("history:") {
+        let index: usize = index.parse().ok()?;
+        entry
+            .get("passwordHistory")?
+            .as_array()?
+            .get(index)?
+            .get("password")?
+    } else {
+        if !ENTRY_FIELD_ALLOWLIST.contains(&field) {
+            return None;
+        }
+        entry.get(field)?
+    };
+    value
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| Zeroizing::new(s.to_string()))
+}
+
+impl Session {
+    /// One field of one entry from the cached payload (see
+    /// `entry_field_value`).
+    pub fn entry_field(&self, entry_id: &str, field: &str) -> Option<Zeroizing<String>> {
+        entry_field_value(&self.parsed_payload, entry_id, field)
+    }
+}
+
+/// Overwrite every string inside a JSON value — values and object
+/// keys — then collapse it to `Null`. A plain `Value` freed
+/// without this leaves its strings readable in freed heap until
+/// the allocator reuses it. Numbers/booleans carry no secret text
+/// and are left as they are.
+fn wipe_json_value(v: &mut Value) {
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(a) => a.iter_mut().for_each(wipe_json_value),
+        Value::Object(o) => {
+            for (mut key, mut value) in std::mem::take(o) {
+                key.zeroize();
+                wipe_json_value(&mut value);
+            }
+        }
+        _ => {}
+    }
+    *v = Value::Null;
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Locking drops the session. The master key (SecretBox)
+        // and last_payload (Zeroizing) wipe themselves; the
+        // parsed cache and the slot material need this walk.
+        wipe_json_value(&mut self.parsed_payload);
+        for slot in std::iter::once(&mut self.password_slot)
+            .chain(self.recovery_slot.iter_mut())
+        {
+            slot.salt.zeroize();
+            slot.wrap_nonce.zeroize();
+            slot.wrapped.zeroize();
+        }
+        self.generation.zeroize();
+        if let Some(note) = &mut self.upgrade_note {
+            note.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("master_key", &self.master_key)
+            .field("unlocked_via_recovery", &self.unlocked_via_recovery)
+            .field("password_slot", &"[present]")
+            .field("recovery_slot_present", &self.recovery_slot.is_some())
+            .field("last_payload_len", &self.last_payload.len())
+            .finish()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
+
+/// Outcome of a slot probe against the on-disk envelope.
+enum ProbeOutcome {
+    /// Secret unwraps the slot AND (v3) the header MAC
+    /// verifies under the unwrapped key.
+    Verified,
+    /// The slot judged the secret and rejected it.
+    Rejected,
+    /// No credential verdict was reached: unreadable file,
+    /// or the secret unwrapped but the v3 header MAC failed
+    /// (corruption/tamper — the credential was right).
+    NoVerdict,
+}
+
+pub struct VaultStore {
+    pub path: PathBuf,
+    throttle: ThrottleStore,
+    /// Serializes check → attempt → record for unlock/verify/create
+    /// so concurrent guesses can't all pass the throttle check
+    /// before any failure is recorded (and two concurrent creates
+    /// can't both pass the exists-check).
+    attempt_lock: std::sync::Mutex<()>,
+}
+
+impl VaultStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self::with_lockout(path, throttle::DEFAULT_LOCKOUT_SECS)
+    }
+
+    /// Test seam: short lockout so tests never sleep 30 s.
+    pub fn with_lockout(path: PathBuf, lockout_secs: u64) -> Self {
+        let throttle = ThrottleStore::with_lockout(&path, lockout_secs);
+        Self {
+            path,
+            throttle,
+            attempt_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn exists(&self) -> bool {
+        // The backup counts: with the primary missing but an
+        // intact .bak beside it, unlock falls back to the
+        // backup — so the app must present the unlock screen,
+        // not the create-a-vault screen.
+        self.path.exists() || self.backup_path().exists()
+    }
+
+    /// `vault.dat.bak` — the previous good vault, one generation back.
+    pub fn backup_path(&self) -> PathBuf {
+        let mut s = self.path.clone().into_os_string();
+        s.push(".bak");
+        PathBuf::from(s)
+    }
+
+    pub fn throttle_path(&self) -> PathBuf {
+        self.throttle.path().to_path_buf()
+    }
+
+    /// (failed_attempts, locked_until_unix) — effective values
+    /// (expired lockout reads as 0/0). `locked_until_unix` is 0
+    /// when not locked out.
+    pub fn throttle_status(&self) -> (u32, i64) {
+        let state = self.throttle.effective(now_unix());
+        if state.is_locked_out(now_unix()) {
+            (state.failed_attempts, state.locked_until_unix)
+        } else {
+            (state.failed_attempts, 0)
+        }
+    }
+
+    fn read_envelope_from(&self, path: &Path) -> Result<Envelope> {
+        if let Some(dir) = path.parent() {
+            sweep_stale_temps(dir);
+        }
+        if !path.exists() {
+            return Err(VaultError::VaultNotFound(path.display().to_string()));
+        }
+        // A bloated vault file must not OOM the process: a real vault
+        // is far below this (entries are small JSON).
+        const MAX_VAULT_BYTES: u64 = 64 * 1024 * 1024;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > MAX_VAULT_BYTES {
+                return Err(VaultError::CorruptVault(format!(
+                    "Vault file is {} bytes, over the {} byte limit.",
+                    meta.len(),
+                    MAX_VAULT_BYTES
+                )));
+            }
+        }
+        let bytes = std::fs::read(path).map_err(|e| io_at(path, e))?;
+        parse_envelope(&bytes)
+    }
+
+    /// Read the primary envelope; on a PARSE-level `CorruptVault`
+    /// only, retry once against `vault.dat.bak`. Used for
+    /// header-only reads (verify probes, password/recovery
+    /// rotation) where no payload decryption happens. Full unlock
+    /// attempts use `unlock_with_backup` instead, which retries
+    /// decrypt failures too.
+    fn read_envelope_with_backup(&self) -> Result<Envelope> {
+        Ok(self.read_envelope_with_backup_flagged()?.0)
+    }
+
+    /// Same read, but also reports whether the envelope came
+    /// from `vault.dat.bak` because the primary failed to parse.
+    /// Mutation paths (password / recovery rotation) need this:
+    /// building a new envelope on the backup generation is a
+    /// legitimate repair, but persisting it must NOT rotate the
+    /// corrupt primary over the good `.bak` (that would destroy
+    /// the only other copy and silently roll the vault back).
+    fn read_envelope_with_backup_flagged(&self) -> Result<(Envelope, bool)> {
+        match self.read_envelope_from(&self.path) {
+            Ok(env) => Ok((env, false)),
+            // A corrupt primary falls back to the backup — and so
+            // does a MISSING one: a deleted or AV-quarantined
+            // vault.dat with an intact vault.dat.bak beside it
+            // holds the same recoverable vault, and reporting
+            // "no vault" would push the user toward creating a
+            // fresh vault over it.
+            Err(e @ (VaultError::CorruptVault(_) | VaultError::VaultNotFound(_))) => {
+                let bak = self.backup_path();
+                if !bak.exists() {
+                    return Err(e);
+                }
+                match self.read_envelope_from(&bak) {
+                    Ok(env) => Ok((env, true)),
+                    Err(_) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Run `attempt` against the primary vault; on `CorruptVault`
+    /// only — whether the envelope fails to parse OR the payload
+    /// fails to decrypt — retry once against `vault.dat.bak`. Any
+    /// other error, including a wrong password, is returned as-is:
+    /// a corrupt primary is never allowed to mask, or be masked
+    /// by, a credential failure. If the backup attempt reaches a
+    /// credential verdict (`InvalidCredentials`), that verdict is
+    /// passed through so the unlock throttle records it; any
+    /// other backup failure reports the PRIMARY corruption error
+    /// (it is the real problem).
+    /// Unlock fallback, which also reports whether the session came
+    /// from `vault.dat.bak` — the post-unlock upgrade write must
+    /// not rotate a corrupt primary over that good backup.
+    fn unlock_with_backup_flagged(
+        &self,
+        attempt: impl Fn(&Path) -> Result<Session>,
+    ) -> Result<(Session, bool)> {
+        match attempt(&self.path) {
+            Ok(s) => Ok((s, false)),
+            // Corrupt OR missing primary: retry against the
+            // backup (see read_envelope_with_backup_flagged for
+            // why missing counts). The original error is kept
+            // for reporting when the backup can't help.
+            Err(e @ (VaultError::CorruptVault(_) | VaultError::VaultNotFound(_))) => {
+                let bak = self.backup_path();
+                if !bak.exists() {
+                    return Err(e);
+                }
+                match attempt(&bak) {
+                    Ok(s) => Ok((s, true)),
+                    // A credential verdict from the backup is a
+                    // real verdict: pass it through so the unlock
+                    // throttle records the failure. Masking it as
+                    // CorruptVault (as before) meant wrong guesses
+                    // against the .bak were never counted and the
+                    // lockout never engaged.
+                    Err(VaultError::InvalidCredentials) => {
+                        Err(VaultError::InvalidCredentials)
+                    }
+                    Err(_) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// After a successful unlock: migrate a v2 file to v3 and
+    /// re-wrap the used slot if its stored KDF parameters are
+    /// below the current floor (the libsodium `needs_rehash`
+    /// pattern — the secret and the MK are both in hand, so it
+    /// costs one extra derivation). A failed upgrade write never
+    /// fails the unlock; it is retried at the next one.
+    fn post_unlock_upgrade(
+        &self,
+        session: &mut Session,
+        secret: &str,
+        aad: &[u8],
+        from_backup: bool,
+    ) {
+        let format_upgrade = session.version < FORMAT_VERSION_V3;
+        let slot_below_floor = if aad == SLOT_PASSWORD_AAD {
+            session.password_slot.params.below_floor()
+        } else {
+            session
+                .recovery_slot
+                .as_ref()
+                .map(|s| s.params.below_floor())
+                .unwrap_or(false)
+        };
+        if !format_upgrade && !slot_below_floor {
+            return;
+        }
+        // Snapshot everything the upgrade is about to mutate.
+        // The session must only keep the new slot / format if
+        // the write below actually lands: mutating first and
+        // failing the write left the in-memory session holding
+        // a slot the disk file doesn't have (for the recovery
+        // slot, a key nobody has ever seen).
+        let saved_password_slot = session.password_slot.clone();
+        let saved_recovery_slot = session.recovery_slot.clone();
+        let saved_version = session.version;
+        let saved_generation = session.generation;
+        if slot_below_floor {
+            if let Ok(new_slot) = KeySlot::create_with_params(
+                secret,
+                session.master_key.expose(),
+                aad,
+                KdfParams::DEFAULT,
+            ) {
+                if aad == SLOT_PASSWORD_AAD {
+                    session.password_slot = new_slot;
+                } else {
+                    session.recovery_slot = Some(new_slot);
+                }
+            }
+        }
+        if format_upgrade {
+            session.version = FORMAT_VERSION_V3;
+            session.generation = crypto::random_bytes::<GENERATION_LEN>();
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(&session.last_payload) else {
+            return;
+        };
+        let written = if from_backup {
+            self.persist_payload_keep_backup(session, &payload)
+        } else {
+            self.persist_payload(session, &payload)
+        };
+        if written.is_err() {
+            // Roll the session back to exactly what the disk
+            // still holds; the upgrade is retried next unlock.
+            session.password_slot = saved_password_slot;
+            session.recovery_slot = saved_recovery_slot;
+            session.version = saved_version;
+            session.generation = saved_generation;
+            return;
+        }
+        if written.is_ok() {
+            session.upgrade_note = Some(if format_upgrade {
+                "Your vault file was upgraded to the current format, with stronger tamper protection. Older copies of AetherVault can no longer open it.".to_string()
+            } else {
+                "Your unlock protection was strengthened to the current settings.".to_string()
+            });
+        }
+    }
+
+    /// Rotate the current vault into `vault.dat.bak` (fsynced)
+    /// before the new vault is written. NEVER fails the save:
+    /// on failure (locked/read-only .bak on Windows) the write
+    /// carries on with the previous backup intact.
+    fn rotate_backup(&self) {
+        // The PRIMARY specifically: exists() also counts a
+        // lone .bak, and there is nothing to rotate then.
+        if !self.path.exists() {
+            return;
+        }
+        let bak = self.backup_path();
+        // Hidden `.*.tmp` name so `sweep_stale_temps` cleans up the
+        // temp if this rotation is interrupted or fails. The suffix
+        // is 64 random bits — a predictable name would let a
+        // pre-planted symlink receive the vault bytes.
+        let dir = self.path.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+        let rand = crate::crypto::random_bytes::<8>();
+        let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp = dir.join(format!(".vault.dat.bak.{}.{suffix}.tmp", std::process::id()));
+        let scratch = dir.join(format!(".vault.dat.bak.old.{}.{suffix}.tmp", std::process::id()));
+        // Never a moment with zero backups on disk: the current
+        // .bak moves ASIDE to a scratch name, the new copy moves
+        // in, and only then is the scratch deleted. (The old
+        // shape deleted .bak first — a failed rename after that
+        // left no backup at all, silently.) If the move-in
+        // fails, the scratch moves back.
+        let attempt = |tmp: &Path, bak: &Path, scratch: &Path| -> std::io::Result<()> {
+            std::fs::copy(&self.path, tmp)?;
+            if let Ok(f) = std::fs::File::open(tmp) {
+                let _ = f.sync_all();
+            }
+            let had_bak = bak.exists();
+            if had_bak {
+                std::fs::rename(bak, scratch)?;
+            }
+            match std::fs::rename(tmp, bak) {
+                Ok(()) => {
+                    if had_bak {
+                        let _ = std::fs::remove_file(scratch);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    if had_bak {
+                        let _ = std::fs::rename(scratch, bak);
+                    }
+                    Err(e)
+                }
+            }
+        };
+        if attempt(&tmp, &bak, &scratch).is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if attempt(&tmp, &bak, &scratch).is_err() {
+                crate::log::line("backup rotation failed; previous backup kept if present");
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        // The scratch may now hold the ONLY backup copy (both
+        // attempts failed after the old .bak moved aside and
+        // the in-attempt restore also failed). Deleting it
+        // unconditionally — as before — could leave zero
+        // backups. Reconcile instead: scratch is deleted only
+        // once a new .bak is confirmed on disk; if there is no
+        // .bak, the scratch moves back into place.
+        reconcile_backup(&bak, &scratch);
+    }
+
+    /// Persist a fully-built envelope: rotate backup, atomic write.
+    fn persist_envelope(&self, env: &Envelope, mk: &MasterKey) -> Result<()> {
+        self.persist_envelope_inner(env, mk, true)
+    }
+
+    /// Persist WITHOUT rotating the current primary into
+    /// `vault.dat.bak`. Used when the new envelope was built from
+    /// the backup generation because the primary is corrupt:
+    /// rotating would overwrite the good `.bak` with the corrupt
+    /// bytes.
+    fn persist_envelope_keep_backup(&self, env: &Envelope, mk: &MasterKey) -> Result<()> {
+        self.persist_envelope_inner(env, mk, false)
+    }
+
+    fn persist_envelope_inner(&self, env: &Envelope, mk: &MasterKey, rotate: bool) -> Result<()> {
+        if let Some(dir) = self.path.parent() {
+            sweep_stale_temps(dir);
+        }
+        let bytes = serialize_envelope(env, mk);
+        // Pre-write verification: parse and MAC-verify the exact
+        // bytes about to land, in memory. Every deterministic
+        // defect (bad serialization, wrong key binding) is
+        // caught here, BEFORE the disk changes — so a failure
+        // can never leave the file holding a credential the
+        // caller was told failed (the rewrap callers swap their
+        // in-memory slots only on Ok; a landed-but-failed write
+        // would silently diverge disk from session, and for a
+        // recovery rotation the unreported new key would be
+        // lost for good).
+        let parsed = parse_envelope(&bytes)?;
+        verify_header_mac(&parsed, mk)?;
+        // The header MAC does NOT cover the payload ciphertext:
+        // a corrupted ciphertext (bad in-memory buffer, a
+        // generation/AAD mix-up) passed the old MAC-only check
+        // and landed as an undecryptable vault. Prove the
+        // payload decrypts under this key before the disk
+        // changes, and again on the re-read below.
+        decrypt_payload(&parsed, mk)?;
+        if rotate {
+            self.rotate_backup();
+        }
+        atomic_write(&self.path, &bytes)?;
+        // Post-write verification: re-read what actually landed
+        // and verify it the same way. A torn re-read (racing AV
+        // scan, flaky media) gets one retry before the write is
+        // declared failed — the rename has landed by now, so a
+        // spurious failure here is the divergence case above.
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            match self.read_envelope_from(&self.path) {
+                Ok(written) => match verify_header_mac(&written, mk)
+                    .and_then(|()| decrypt_payload(&written, mk).map(|_| ()))
+                {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        crate::log::line(&format!("vault write verification failed: {e}"));
+                        if attempt == 1 {
+                            return Err(e);
+                        }
+                    }
+                },
+                Err(e) => {
+                    crate::log::line(&format!("vault write verification failed: {e}"));
+                    if attempt == 1 {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        unreachable!("the retry loop always returns")
+    }
+
+    /// Encrypt a payload under the session MK with a fresh nonce
+    /// and persist it with the session's slots.
+    fn persist_payload(&self, session: &mut Session, payload: &Value) -> Result<()> {
+        self.persist_payload_inner(session, payload, true)
+    }
+
+    fn persist_payload_keep_backup(&self, session: &mut Session, payload: &Value) -> Result<()> {
+        self.persist_payload_inner(session, payload, false)
+    }
+
+    fn persist_payload_inner(
+        &self,
+        session: &mut Session,
+        payload: &Value,
+        rotate: bool,
+    ) -> Result<()> {
+        // v3 rotates the generation id on every payload write:
+        // the payload AAD binds it, so a payload from any other
+        // write of this vault can never be spliced under this
+        // header (the .bak rollback-by-splice dies here).
+        let generation = if session.version >= FORMAT_VERSION_V3 {
+            crypto::random_bytes::<GENERATION_LEN>()
+        } else {
+            session.generation
+        };
+        let mut env = Envelope {
+            version: session.version,
+            generation,
+            payload_nonce: [0u8; NONCE_LEN],
+            password_slot: session.password_slot.clone(),
+            recovery_slot: session.recovery_slot.clone(),
+            ciphertext: Vec::new(),
+            header_prefix: Vec::new(),
+            header_hash: None,
+            header_mac: None,
+        };
+        let json = Zeroizing::new(wrap_payload(payload)?);
+        let aad = payload_aad(&env);
+        let (payload_nonce, ciphertext) =
+            crypto::encrypt(session.master_key.expose(), &json, &aad)?;
+        env.payload_nonce = payload_nonce;
+        env.ciphertext = ciphertext;
+        self.persist_envelope_inner(&env, &session.master_key, rotate)?;
+        session.generation = generation;
+        Ok(())
+    }
+
+    /// Create a brand-new vault AND persist it. Returns the session
+    /// plus the recovery key (shown exactly once, on the Emergency
+    /// Recovery Sheet). Starts unlocked (`via_recovery = false`).
+    pub fn create(&self, master_password: &str) -> Result<(Session, String)> {
+        // Serialized: two concurrent creates must not both pass the
+        // exists-check (the loser would orphan the winner's session
+        // and show the user a recovery key for a vault that no
+        // longer exists on disk).
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.exists() {
+            return Err(VaultError::Validation(
+                "A vault already exists next to the executable.".into(),
+            ));
+        }
+        // A previous vault erased or deleted wholesale can
+        // leave its throttle sidecar behind (a lone `.bak`
+        // counts as an existing vault above — it is
+        // recoverable, so creation refuses and the unlock /
+        // reset flow owns it): the new vault must not start
+        // under the old one's escalated lockout.
+        let _ = std::fs::remove_file(self.backup_path());
+        self.throttle.reset();
+        validate_master_password(master_password)?;
+        let mk_bytes = Zeroizing::new(crypto::random_bytes::<KEY_LEN>());
+        // Copy the master key straight into its heap box: copying
+        // through a stack array first would leave a live key copy
+        // in stack residue.
+        let mut boxed = Box::new([0u8; KEY_LEN]);
+        boxed.copy_from_slice(&mk_bytes[..]);
+        let master_key = MasterKey(secrecy::SecretBox::new(boxed));
+        let password_slot = KeySlot::create(master_password, &mk_bytes, SLOT_PASSWORD_AAD)?;
+        let recovery_key = generator::generate_recovery_key();
+        let recovery_slot = KeySlot::create(&recovery_key, &mk_bytes, SLOT_RECOVERY_AAD)?;
+        let payload = default_payload();
+        let payload_str =
+            serde_json::to_string(&payload).map_err(|e| VaultError::Serialization(e.to_string()))?;
+        let mut session = Session {
+            master_key,
+            unlocked_via_recovery: false,
+            password_slot,
+            recovery_slot: Some(recovery_slot),
+            last_payload: Zeroizing::new(payload_str),
+            parsed_payload: payload.clone(),
+            save_failed: false,
+            from_backup: false,
+            version: FORMAT_VERSION_V3,
+            generation: [0u8; GENERATION_LEN],
+            upgrade_note: None,
+        };
+        // Persist with the fresh session; on failure the caller
+        // gets the error and no session (nothing half-written —
+        // atomic_write either lands the whole envelope or not).
+        self.persist_payload(&mut session, &payload)?;
+        Ok((session, recovery_key))
+    }
+
+    /// Unlock with the master password. Throttled (5 failures →
+    /// lockout, persisted in the sidecar); on a corrupt primary
+    /// vault, retried once against `vault.dat.bak`. The whole
+    /// check → attempt → record sequence runs under the attempt
+    /// lock so concurrent guesses can't slip past the throttle.
+    pub fn unlock_password(&self, password: &str) -> Result<Session> {
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_unix();
+        self.throttle.check(now)?;
+        let result =
+            self.unlock_with_backup_flagged(|path| self.unlock_password_from(password, path));
+        match &result {
+            Ok(_) => self.throttle.reset(),
+            Err(VaultError::InvalidCredentials) => self.throttle.record_failure(now),
+            _ => {}
+        }
+        let (mut session, from_backup) = result?;
+        session.from_backup = from_backup;
+        self.post_unlock_upgrade(&mut session, password, SLOT_PASSWORD_AAD, from_backup);
+        Ok(session)
+    }
+
+    fn unlock_password_from(&self, password: &str, path: &Path) -> Result<Session> {
+        let env = self.read_envelope_from(path)?;
+        let mk = env.password_slot.unlock(password, SLOT_PASSWORD_AAD)?;
+        verify_header_mac(&env, &mk)?;
+        let (payload, payload_str) = decrypt_payload(&env, &mk)?;
+        Ok(Session {
+            master_key: mk,
+            unlocked_via_recovery: false,
+            password_slot: env.password_slot,
+            recovery_slot: env.recovery_slot,
+            last_payload: Zeroizing::new(payload_str),
+            parsed_payload: payload,
+            save_failed: false,
+            from_backup: false,
+            version: env.version,
+            generation: env.generation,
+            upgrade_note: None,
+        })
+    }
+
+    /// Unlock with the recovery key. An active lockout does NOT
+    /// refuse a recovery attempt, and recovery failures are NOT
+    /// recorded in the throttle: the key carries 120 bits, so
+    /// online guessing is hopeless either way — and recording
+    /// them would let anyone who can reach this dialog keep the
+    /// owner locked out of the PASSWORD path forever, five
+    /// garbage keys per lockout expiry, at one Argon2 run each.
+    /// The owner keeps a real way back in, and the password
+    /// lockout stays a password-only affair. A successful
+    /// recovery unlock still resets the throttle.
+    pub fn unlock_recovery(&self, recovery_key: &str) -> Result<Session> {
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let normalized = generator::try_normalize_recovery_key(recovery_key)?;
+        let result = self
+            .unlock_with_backup_flagged(|path| self.unlock_recovery_from(&normalized, path));
+        if result.is_ok() {
+            self.throttle.reset();
+        }
+        let (mut session, from_backup) = result?;
+        session.from_backup = from_backup;
+        self.post_unlock_upgrade(&mut session, &normalized, SLOT_RECOVERY_AAD, from_backup);
+        Ok(session)
+    }
+
+    fn unlock_recovery_from(&self, normalized: &str, path: &Path) -> Result<Session> {
+        let env = self.read_envelope_from(path)?;
+        let slot = env
+            .recovery_slot
+            .as_ref()
+            .ok_or_else(|| VaultError::Validation("This vault has no recovery slot.".into()))?;
+        let mk = slot.unlock(normalized, SLOT_RECOVERY_AAD)?;
+        verify_header_mac(&env, &mk)?;
+        let (payload, payload_str) = decrypt_payload(&env, &mk)?;
+        Ok(Session {
+            master_key: mk,
+            unlocked_via_recovery: true,
+            password_slot: env.password_slot,
+            recovery_slot: env.recovery_slot,
+            last_payload: Zeroizing::new(payload_str),
+            parsed_payload: payload,
+            save_failed: false,
+            from_backup: false,
+            version: env.version,
+            generation: env.generation,
+            upgrade_note: None,
+        })
+    }
+
+    /// Probe one slot of an already-read envelope. A bare
+    /// unwrap is NOT a full verification for v3: the header
+    /// MAC must also verify, otherwise a "verified" password
+    /// could still fail to unlock a tampered-header vault —
+    /// and a verify dialog would have told the user the
+    /// credential was fine.
+    fn probe_slot(env: &Envelope, slot: &KeySlot, secret: &str, aad: &[u8]) -> ProbeOutcome {
+        let Ok(mk) = slot.unlock(secret, aad) else {
+            return ProbeOutcome::Rejected;
+        };
+        match verify_header_mac(env, &mk) {
+            Ok(()) => ProbeOutcome::Verified,
+            Err(_) => ProbeOutcome::NoVerdict,
+        }
+    }
+
+    fn probe_password(&self, password: &str) -> ProbeOutcome {
+        match self.read_envelope_with_backup() {
+            Ok(env) => Self::probe_slot(&env, &env.password_slot, password, SLOT_PASSWORD_AAD),
+            Err(_) => ProbeOutcome::NoVerdict,
+        }
+    }
+
+    /// Pure probe for the password slot: no session change, no
+    /// throttle recording. For v3 this is unwrap + header MAC,
+    /// not unwrap alone.
+    pub fn verify_password(&self, password: &str) -> bool {
+        matches!(self.probe_password(password), ProbeOutcome::Verified)
+    }
+
+    /// Throttled probe for the password slot. `verify_password` on
+    /// its own is an unthrottled password oracle: any caller could
+    /// guess through it forever and never trip the unlock lockout.
+    /// This variant records failures in the same bucket as unlock,
+    /// so the lock-screen reset dialog (which is built on this
+    /// probe) can't be used to brute-force the master password.
+    pub fn verify_password_throttled(&self, password: &str) -> bool {
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_unix();
+        if self.throttle.check(now).is_err() {
+            return false;
+        }
+        // ONE envelope read carries the whole verdict (the old
+        // shape re-read the envelope after a failure just to
+        // decide whether to record it). Record only a real
+        // credential verdict: a probe against an unreadable or
+        // header-tampered vault reached no verdict on the
+        // password, and that must not lock the owner out.
+        match self.probe_password(password) {
+            ProbeOutcome::Verified => true,
+            ProbeOutcome::Rejected => {
+                self.throttle.record_failure(now);
+                false
+            }
+            ProbeOutcome::NoVerdict => false,
+        }
+    }
+
+    /// Pure probe for the recovery slot (unwrap + v3 header
+    /// MAC, like the password probe). A malformed key is
+    /// simply "does not verify" (false), not an error.
+    pub fn verify_recovery(&self, key: &str) -> bool {
+        let Ok(normalized) = generator::try_normalize_recovery_key(key) else {
+            return false;
+        };
+        match self.read_envelope_with_backup() {
+            Ok(env) => match &env.recovery_slot {
+                Some(slot) => matches!(
+                    Self::probe_slot(&env, slot, &normalized, SLOT_RECOVERY_AAD),
+                    ProbeOutcome::Verified
+                ),
+                None => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// Probe for the recovery slot, gated by the shared
+    /// throttle's lockout state but NEVER feeding it — the same
+    /// policy as `unlock_recovery`, for the same reason: the
+    /// 120-bit key isn't brute-forceable, and recording failures
+    /// here would let anyone who can reach a verify dialog keep
+    /// the owner locked out of the PASSWORD path, which is the
+    /// exact griefing vector the unlock path closed.
+    pub fn verify_recovery_throttled(&self, key: &str) -> bool {
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_unix();
+        if self.throttle.check(now).is_err() {
+            return false;
+        }
+        self.verify_recovery(key)
+    }
+
+    /// Save the (frontend-supplied) payload with a fresh payload
+    /// nonce. Updates the session's cached plaintext payload.
+    /// On a write failure the session is marked `save_failed` so
+    /// `export_backup` refuses to hand out the stale on-disk
+    /// payload as if it were current.
+    pub fn save(&self, session: &mut Session, payload: &Value) -> Result<()> {
+        // Serialize against unlock/verify attempts: the store's
+        // mutation invariant (no interleaved envelope rebuilds)
+        // is enforced here, not left to callers.
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // First save after a backup-fallback unlock: write
+        // WITHOUT rotating — the primary on disk is the corrupt
+        // one, and rotating it would overwrite the good `.bak`
+        // this session came from.
+        let result = if session.from_backup {
+            self.persist_payload_keep_backup(session, payload)
+        } else {
+            self.persist_payload(session, payload)
+        };
+        if let Err(e) = result {
+            session.save_failed = true;
+            return Err(e);
+        }
+        session.from_backup = false;
+        session.save_failed = false;
+        let payload_str =
+            serde_json::to_string(payload).map_err(|e| VaultError::Serialization(e.to_string()))?;
+        session.last_payload = Zeroizing::new(payload_str);
+        // Wipe the replaced cache instead of just freeing it.
+        wipe_json_value(&mut session.parsed_payload);
+        session.parsed_payload = payload.clone();
+        Ok(())
+    }
+
+    /// Change the master password: re-wrap the MK under a new KEK.
+    /// The payload ciphertext is NEVER re-encrypted — the current
+    /// envelope's ciphertext + payload nonce are reused verbatim.
+    /// `current` is verified by unwrapping the password slot,
+    /// unless `via_recovery` (allowed only when the session was
+    /// unlocked via the recovery key). On success the session is
+    /// no longer "via recovery".
+    pub fn change_password(
+        &self,
+        session: &mut Session,
+        current: &str,
+        new_password: &str,
+        via_recovery: bool,
+    ) -> Result<()> {
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        validate_master_password(new_password)?;
+        if via_recovery {
+            if !session.unlocked_via_recovery {
+                return Err(VaultError::Validation(
+                    "Password change via recovery requires unlocking with the recovery key first.".into(),
+                ));
+            }
+        } else if !session.password_slot.probes(current, SLOT_PASSWORD_AAD) {
+            return Err(VaultError::InvalidCredentials);
+        }
+        let new_slot = KeySlot::create(
+            new_password,
+            session.master_key.expose(),
+            SLOT_PASSWORD_AAD,
+        )?;
+        let (env, from_backup) = self.read_envelope_with_backup_flagged()?;
+        assert_envelope_belongs_to(&env, &session.master_key)?;
+        // Re-wrap only: the payload nonce + ciphertext are reused
+        // verbatim and the generation id is kept, so the payload
+        // AAD still matches. The v3 header hash/MAC are recomputed
+        // over the new slot bytes at serialize time.
+        let new_env = Envelope {
+            version: env.version,
+            generation: env.generation,
+            payload_nonce: env.payload_nonce,
+            password_slot: new_slot,
+            recovery_slot: env.recovery_slot,
+            ciphertext: env.ciphertext,
+            header_prefix: Vec::new(),
+            header_hash: None,
+            header_mac: None,
+        };
+        // Commit to disk FIRST; only then swap the in-memory slot,
+        // so memory and disk never disagree after a failed write.
+        // When the envelope came from the backup (corrupt primary),
+        // keep the good .bak instead of rotating the corrupt
+        // primary over it.
+        if from_backup {
+            self.persist_envelope_keep_backup(&new_env, &session.master_key)?;
+        } else {
+            self.persist_envelope(&new_env, &session.master_key)?;
+        }
+        session.password_slot = new_env.password_slot;
+        session.recovery_slot = new_env.recovery_slot;
+        session.unlocked_via_recovery = false;
+        Ok(())
+    }
+
+    /// Rotate the recovery key: returns the new key (shown once).
+    /// Re-wraps the MK under a new recovery KEK with a fresh salt;
+    /// the payload ciphertext is untouched and the old recovery
+    /// key stops working as soon as the write lands.
+    pub fn rotate_recovery_key(&self, session: &mut Session) -> Result<String> {
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let recovery_key = generator::generate_recovery_key();
+        let new_slot = KeySlot::create(
+            &recovery_key,
+            session.master_key.expose(),
+            SLOT_RECOVERY_AAD,
+        )?;
+        let (env, from_backup) = self.read_envelope_with_backup_flagged()?;
+        assert_envelope_belongs_to(&env, &session.master_key)?;
+        let new_env = Envelope {
+            version: env.version,
+            generation: env.generation,
+            payload_nonce: env.payload_nonce,
+            password_slot: env.password_slot,
+            recovery_slot: Some(new_slot),
+            ciphertext: env.ciphertext,
+            header_prefix: Vec::new(),
+            header_hash: None,
+            header_mac: None,
+        };
+        if from_backup {
+            self.persist_envelope_keep_backup(&new_env, &session.master_key)?;
+        } else {
+            self.persist_envelope(&new_env, &session.master_key)?;
+        }
+        session.password_slot = new_env.password_slot;
+        session.recovery_slot = new_env.recovery_slot;
+        Ok(recovery_key)
+    }
+
+    /// Delete `vault.dat` + `vault.dat.bak` + the throttle
+    /// sidecar + any stranded temp files. The temps hold
+    /// complete vault copies; erase must mean erase, so the
+    /// sweep here ignores the freshness window that protects
+    /// in-flight writes elsewhere (there is no session left to
+    /// be writing).
+    pub fn erase(&self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.backup_path());
+        self.throttle.reset();
+        if let Some(dir) = self.path.parent() {
+            sweep_temps_force(dir);
+        }
+    }
+
+    /// Import an encrypted backup through the unlock throttle:
+    /// this is a password-guessing surface exactly like unlock
+    /// (Argon2-priced, offline file), so failures record in the
+    /// same bucket and an active lockout refuses the attempt.
+    pub fn import_backup_throttled(&self, backup_json: &str, password: &str) -> Result<String> {
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_unix();
+        self.throttle.check(now)?;
+        // Only a credential verdict feeds the throttle: a
+        // malformed file, a wrong app marker, a truncated paste
+        // — none of those judged a password, and five of them
+        // must not lock the owner out of unlocking. The user
+        // still sees the single shared message either way.
+        match backup::import_backup_classified(backup_json, password) {
+            Ok(payload) => Ok(payload),
+            Err(backup::ImportFailure::Credential) => {
+                self.throttle.record_failure(now);
+                Err(VaultError::Validation(
+                    "Incorrect backup password or corrupted backup file.".into(),
+                ))
+            }
+            Err(backup::ImportFailure::Structural) => Err(VaultError::Validation(
+                "Incorrect backup password or corrupted backup file.".into(),
+            )),
+        }
+    }
+}
+
+/// Delete stranded `.*.tmp` temp files left in `dir` by crashed
+/// writes. Only this app's own temp shape is removed
+/// (`.vault.*.tmp` — vault, backup and throttle temps); anything
+/// else in the folder is left alone.
+/// Remove ALL of this app's temp files in `dir`, regardless of
+/// age. Only for `erase()`: no write can be in flight once the
+/// session is gone, and the temps hold complete vault copies.
+pub fn sweep_temps_force(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.starts_with(".vault.") && s.ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub fn sweep_stale_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.starts_with(".vault.") && s.ends_with(".tmp") {
+            // Never sweep a fresh temp: a write in flight right
+            // now (this process's thread pool, or a second
+            // instance) holds one, and deleting it between create
+            // and rename silently loses that write — including
+            // throttle sidecar writes, which swallowed the error
+            // and dropped the recorded failure. Crash leftovers
+            // are old by definition; 60 s is generous.
+            let fresh = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| {
+                    t.elapsed()
+                        .map(|age| age < std::time::Duration::from_secs(60))
+                        .unwrap_or(true)
+                })
+                .unwrap_or(true);
+            if !fresh {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// End-of-rotation reconciliation for `rotate_backup`'s
+/// scratch copy of the previous `.bak`: delete the scratch
+/// ONLY when a (new) `.bak` is confirmed on disk; when no
+/// `.bak` exists the scratch is the only backup copy left,
+/// so move it back into place instead of deleting it.
+fn reconcile_backup(bak: &Path, scratch: &Path) {
+    if !scratch.exists() {
+        return;
+    }
+    if bak.exists() {
+        let _ = std::fs::remove_file(scratch);
+    } else {
+        let _ = std::fs::rename(scratch, bak);
+    }
+}
+
+/// Atomic write: a unique temp in the same directory → flush →
+/// fsync → rename over the target → fsync the parent directory.
+/// Same-directory rename is atomic on NTFS and POSIX alike.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("write");
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for _ in 0..16 {
+        let rand = crypto::random_bytes::<8>();
+        let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+        let candidate = dir.join(format!(".{stem}.{}.{suffix}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // The temp becomes vault.dat itself after the rename:
+        // on Unix it must not start life world-readable (the
+        // payload is encrypted, but ciphertext + metadata are
+        // the user's business). Windows uses folder ACLs.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                tmp = candidate;
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_at(&candidate, e)),
+        }
+    }
+    let mut f = match file {
+        Some(f) => f,
+        None => {
+            return Err(VaultError::Io {
+                path: path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "could not allocate a unique temp file after 16 attempts",
+                ),
+            })
+        }
+    };
+    {
+        use std::io::Write;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let e = io_at(&tmp, e);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    drop(f);
+    // Rename with retries: on Windows an antivirus scanner can
+    // hold a brand-new file for a few milliseconds and the first
+    // rename fails with a sharing violation, even though nothing
+    // is wrong (rotate_backup already retries for this reason).
+    let mut rename_result = std::fs::rename(&tmp, path);
+    for _ in 0..10 {
+        if rename_result.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        rename_result = std::fs::rename(&tmp, path);
+    }
+    if let Err(e) = rename_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_at(path, e));
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the portable data directory: the folder containing the
+/// running executable. Vault, temp files and the throttle sidecar
+/// all live there — nothing is written to AppData, the registry, or
+/// the home directory.
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn vault_path() -> PathBuf {
+    exe_dir().join("vault.dat")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(name: &str) -> VaultStore {
+        temp_store_with_lockout(name, 30)
+    }
+
+    fn temp_store_with_lockout(name: &str, lockout_secs: u64) -> VaultStore {
+        let dir = std::env::temp_dir().join(format!(
+            "aethervault-test-{}-store-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("vault.dat");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(dir.join("vault.dat.bak"));
+        let _ = std::fs::remove_file(dir.join("vault.throttle.json"));
+        VaultStore::with_lockout(path, lockout_secs)
+    }
+
+    fn payload_with_title(title: &str) -> Value {
+        serde_json::json!({
+            "entries": [{"id": "1", "category": "login", "title": title, "password": "x"}],
+            "settings": {"theme": "light", "zoom": 1, "autoLockMinutes": 5, "clipboardClearSeconds": 20}
+        })
+    }
+
+    #[test]
+    fn wipe_json_value_overwrites_strings_and_collapses_to_null() {
+        let mut v = serde_json::json!({
+            "entries": [{"title": "Secret Title", "password": "hunter2"}],
+            "settings": {"theme": "dark"},
+            "count": 3
+        });
+        wipe_json_value(&mut v);
+        assert_eq!(v, Value::Null);
+        assert!(!v.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn entry_field_value_resolves_allowlisted_indexed_and_refuses_rest() {
+        let payload = serde_json::json!({
+            "entries": [{
+                "id": "e1",
+                "category": "login",
+                "title": "Site",
+                "password": "pw-value",
+                "username": "user-value",
+                "customFields": [
+                    { "id": "cf1", "label": "PIN", "value": "1234", "hidden": true }
+                ],
+                "passwordHistory": [
+                    { "password": "old-pw", "changedAt": 1 }
+                ]
+            }],
+            "settings": {}
+        });
+        let get = |field: &str| {
+            entry_field_value(&payload, "e1", field).map(|v| v.to_string())
+        };
+        assert_eq!(get("password").as_deref(), Some("pw-value"));
+        assert_eq!(get("username").as_deref(), Some("user-value"));
+        assert_eq!(get("custom:cf1").as_deref(), Some("1234"));
+        assert_eq!(get("history:0").as_deref(), Some("old-pw"));
+        // Refusals: unknown entry, unknown field, off-list
+        // property, out-of-range history, missing custom id.
+        assert!(entry_field_value(&payload, "nope", "password").is_none());
+        assert!(get("title").is_none());
+        assert!(get("entries").is_none());
+        assert!(get("history:5").is_none());
+        assert!(get("custom:missing").is_none());
+        assert!(get("cardCvv").is_none(), "absent field is None, not empty");
+    }
+
+    #[test]
+    fn create_unlock_round_trip_and_short_password_rejected() {
+        let store = temp_store("roundtrip");
+        // Min 8 chars: 7 fails, 8 passes.
+        assert!(store.create("short7!").is_err());
+        let (mut session, recovery) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        assert!(store.exists());
+        assert_eq!(recovery.len(), 33);
+        assert!(recovery.starts_with("AEV-"));
+        let payload = payload_with_title("First");
+        store.save(&mut session, &payload).expect("save");
+        drop(session);
+        let s = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect("unlock");
+        let back: Value = serde_json::from_str(&s.last_payload).expect("payload json");
+        assert_eq!(back["entries"][0]["title"], "First");
+    }
+
+    #[test]
+    fn breached_and_short_master_passwords_rejected() {
+        let store = temp_store("weak-pw");
+        // Breached (in the common-password list) — 8 chars, but rejected.
+        assert!(store.create("password").is_err());
+        // Under the 8-character floor.
+        assert!(store.create("Ab1!xyz").is_err());
+        // The backend floor is length + breached ONLY: strength
+        // judgment is the frontend zxcvbn gate's job (one judge,
+        // so the meter and the gate can never contradict). A
+        // patterned password the old Shannon gate rejected now
+        // passes THIS floor — zxcvbn blocks it in the UI.
+        // (Checked at the validator: a successful create would
+        // write the vault file this test still needs.)
+        assert!(validate_master_password("aaaaaaaa").is_ok());
+        // A strong passphrase still passes.
+        assert!(store
+            .create("correct horse battery staple 9!")
+            .is_ok());
+    }
+
+    #[test]
+    fn wrong_password_rejected_and_tamper_detected() {
+        let store = temp_store("tamper");
+        let (session, _) = store.create("correct horse battery staple 9!").expect("create");
+        drop(session);
+        assert!(store.unlock_password("wrong password here").is_err());
+        // Flip a payload byte: AEAD tag must fail. (CorruptVault,
+        // not InvalidCredentials — the credential was proven by
+        // the slot unwrap, so this is corruption.)
+        let mut bytes = std::fs::read(&store.path).expect("read");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&store.path, &bytes).expect("corrupt");
+        let err = store.unlock_password("correct horse battery staple 9!");
+        assert!(matches!(err, Err(VaultError::CorruptVault(_))));
+    }
+
+    #[test]
+    fn recovery_key_unlock() {
+        let store = temp_store("recovery");
+        let (session, recovery) = store.create("correct horse battery staple 9!").expect("create");
+        drop(session);
+        let s = store.unlock_recovery(&recovery).expect("recovery unlock");
+        assert!(s.unlocked_via_recovery);
+        // Sloppy form (lowercase, spaces) also works.
+        drop(s);
+        let messy = recovery.to_lowercase().replace('-', " ");
+        assert!(store.unlock_recovery(&messy).is_ok());
+        // A wrong key fails.
+        assert!(store.unlock_recovery("AEV-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA").is_err());
+    }
+
+    #[test]
+    fn password_change_rewrap_only() {
+        let store = temp_store("changepw");
+        let (mut session, recovery) = store.create("correct horse battery staple 9!").expect("create");
+        let payload = payload_with_title("Keep me");
+        store.save(&mut session, &payload).expect("save");
+        let before = std::fs::read(&store.path).expect("read before");
+        store
+            .change_password(&mut session, "correct horse battery staple 9!", "brand new passphrase 42!", false)
+            .expect("change");
+        // Payload ciphertext untouched (same tail bytes), only the
+        // header slots changed — re-wrap only, no re-encrypt.
+        // Ciphertext starts at offset 344 in a v3 file with a
+        // recovery slot present (4 + 1 + 24 + 1 + 16 generation +
+        // 2×(1 + 12 + 32 + 24 + 48) slots + 32 hash + 32 MAC).
+        let after = std::fs::read(&store.path).expect("read after");
+        assert_eq!(before[344..], after[344..]);
+        drop(session);
+        assert!(store.unlock_password("correct horse battery staple 9!").is_err());
+        let s = store.unlock_password("brand new passphrase 42!").expect("unlock new");
+        let back: Value = serde_json::from_str(&s.last_payload).expect("payload");
+        assert_eq!(back["entries"][0]["title"], "Keep me");
+        drop(s);
+        // Recovery key still works after a password change.
+        assert!(store.unlock_recovery(&recovery).is_ok());
+        // via_recovery change without a recovery session is refused.
+        let mut s2 = store.unlock_password("brand new passphrase 42!").expect("unlock2");
+        let err = store.change_password(&mut s2, "", "another passphrase 43!", true);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn regenerate_recovery_key_rotates() {
+        let store = temp_store("regen");
+        let (mut session, old_key) = store.create("correct horse battery staple 9!").expect("create");
+        let new_key = store.rotate_recovery_key(&mut session).expect("rotate");
+        assert_ne!(new_key, old_key);
+        drop(session);
+        assert!(store.unlock_recovery(&old_key).is_err());
+        assert!(store.unlock_recovery(&new_key).is_ok());
+        // Password still works too.
+        assert!(store.unlock_password("correct horse battery staple 9!").is_ok());
+    }
+
+    #[test]
+    fn bak_fallback_on_corrupt_primary() {
+        let store = temp_store("bak");
+        let (mut session, _) = store.create("correct horse battery staple 9!").expect("create");
+        store.save(&mut session, &payload_with_title("First")).expect("save v1");
+        let v1 = std::fs::read(&store.path).expect("read v1");
+        store.save(&mut session, &payload_with_title("Second")).expect("save v2");
+        assert!(store.backup_path().exists());
+        assert_eq!(std::fs::read(store.backup_path()).expect("read bak"), v1);
+        let mut v2 = std::fs::read(&store.path).expect("read v2");
+        let last = v2.len() - 1;
+        v2[last] ^= 0xFF;
+        std::fs::write(&store.path, &v2).expect("corrupt primary");
+        let s = store.unlock_password("correct horse battery staple 9!").expect("fallback unlock");
+        let back: Value = serde_json::from_str(&s.last_payload).expect("payload");
+        assert_eq!(back["entries"][0]["title"], "First");
+    }
+
+    #[test]
+    fn wrong_password_against_backup_still_counts_for_throttle() {
+        let store = temp_store_with_lockout("bak-throttle", 30);
+        let (mut session, _) = store.create("correct horse battery staple 9!").expect("create");
+        store.save(&mut session, &payload_with_title("First")).expect("save v1");
+        store.save(&mut session, &payload_with_title("Second")).expect("save v2");
+        assert!(store.backup_path().exists());
+        // Parse-level corruption of the primary (magic byte):
+        // every unlock attempt now runs against vault.dat.bak.
+        let mut bytes = std::fs::read(&store.path).expect("read primary");
+        bytes[0] ^= 0xFF;
+        std::fs::write(&store.path, &bytes).expect("corrupt primary");
+        // A wrong guess against the backup is a credential
+        // verdict — it must surface as InvalidCredentials (not be
+        // masked as CorruptVault) and it must be recorded.
+        for _ in 0..5 {
+            let err = store.unlock_password("wrong password here").expect_err("wrong pw");
+            assert!(matches!(err, VaultError::InvalidCredentials), "got: {err}");
+        }
+        let (attempts, locked_until) = store.throttle_status();
+        assert_eq!(attempts, 5);
+        assert!(locked_until > now_unix());
+        // Even the correct password is now refused by the throttle.
+        let err = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect_err("locked out");
+        assert!(err.to_string().contains("try again in"));
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_stray_temps() {
+        let store = temp_store("atomic");
+        let (mut session, _) = store.create("correct horse battery staple 9!").expect("create");
+        store.save(&mut session, &payload_with_title("T")).expect("save");
+        let dir = store.path.parent().unwrap().to_path_buf();
+        let strays: Vec<_> = std::fs::read_dir(&dir)
+            .expect("readdir")
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| n.starts_with('.') && n.ends_with(".tmp"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(strays.is_empty(), "stray temps: {strays:?}");
+    }
+
+    #[test]
+    fn throttle_five_fails_lock_out_and_status_shows_it() {
+        let store = temp_store_with_lockout("throttle", 30);
+        let (_session, _) = store.create("correct horse battery staple 9!").expect("create");
+        for _ in 0..5 {
+            assert!(store.unlock_password("wrong password here").is_err());
+        }
+        let (attempts, locked_until) = store.throttle_status();
+        assert_eq!(attempts, 5);
+        assert!(locked_until > now_unix());
+        // 6th attempt is refused by the throttle, not by Argon2.
+        let err = store.unlock_password("correct horse battery staple 9!").expect_err("locked");
+        assert!(err.to_string().contains("try again in"));
+        // Sidecar file exists on disk and survives a fresh store.
+        assert!(store.throttle_path().exists());
+        let fresh = VaultStore::with_lockout(store.path.clone(), 30);
+        let (attempts2, locked_until2) = fresh.throttle_status();
+        assert_eq!(attempts2, 5);
+        assert_eq!(locked_until2, locked_until);
+        // Expired lockout (sidecar rewritten with a past deadline)
+        // reads as unlocked with a fresh count.
+        std::fs::write(
+            store.throttle_path(),
+            format!(
+                "{{\"failed_attempts\":5,\"locked_until_unix\":{}}}",
+                now_unix() - 10
+            ),
+        )
+        .expect("write expired sidecar");
+        let (attempts3, locked_until3) = fresh.throttle_status();
+        assert_eq!(attempts3, 0);
+        assert_eq!(locked_until3, 0);
+        // And the correct password works again.
+        assert!(store.unlock_password("correct horse battery staple 9!").is_ok());
+        // Success reset the sidecar.
+        assert!(!store.throttle_path().exists());
+    }
+
+    #[test]
+    fn verify_probes_do_not_record_throttle() {
+        let store = temp_store("verify");
+        let (_s, recovery) = store.create("correct horse battery staple 9!").expect("create");
+        assert!(store.verify_password("correct horse battery staple 9!"));
+        assert!(!store.verify_password("nope nope nope"));
+        assert!(store.verify_recovery(&recovery));
+        assert!(!store.verify_recovery("AEV-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA"));
+        assert!(!store.verify_recovery("garbage"));
+        let (attempts, locked_until) = store.throttle_status();
+        assert_eq!(attempts, 0);
+        assert_eq!(locked_until, 0);
+    }
+
+    /// Frozen fixture: a real format-v2 vault written by the
+    /// 1.0.13 code. Password "correct horse battery staple 9!",
+    /// recovery key below. It must open forever.
+    const FIXTURE_V2_B64: &str = "QVZMVAKcevR3okkSknSXNGWE8d0TzQ0AVVtl2hQDDb6O102A0rdSexdjddEF9uKefviCL542Ry8wi5u73Q7QLmkxyoabwFVBP05WhHnxxmOenyPL//Y9LYGbHg+gAyajrstatCy3ePvW8jrRVgJxIeMJBnHc4FBACGNYiF7e18WJqP8k2Is8wPxEuspafC7ZXbgtSehPi0uAIzG81DmT+12dSX4v/5ib1CJtVsOw7GlpTdnkIfUdvPuixKLOhp+X+/YeXQOehFm4OtoutS8oW5NooX5tT9lSmJxLbR8YykgKwi2+qeYxYGl7wNaphRzuBTVw2dr5zXLh71lmPpkXuJHlURuEXO1DPVON4zzwBzcpZa0u1RQCxQu5wpaAsCtDftl9fpgpIO427rFkejkUIowubxpjUMZR1WoVyWTbcI5R6mE1SSenlrHMJvfv+fEvr3bsRTo8qd/fp9C9yHOOMJ3/C93BB3O5/w/Gn5jY6NHbw5jde7/AEAbLMKsyj3Zb8VVak1CnUKEUqfzFgJIDcZAZJHnZ3UiJP5JeUx8OggU1T3BhH2cF0/Czlmzeltf14mU/IY6JApWB9vk/bhTCbHI8fJLBFxRVSuTVjXT5pgs4jILbcvVKDaRCLEfCyLpNvt8lshqjohrBG1mXlw25uOlaRhY1zgRXeOuH8lel3EEQllPpnLMXduZ3zXGggvuRLT0S9kVFji4eruAdcYOYi80dtLjSAM56ksc/FNAHXzgr/0XUF8hXQAWWe1Wqb/MDG/vyzXzejd22XrIp+3BZ0DzSg2P9uGpS2E4iKex3z+J1i7X7v/8YriB+7w57Ybq4sNeSO1RPN3W042KjX0jAtFqbEI8/0FWT0doIuoZOTiozV1vjwu6c50aeSsnAw8lvvTePGTIEwObeTZbTT73S78gisZnFkcMfLdXOTjP41YEcuLvs4tZDzHDEHoGD/zjtEpcdidI8XwHkYFWohQNXZvDK+P7c8g3XKDmxb7iOX7rstHDIY943Ps8DgUtr8E5WN4XZCDWVrDi/dRvk3tUNyl1bzFix99dhl3pB/aFy9gsc/+DMfTg2f8DxJYiaen2mMg+qolkRbyOJUyRt4GsOJPhdAr9diaa0869Ts/ZNEv1ee2QTjt24zt9WXBWSMnO436ZdTHGjO2hSuqUzmy4Bq9A7iFoeGMDtwqaVg5Z3nnlb4P0wZes08gy31tJ/gS5j/VAYldn1cHGJSYxnuCaxEQVSAXGy0i0LrTlX1DsZNKdfTqJ4RMuxvO+AHOF91OtDOqiVrVnHQzTxGEo=";
+    const FIXTURE_V2_RECOVERY: &str = "AEV-2U9M-DRN5-4LHA-DK8U-836Y-ECTG";
+
+    fn fixture_store(name: &str) -> VaultStore {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let store = temp_store(name);
+        let bytes = STANDARD.decode(FIXTURE_V2_B64).expect("fixture b64");
+        assert_eq!(bytes[4], 2, "fixture must be a v2 file");
+        std::fs::write(&store.path, &bytes).expect("write fixture");
+        store
+    }
+
+    #[test]
+    fn v2_fixture_opens_with_both_credentials_and_migrates() {
+        let store = fixture_store("fixture-v2");
+        let s = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect("fixture unlock");
+        let back: Value = serde_json::from_str(&s.last_payload).expect("payload");
+        assert_eq!(back["entries"][0]["title"], "GitHub");
+        assert_eq!(back["entries"][1]["cardNumber"], "4111111111111111");
+        assert!(s.upgrade_note.is_some(), "migration must be reported");
+        drop(s);
+        // The file on disk is v3 now, and both credentials work.
+        let bytes = std::fs::read(&store.path).expect("read migrated");
+        assert_eq!(bytes[4], 3);
+        assert!(store.unlock_password("correct horse battery staple 9!").is_ok());
+        assert!(store.unlock_recovery(FIXTURE_V2_RECOVERY).is_ok());
+        // A second unlock has nothing left to upgrade.
+        let s2 = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect("second unlock");
+        assert!(s2.upgrade_note.is_none());
+    }
+
+    #[test]
+    fn v3_header_damage_is_corruption_not_wrong_password() {
+        let store = temp_store("v3-header-damage");
+        let (session, _) = store.create("correct horse battery staple 9!").expect("create");
+        drop(session);
+        // Flip a byte in the payload nonce (offset 10): the
+        // header hash catches it at parse time — CorruptVault,
+        // and the throttle records NOTHING.
+        let mut bytes = std::fs::read(&store.path).expect("read");
+        bytes[10] ^= 0xFF;
+        std::fs::write(&store.path, &bytes).expect("damage");
+        let err = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect_err("damaged header must fail");
+        assert!(matches!(err, VaultError::CorruptVault(_)), "got: {err}");
+        let (attempts, _) = store.throttle_status();
+        assert_eq!(attempts, 0, "header damage must not feed the throttle");
+    }
+
+    #[test]
+    fn v3_cross_generation_payload_splice_fails() {
+        let store = temp_store("v3-splice");
+        let (mut session, _) = store.create("correct horse battery staple 9!").expect("create");
+        store.save(&mut session, &payload_with_title("First")).expect("save v1");
+        store.save(&mut session, &payload_with_title("Second")).expect("save v2");
+        drop(session);
+        // Splice: current header (slots + generation + MAC) with
+        // the backup file's ciphertext. The generation bound into
+        // the payload AAD no longer matches the backup payload, so
+        // the old contents cannot be rolled back under the
+        // current header — even across a password change, which
+        // is exactly the case the bare v2 AAD allowed.
+        let cur = std::fs::read(&store.path).expect("read cur");
+        let bak = std::fs::read(store.backup_path()).expect("read bak");
+        let mut spliced = cur[..344].to_vec();
+        spliced.extend_from_slice(&bak[344..]);
+        std::fs::write(&store.path, &spliced).expect("write splice");
+        // Also remove the .bak so the fallback cannot mask the verdict.
+        let _ = std::fs::remove_file(store.backup_path());
+        let err = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect_err("splice must fail");
+        assert!(matches!(err, VaultError::CorruptVault(_)), "got: {err}");
+    }
+
+    #[test]
+    fn v3_hostile_kdf_params_rejected_at_parse() {
+        let store = temp_store("v3-hostile-params");
+        let (session, _) = store.create("correct horse battery staple 9!").expect("create");
+        drop(session);
+        // Password slot's m_kib lives at offset 47 in v3
+        // (4+1+24+1+16 header, then kdf id at 46, m at 47..51).
+        // Set it huge AND repair the unkeyed header hash (at
+        // offset 280, after both 117-byte slots), so the parse
+        // reaches the parameter bounds check itself: it must
+        // reject before any derivation is attempted.
+        let mut bytes = std::fs::read(&store.path).expect("read");
+        bytes[47..51].copy_from_slice(&(512u32 * 1024 * 1024).to_le_bytes());
+        let hash = crypto::header_hash(&bytes[..280]);
+        bytes[280..312].copy_from_slice(&hash);
+        std::fs::write(&store.path, &bytes).expect("tamper");
+        let started = std::time::Instant::now();
+        let err = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect_err("hostile params must fail");
+        assert!(matches!(err, VaultError::CorruptVault(_)), "got: {err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn envelope_parser_never_panics_on_mutated_input() {
+        // Hand-rolled mutation harness (no fuzz crates): every
+        // single-byte flip and every truncation of a real v3 file
+        // must produce Ok or Err from the parser — never a panic.
+        let store = temp_store("mutate");
+        let (session, _) = store.create("correct horse battery staple 9!").expect("create");
+        drop(session);
+        let original = std::fs::read(&store.path).expect("read");
+        assert_eq!(original[4], 3);
+        for i in 0..original.len() {
+            let mut mutated = original.clone();
+            mutated[i] ^= 0xFF;
+            let _ = parse_envelope(&mutated);
+            let _ = parse_envelope(&original[..i]);
+        }
+        // Random garbage of assorted lengths.
+        for len in [0usize, 1, 4, 5, 29, 30, 100, 343, 344, 500] {
+            let garbage: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let _ = parse_envelope(&garbage);
+        }
+    }
+
+    #[test]
+    fn missing_primary_unlocks_from_backup() {
+        // vault.dat deleted (or quarantined) with an intact
+        // .bak beside it: the vault is recoverable and unlock
+        // must find it, not report "no vault".
+        let store = temp_store("missing-primary");
+        let (mut session, _) = store.create("correct horse battery staple 9!").expect("create");
+        store.save(&mut session, &payload_with_title("T")).expect("save v1");
+        store.save(&mut session, &payload_with_title("T2")).expect("save v2");
+        assert!(store.backup_path().exists());
+        std::fs::remove_file(&store.path).expect("delete primary");
+        assert!(store.exists(), "a lone .bak still counts as a vault");
+        let session2 = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect("unlock falls back to the backup");
+        assert!(session2.from_backup);
+    }
+
+    #[test]
+    fn recovery_probe_failures_never_lock_out_the_password_path() {
+        // The griefing vector: garbage recovery probes through
+        // a verify dialog must not escalate the shared throttle
+        // and lock the owner out of password unlock.
+        let store = temp_store("recovery-probe-grief");
+        let (_session, _key) = store.create("correct horse battery staple 9!").expect("create");
+        for _ in 0..8 {
+            assert!(!store.verify_recovery_throttled("AEV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"));
+        }
+        assert!(
+            store.unlock_password("correct horse battery staple 9!").is_ok(),
+            "password unlock still works after failed recovery probes"
+        );
+    }
+
+    #[test]
+    fn rewrap_refuses_a_foreign_envelope_swapped_mid_session() {
+        // Another vault's file copied over ours mid-session:
+        // change_password must refuse rather than pair our
+        // slot with a payload encrypted under a different MK.
+        let store = temp_store("rewrap-foreign");
+        let (mut session, _) = store.create("correct horse battery staple 9!").expect("create");
+        store.save(&mut session, &payload_with_title("Mine")).expect("save");
+        let other = temp_store("rewrap-foreign-other");
+        let (mut other_session, _) = other
+            .create("totally different password 42!")
+            .expect("create other");
+        other
+            .save(&mut other_session, &payload_with_title("Theirs"))
+            .expect("save other");
+        std::fs::copy(&other.path, &store.path).expect("swap file");
+        let result = store.change_password(
+            &mut session,
+            "correct horse battery staple 9!",
+            "brand new password 77!",
+            false,
+        );
+        assert!(result.is_err(), "rewrap over a foreign envelope must fail");
+    }
+
+    #[test]
+    fn persist_verify_decrypts_payload_not_just_header_mac() {
+        // The header MAC does not cover the ciphertext: an
+        // envelope with a valid header but garbage ciphertext
+        // must FAIL persist verification, not land silently.
+        let store = temp_store("persist-decrypt-verify");
+        let (session, _) = store.create("correct horse battery staple 9!").expect("create");
+        let mut env = store.read_envelope_from(&store.path).expect("read env");
+        env.ciphertext = vec![0xAB; env.ciphertext.len()];
+        let err = store
+            .persist_envelope(&env, &session.master_key)
+            .expect_err("undecryptable payload must fail verification");
+        assert!(matches!(err, VaultError::CorruptVault(_)), "got: {err}");
+    }
+
+    #[test]
+    fn probes_verify_the_v3_header_mac() {
+        let store = temp_store("probe-mac");
+        let (_s, recovery) = store.create("correct horse battery staple 9!").expect("create");
+        assert!(store.verify_password("correct horse battery staple 9!"));
+        assert!(store.verify_recovery(&recovery));
+        // Flip a byte in the stored header MAC (offset 312..344
+        // in a two-slot v3 file; the unkeyed hash at 280..312
+        // does not cover it, so the file still parses). The
+        // secrets still unwrap their slots, but a probe must
+        // not call them "verified" — unlock would fail.
+        let mut bytes = std::fs::read(&store.path).expect("read");
+        bytes[320] ^= 0xFF;
+        std::fs::write(&store.path, &bytes).expect("tamper mac");
+        assert!(!store.verify_password("correct horse battery staple 9!"));
+        assert!(!store.verify_recovery(&recovery));
+        // And a throttled probe against the tampered header
+        // records NOTHING: no credential verdict was reached.
+        assert!(!store.verify_password_throttled("correct horse battery staple 9!"));
+        let (attempts, _) = store.throttle_status();
+        assert_eq!(attempts, 0);
+    }
+
+    #[test]
+    fn throttled_probe_records_credential_failures() {
+        let store = temp_store_with_lockout("throttled-probe", 30);
+        let (_s, _) = store.create("correct horse battery staple 9!").expect("create");
+        for _ in 0..5 {
+            assert!(!store.verify_password_throttled("wrong password here"));
+        }
+        let (attempts, locked_until) = store.throttle_status();
+        assert_eq!(attempts, 5);
+        assert!(locked_until > now_unix());
+        // While locked out, even the right password is refused.
+        assert!(!store.verify_password_throttled("correct horse battery staple 9!"));
+    }
+
+    #[test]
+    fn reconcile_backup_restores_or_cleans_up_scratch() {
+        let dir = std::env::temp_dir().join(format!(
+            "aethervault-test-{}-reconcile",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let bak = dir.join("vault.dat.bak");
+        let scratch = dir.join("scratch.tmp");
+        // No .bak, scratch present: scratch is the only backup
+        // copy — it must be RESTORED, never deleted.
+        std::fs::write(&scratch, b"only-copy").expect("write scratch");
+        let _ = std::fs::remove_file(&bak);
+        reconcile_backup(&bak, &scratch);
+        assert!(bak.exists());
+        assert_eq!(std::fs::read(&bak).expect("read bak"), b"only-copy");
+        assert!(!scratch.exists());
+        // .bak confirmed present: scratch is a stale duplicate
+        // and is removed.
+        std::fs::write(&scratch, b"stale").expect("write scratch 2");
+        reconcile_backup(&bak, &scratch);
+        assert!(!scratch.exists());
+        assert_eq!(std::fs::read(&bak).expect("read bak 2"), b"only-copy");
+    }
+
+    #[test]
+    fn envelope_flags_without_password_bit_are_rejected() {
+        let store = temp_store("flags-bit0");
+        let (session, _) = store.create("correct horse battery staple 9!").expect("create");
+        drop(session);
+        let mut bytes = std::fs::read(&store.path).expect("read");
+        // Flags byte at offset 29: clear bit0, keep recovery
+        // bit, and repair the unkeyed header hash (offset 280)
+        // so the flags check itself is what fires.
+        bytes[29] = 0b10;
+        let hash = crypto::header_hash(&bytes[..280]);
+        bytes[280..312].copy_from_slice(&hash);
+        let err = match parse_envelope(&bytes) {
+            Ok(_) => panic!("bit0 clear must be rejected"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, VaultError::CorruptVault(_)), "got: {err}");
+    }
+
+    #[test]
+    fn entry_field_reads_the_cached_payload() {
+        let store = temp_store("entry-field-cache");
+        let (mut session, _) = store.create("correct horse battery staple 9!").expect("create");
+        let payload = serde_json::json!({
+            "entries": [{"id": "e1", "category": "login", "title": "T", "password": "first-pw"}],
+            "settings": {}
+        });
+        store.save(&mut session, &payload).expect("save 1");
+        assert_eq!(
+            session.entry_field("e1", "password").map(|v| v.to_string()).as_deref(),
+            Some("first-pw")
+        );
+        // After a second save the cache follows the new payload.
+        let payload2 = serde_json::json!({
+            "entries": [{"id": "e1", "category": "login", "title": "T", "password": "second-pw"}],
+            "settings": {}
+        });
+        store.save(&mut session, &payload2).expect("save 2");
+        assert_eq!(
+            session.entry_field("e1", "password").map(|v| v.to_string()).as_deref(),
+            Some("second-pw")
+        );
+        drop(session);
+        // And after a fresh unlock it reflects the disk payload.
+        let s = store.unlock_password("correct horse battery staple 9!").expect("unlock");
+        assert_eq!(
+            s.entry_field("e1", "password").map(|v| v.to_string()).as_deref(),
+            Some("second-pw")
+        );
+    }
+
+    #[test]
+    fn keyslot_debug_redacts_key_material() {
+        let store = temp_store("keyslot-debug");
+        let (session, _) = store.create("correct horse battery staple 9!").expect("create");
+        let dbg = format!("{:?}", session.password_slot);
+        assert!(dbg.contains("[redacted]"), "got: {dbg}");
+    }
+
+    #[test]
+    fn erase_removes_vault_backup_and_throttle() {
+        let store = temp_store("erase");
+        let (mut session, _) = store.create("correct horse battery staple 9!").expect("create");
+        store.save(&mut session, &payload_with_title("T")).expect("save v1");
+        store.save(&mut session, &payload_with_title("T2")).expect("save v2");
+        assert!(store.backup_path().exists());
+        store.erase();
+        assert!(!store.exists());
+        assert!(!store.backup_path().exists());
+        assert!(!store.throttle_path().exists());
+    }
+}

@@ -1,0 +1,10 @@
+{"encrypted": false, "folders": [{"id": "f1", "name": "Work"}], "items": [
+ {"id": "1", "type": 1, "name": "GitHub", "folderId": "f1", "favorite": true, "notes": "dev",
+  "fields": [{"name": "API", "value": "k-123", "type": 1}],
+  "login": {"username": "octo", "password": "p@ss-1", "totp": "JBSWY3DPEHPK3PXP", "uris": [{"uri": "https://github.com"}]},
+  "passwordHistory": [{"password": "older", "lastUsedDate": "2024-01-02T03:04:05Z"}],
+  "creationDate": "2023-01-01T00:00:00Z", "revisionDate": "2024-02-01T00:00:00Z"},
+ {"id": "2", "type": 2, "name": "Note", "notes": "secret note"},
+ {"id": "3", "type": 3, "name": "Visa", "card": {"cardholderName": "Ada", "number": "4111111111111111", "expMonth": "7", "expYear": "2031", "code": "321"}},
+ {"id": "4", "type": 4, "name": "Me", "identity": {"firstName": "Ada", "lastName": "Lovelace", "email": "ada@example.com", "passportNumber": "P1", "ssn": "123-45-6789", "company": "AE", "licenseNumber": "L1", "country": "UK"}}
+]}

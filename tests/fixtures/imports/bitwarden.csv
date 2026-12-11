@@ -1,0 +1,3 @@
+folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp
+Work,1,login,GitHub,dev,"API: k-123",0,https://github.com,octo,p@ss-1,JBSWY3DPEHPK3PXP
+,,note,Note,secret note,,0,,,,

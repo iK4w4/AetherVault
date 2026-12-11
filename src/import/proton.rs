@@ -1,0 +1,286 @@
+//! Proton Pass JSON export (items at the top level or nested under
+//! `vaults.<id>.items`).
+
+use serde_json::Value;
+
+use super::time::parse_imported_time;
+use super::{
+    check_size, extra_url_fields, field, normalize_expiry, normalize_totp, ImportError,
+    ImportResult, Imported,
+};
+use crate::logic::ids::{new_id, now_ms};
+use crate::model::{Category, CustomField, VaultEntry};
+
+fn s(v: Option<&Value>) -> String {
+    v.and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn first_nonempty(vals: &[String]) -> String {
+    vals.iter()
+        .find(|v| !v.is_empty())
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn import(raw: &str) -> Imported {
+    check_size(raw)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("The Proton export is empty.".into());
+    }
+    let data: Value = serde_json::from_str(trimmed).map_err(|_| {
+        ImportError::from(
+            "Invalid JSON syntax in Proton export. Check that the full file was pasted.",
+        )
+    })?;
+    if data.get("encrypted") == Some(&Value::Bool(true)) {
+        return Err("This Proton export is encrypted (PGP). In Proton Pass, export as unencrypted JSON instead.".into());
+    }
+    let mut items: Vec<Value> = data
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(vaults) = data.get("vaults").and_then(Value::as_object) {
+        for v in vaults.values() {
+            if let Some(list) = v.get("items").and_then(Value::as_array) {
+                items.extend(list.iter().cloned());
+            }
+        }
+    }
+    if items.is_empty() {
+        return Err("No items found in this Proton export.".into());
+    }
+    let now = now_ms();
+    let mut entries = Vec::new();
+    let mut skipped = Vec::new();
+    let empty = Value::Object(Default::default());
+    for item in &items {
+        if !item.is_object() {
+            skipped.push("Skipped an unreadable item in the export.".to_string());
+            continue;
+        }
+        let d = item.get("data").filter(|v| v.is_object()).unwrap_or(&empty);
+        let c = d.get("content").filter(|v| v.is_object()).unwrap_or(&empty);
+        let meta = d.get("metadata");
+        let title = {
+            let t = s(meta.and_then(|m| m.get("name")));
+            if t.is_empty() {
+                "Imported Item".to_string()
+            } else {
+                t
+            }
+        };
+        let note = s(meta.and_then(|m| m.get("note")));
+        if item.get("state").and_then(Value::as_f64) == Some(2.0) {
+            skipped.push(format!("\"{title}\" — was in Proton's trash."));
+            continue;
+        }
+        let favorite = item.get("favorite") == Some(&Value::Bool(true));
+        let created = parse_imported_time(item.get("createTime")).unwrap_or(now);
+        let updated = parse_imported_time(item.get("modifyTime")).unwrap_or(created);
+        let mut extra: Vec<CustomField> = Vec::new();
+        let mut proton_totp = String::new();
+        let mut hidden_totp: Vec<CustomField> = Vec::new();
+        if let Some(list) = d.get("extraFields").and_then(Value::as_array) {
+            for ef in list.iter().filter(|e| e.is_object()) {
+                let data_rec = ef.get("data").filter(|v| v.is_object());
+                let value = first_nonempty(&[
+                    s(ef.get("value")),
+                    s(ef.get("content")),
+                    s(data_rec.and_then(|d| d.get("content"))),
+                    s(ef.get("text")),
+                ]);
+                if value.is_empty() {
+                    continue;
+                }
+                let ty = ef.get("type").and_then(Value::as_str);
+                if ty == Some("totp") {
+                    if proton_totp.is_empty() {
+                        proton_totp = value.clone();
+                    }
+                    let label = first_nonempty(&[
+                        s(ef.get("name")),
+                        s(ef.get("title")),
+                        "2FA secret".into(),
+                    ]);
+                    hidden_totp.push(field(label, value, true));
+                    continue;
+                }
+                let label =
+                    first_nonempty(&[s(ef.get("name")), s(ef.get("title")), "Field".into()]);
+                extra.push(field(label, value, ty == Some("hidden")));
+            }
+        }
+        let mut e = VaultEntry::new(Category::Login, created);
+        e.id = new_id();
+        e.title = title.clone();
+        e.favorite = favorite;
+        e.notes = note.clone();
+        e.created_at = created;
+        e.updated_at = updated;
+        match d.get("type").and_then(Value::as_str) {
+            Some("login") => {
+                let urls: Vec<String> = c
+                    .get("urls")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|u| s(Some(u)))
+                            .filter(|u| !u.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut fields = extra_url_fields(urls.get(1..).unwrap_or(&[]));
+                fields.extend(extra);
+                e.custom_fields = fields;
+                e.username = first_nonempty(&[
+                    s(c.get("itemUsername")),
+                    s(c.get("username")),
+                    s(c.get("itemEmail")),
+                    s(c.get("email")),
+                ]);
+                e.password = Some(s(c.get("password")));
+                e.url = urls.first().cloned().unwrap_or_default();
+                e.totp_secret = Some(normalize_totp(&first_nonempty(&[
+                    s(c.get("totpUri")),
+                    proton_totp,
+                ])));
+                e.password_updated_at = Some(updated);
+            }
+            Some("note") => {
+                e.category = Category::Note;
+                e.notes = first_nonempty(&[s(c.get("note")), note]);
+                extra.extend(hidden_totp);
+                e.custom_fields = extra;
+            }
+            Some("creditCard") => {
+                e.category = Category::Card;
+                extra.extend(hidden_totp);
+                e.custom_fields = extra;
+                e.cardholder_name = s(c.get("cardholderName"));
+                e.card_number = s(c.get("number"));
+                e.card_expiry = Some(normalize_expiry(&s(c.get("expirationDate"))));
+                e.card_cvv = Some(s(c.get("verificationNumber")));
+                e.card_pin = Some(s(c.get("pin")));
+            }
+            Some("identity") => {
+                e.category = Category::Identity;
+                let mut fields = extra;
+                fields.extend(hidden_totp);
+                for (label, key) in [("Birthdate", "birthdate"), ("Company", "company")] {
+                    let v = s(c.get(key));
+                    if !v.is_empty() {
+                        fields.push(field(label, v, false));
+                    }
+                }
+                let passport = s(c.get("passportNumber"));
+                let ssn = s(c.get("socialSecurityNumber"));
+                let license = s(c.get("licenseNumber"));
+                if !passport.is_empty() && !ssn.is_empty() {
+                    fields.push(field("SSN", ssn.clone(), true));
+                }
+                let chosen = first_nonempty(&[passport, ssn, license.clone()]);
+                if !license.is_empty() && license != chosen {
+                    fields.push(field("License Number", license, false));
+                }
+                e.custom_fields = fields;
+                e.full_name = s(c.get("fullName"));
+                e.email = s(c.get("email"));
+                e.phone = s(c.get("phoneNumber"));
+                e.address = [
+                    "streetAddress",
+                    "city",
+                    "stateOrProvince",
+                    "zipOrPostalCode",
+                    "countryOrRegion",
+                ]
+                .iter()
+                .map(|k| s(c.get(*k)))
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+                e.id_number = chosen;
+            }
+            _ => {
+                let ty = match d.get("type") {
+                    None => "undefined".to_string(),
+                    Some(v) => crate::model::json::js_str(Some(v)),
+                };
+                skipped.push(format!("\"{title}\" — unsupported Proton item type {ty}."));
+                continue;
+            }
+        }
+        entries.push(e);
+    }
+    Ok(ImportResult { entries, skipped })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Ported from importers.test.ts (Proton cases).
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_vault_nested_items_and_maps_login() {
+        let data = json!({"vaults": {"v1": {"items": [
+            {"data": {"type": "login", "metadata": {"name": "P Login", "note": ""},
+              "content": {"itemUsername": "pu", "itemEmail": "", "password": "pp",
+                          "urls": ["https://p.example.com", "https://p2.example.com"], "totpUri": ""}}},
+            {"data": {"type": "alias", "metadata": {"name": "Alias item"}, "content": {}}}
+        ]}}});
+        let r = import(&data.to_string()).unwrap();
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].username, "pu");
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "https://p2.example.com"));
+        assert_eq!(r.skipped.len(), 1);
+    }
+
+    #[test]
+    fn does_not_resurrect_trashed_items() {
+        let data = json!({"vaults": {"v1": {"items": [{"state": 2, "data": {"type": "login",
+            "metadata": {"name": "Deleted Login", "note": ""},
+            "content": {"itemUsername": "gone", "password": "x", "urls": []}}}]}}});
+        let r = import(&data.to_string()).unwrap();
+        assert!(r.entries.is_empty());
+        assert!(r.skipped.iter().any(|s| s.contains("Deleted Login")));
+    }
+
+    #[test]
+    fn keeps_the_license_number_when_passport_and_ssn_are_present() {
+        let data = json!({"items": [{"data": {"type": "identity", "metadata": {"name": "Full ID", "note": ""},
+            "content": {"fullName": "A Person", "passportNumber": "P1234567",
+                        "socialSecurityNumber": "123-45-6789", "licenseNumber": "LIC-42"}}}]});
+        let r = import(&data.to_string()).unwrap();
+        assert_eq!(r.entries[0].id_number, "P1234567");
+        let labels: Vec<String> = r.entries[0]
+            .custom_fields
+            .iter()
+            .map(|f| format!("{}={}", f.label, f.value))
+            .collect();
+        assert!(labels.contains(&"SSN=123-45-6789".to_string()));
+        assert!(labels.contains(&"License Number=LIC-42".to_string()));
+    }
+
+    #[test]
+    fn a_totp_extra_field_fills_the_totp_secret() {
+        let data = json!({"items": [{"data": {"type": "login", "metadata": {"name": "TOTP Login", "note": ""},
+        "content": {"itemUsername": "pu", "password": "pp", "urls": []},
+        "extraFields": [
+            {"type": "totp", "name": "2FA", "data": {"content": "JBSWY3DPEHPK3PXP"}},
+            {"type": "text", "name": "Note field", "data": {"content": "hello"}}
+        ]}}]});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.totp(), "JBSWY3DPEHPK3PXP");
+        assert!(!e
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "JBSWY3DPEHPK3PXP" && !f.hidden));
+        assert!(e.custom_fields.iter().any(|f| f.value == "hello"));
+    }
+}

@@ -1,0 +1,188 @@
+{
+  "entries": [
+    {
+      "address": "",
+      "auditMuted": true,
+      "cardNumber": "",
+      "cardholderName": "",
+      "category": "login",
+      "createdAt": 1700000000000,
+      "customFields": [
+        {
+          "hidden": false,
+          "id": "c1",
+          "label": "Recovery email",
+          "value": "r@example.com"
+        },
+        {
+          "hidden": true,
+          "id": "c2",
+          "label": "PIN",
+          "value": "4321"
+        }
+      ],
+      "email": "",
+      "favorite": true,
+      "fullName": "",
+      "id": "a1",
+      "idNumber": "",
+      "notes": "main account",
+      "password": "Tr7!mango#Quiz9",
+      "passwordHistory": [
+        {
+          "changedAt": 1690000000000,
+          "password": "old-pass-1"
+        }
+      ],
+      "passwordUpdatedAt": 1700000500000,
+      "phone": "",
+      "tags": [
+        "dev",
+        "work"
+      ],
+      "title": "GitHub",
+      "totpSecret": "JBSWY3DPEHPK3PXP",
+      "trashedAt": null,
+      "updatedAt": 1700000500000,
+      "url": "https://github.com",
+      "username": "octo"
+    },
+    {
+      "address": "",
+      "cardNumber": "",
+      "cardholderName": "",
+      "category": "login",
+      "createdAt": 1700000000000,
+      "customFields": [],
+      "email": "",
+      "favorite": false,
+      "fullName": "",
+      "id": "a2",
+      "idNumber": "",
+      "notes": "",
+      "password": "hunter2hunter2",
+      "passwordHistory": [],
+      "phone": "",
+      "tags": [],
+      "title": "Steam",
+      "totpSecret": "steam://AAECAwQFBgcICQoLDA0ODxAREhM=",
+      "trashedAt": null,
+      "updatedAt": 1700000000000,
+      "url": "http://store.steampowered.com",
+      "username": "gamer"
+    },
+    {
+      "address": "",
+      "cardNumber": "",
+      "cardholderName": "",
+      "category": "note",
+      "createdAt": 1700000000000,
+      "customFields": [],
+      "email": "",
+      "favorite": false,
+      "fullName": "",
+      "id": "n1",
+      "idNumber": "",
+      "notes": "SSID: home\nKey: pa55word",
+      "passwordHistory": [],
+      "phone": "",
+      "tags": [
+        "home"
+      ],
+      "title": "Wi-Fi",
+      "trashedAt": null,
+      "updatedAt": 1700000000000,
+      "url": "",
+      "username": ""
+    },
+    {
+      "address": "",
+      "cardCvv": "123",
+      "cardExpiry": "12/29",
+      "cardNumber": "4111 1111 1111 1111",
+      "cardPin": "9876",
+      "cardholderName": "Ada Lovelace",
+      "category": "card",
+      "createdAt": 1700000000000,
+      "customFields": [],
+      "email": "",
+      "favorite": false,
+      "fullName": "",
+      "id": "k1",
+      "idNumber": "",
+      "notes": "",
+      "passwordHistory": [],
+      "phone": "",
+      "tags": [],
+      "title": "Visa",
+      "trashedAt": null,
+      "updatedAt": 1700000000000,
+      "url": "",
+      "username": ""
+    },
+    {
+      "address": "London",
+      "cardNumber": "",
+      "cardholderName": "",
+      "category": "identity",
+      "createdAt": 1700000000000,
+      "customFields": [
+        {
+          "hidden": false,
+          "id": "c3",
+          "label": "Company",
+          "value": "Analytical Engines"
+        }
+      ],
+      "email": "ada@example.com",
+      "favorite": false,
+      "fullName": "Ada Lovelace",
+      "id": "i1",
+      "idNumber": "P1234567",
+      "notes": "",
+      "passwordHistory": [],
+      "phone": "+44 20 0000",
+      "tags": [],
+      "title": "Passport",
+      "trashedAt": null,
+      "updatedAt": 1700000000000,
+      "url": "",
+      "username": ""
+    },
+    {
+      "address": "",
+      "cardNumber": "",
+      "cardholderName": "",
+      "category": "login",
+      "createdAt": 1600000000000,
+      "customFields": [],
+      "email": "",
+      "favorite": false,
+      "fullName": "",
+      "futureField": {
+        "kept": true
+      },
+      "id": "t1",
+      "idNumber": "",
+      "notes": "",
+      "password": "password",
+      "passwordHistory": [],
+      "phone": "",
+      "tags": [],
+      "title": "Old Forum",
+      "totpSecret": "",
+      "trashedAt": 1650000000000,
+      "updatedAt": 1600000000000,
+      "url": "",
+      "username": "me"
+    }
+  ],
+  "settings": {
+    "autoLockMinutes": 15,
+    "clipboardClearSeconds": 30,
+    "lastBackupAt": 1700000600000,
+    "palette": "royal",
+    "theme": "dark",
+    "zoom": 1.1
+  }
+}

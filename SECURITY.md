@@ -22,6 +22,12 @@ Download `AetherVault.exe` only from this repository's
 [releases](https://github.com/iK4w4/AetherVault/releases). Check
 the file against the fingerprint below before running it.
 
+Release 2.0.0:
+
+
+- Size: 11,284,480 bytes
+- SHA-256: `95419895c594ac8a27673eb27a0cbd1c1db544a85ab4ac3a79f1026e1fa6157b`
+
 Release 1.1.0:
 
 - Size: 10,765,824 bytes

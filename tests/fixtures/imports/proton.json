@@ -1,0 +1,7 @@
+{"encrypted": false, "vaults": {"v1": {"items": [
+ {"state": 1, "favorite": true, "createTime": 1609459200, "modifyTime": 1640995200,
+  "data": {"type": "login", "metadata": {"name": "GitHub", "note": "dev"},
+   "content": {"itemUsername": "octo", "password": "p@ss-1", "urls": ["https://github.com", "https://gist.github.com"], "totpUri": "otpauth://totp/GH?secret=JBSWY3DPEHPK3PXP"}}},
+ {"data": {"type": "creditCard", "metadata": {"name": "Visa", "note": ""},
+   "content": {"cardholderName": "Ada", "number": "4111111111111111", "expirationDate": "2031-07", "verificationNumber": "321", "pin": "1234"}}}
+]}}}

@@ -1,0 +1,8 @@
+{
+  "app": "AetherVault",
+  "format": "aev-backup-v1",
+  "exportedAt": "2026-11-27T15:40:56Z",
+  "salt": "IYUwWD4zYaKdtC1eQ84xbY7f4uQ60NBHhaVIeX3M34g=",
+  "iv": "9+ngCgxXuluieAvb+Z6Ou5styyAJLW7J",
+  "ciphertext": "PqL5PWVNucDvtjPKIunz2wUGjbQA+LnPCjp1sBj/GOpKJF/LsD1xQZ2bYBYV7tMy8fjI/bPXIjs6/EaM34ThOKd/KzhPcgh6957qm4o/LNJyXUTaaADgOtB0httM3p41MmlgCnpHiK9SgAlYOyNTYreNEv9WyTo4cwbxB/6cswWqug1Fdn18AzNTlXdANIRblQl+JCGkzDewLpp5ujl4lQg1SquQ3kNaE1gRCI3IMT8R0D0V+DuCM3Xgusp3mrLrQh9JkCO/fqd139/A2emdAZZzMAWrDMYt7k7ZGmoHBE6I5uzdQY+ynKmE8GUkTqP6nCkWtMITaexW"
+}

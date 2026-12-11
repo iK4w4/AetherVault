@@ -1,0 +1,2 @@
+Title,URL,Username,Password,Notes,OTPAuth
+GitHub,https://github.com,octo,p@ss-1,dev,otpauth://totp/GH?secret=JBSWY3DPEHPK3PXP

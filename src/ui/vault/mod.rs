@@ -1,0 +1,1101 @@
+//! The unlocked vault: layout, keyboard shortcuts, and every action
+//! the panels emit, applied to the payload and saved.
+
+pub mod audit;
+pub mod detail;
+pub mod editor;
+pub mod generator;
+pub mod list;
+pub mod settings;
+pub mod sidebar;
+pub mod totp;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Context, Id, Key, Modifiers, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
+use zeroize::Zeroizing;
+
+use crate::logic::audit::{compute, HealthReport};
+use crate::logic::entry_ops;
+use crate::logic::ids::now_ms;
+use crate::logic::search::{self, Indexed};
+use crate::logic::strength::StrengthCache;
+use crate::model::{Category, VaultEntry, VaultPayload};
+use crate::service::Service;
+use crate::ui::dialogs::{self, ConfirmOutcome, ConfirmSpec, ConfirmState};
+use crate::ui::fonts::{mono, sans, Weight};
+use crate::ui::icons::{self, Icon};
+use crate::ui::jobs::Job;
+use crate::ui::neu::{self, Depth};
+use crate::ui::notices::{Notices, ToastAction};
+use crate::ui::prefs::Prefs;
+use crate::ui::style::Theme;
+use crate::ui::widgets::button::Button;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    All,
+    Favorites,
+    Totp,
+    Login,
+    Note,
+    Card,
+    Identity,
+    Audit,
+    Generator,
+    Settings,
+    Trash,
+}
+
+impl Section {
+    fn category(self) -> Option<Category> {
+        match self {
+            Section::Login => Some(Category::Login),
+            Section::Note => Some(Category::Note),
+            Section::Card => Some(Category::Card),
+            Section::Identity => Some(Category::Identity),
+            _ => None,
+        }
+    }
+
+    fn lists_entries(self) -> bool {
+        !matches!(
+            self,
+            Section::Audit | Section::Generator | Section::Settings
+        )
+    }
+}
+
+/// What the vault asks the app shell to do.
+pub enum VaultEvent {
+    Lock,
+    HideToTray,
+    /// The vault was erased (credential verified in the backend).
+    Erased,
+}
+
+enum PendingConfirm {
+    DeleteForever(String),
+    EmptyTrash,
+}
+
+/// What the visible-row order depends on.
+#[derive(PartialEq)]
+struct VisibleKey {
+    generation: u64,
+    section: Section,
+    tag: Option<String>,
+    search: String,
+    sort_recent: bool,
+}
+
+pub struct Vault {
+    payload: VaultPayload,
+    via_recovery: bool,
+    section: Section,
+    selected: Option<String>,
+    search: String,
+    tag: Option<String>,
+    sort_recent: bool,
+    index: Vec<Indexed>,
+    generation: u64,
+    indexed_generation: u64,
+    report: Option<Arc<HealthReport>>,
+    report_generation: u64,
+    audit_job: Job<(u64, HealthReport)>,
+    strength: Arc<StrengthCache>,
+    detail: detail::DetailState,
+    /// Per-frame work cached against `generation` (and the view
+    /// state that shapes it): sidebar counts, the visible row
+    /// order, and the tag list. Rebuilt only when the key changes.
+    counts_cache: Option<((u64, u64), sidebar::Counts)>,
+    visible_cache: Option<(VisibleKey, Vec<usize>)>,
+    tags_cache: Option<(u64, Arc<Vec<String>>)>,
+    editor: Option<editor::Editor>,
+    generator: generator::GeneratorState,
+    settings: settings::SettingsState,
+    audit_ui: audit::AuditState,
+    confirm: Option<PendingConfirm>,
+    confirm_state: ConfirmState,
+    undo_edit: Option<VaultEntry>,
+    rotated_key: Option<(Zeroizing<String>, Option<Instant>)>,
+    focus_search: bool,
+    scroll_to_selected: bool,
+    show_detail_only: bool,
+}
+
+impl Vault {
+    pub fn new(payload: &serde_json::Value, via_recovery: bool, svc: &Service) -> Self {
+        let payload = VaultPayload::from_json(payload);
+        svc.set_auto_lock_minutes(payload.settings.auto_lock_minutes);
+        Self {
+            payload,
+            via_recovery,
+            section: Section::All,
+            selected: None,
+            search: String::new(),
+            tag: None,
+            sort_recent: true,
+            index: Vec::new(),
+            generation: 1,
+            indexed_generation: 0,
+            report: None,
+            report_generation: 0,
+            audit_job: Job::default(),
+            strength: Arc::new(StrengthCache::default()),
+            detail: detail::DetailState::default(),
+            counts_cache: None,
+            visible_cache: None,
+            tags_cache: None,
+            editor: None,
+            generator: generator::GeneratorState::default(),
+            settings: settings::SettingsState::new(),
+            audit_ui: audit::AuditState::default(),
+            confirm: None,
+            confirm_state: ConfirmState::default(),
+            undo_edit: None,
+            rotated_key: None,
+            focus_search: false,
+            scroll_to_selected: false,
+            show_detail_only: false,
+        }
+    }
+
+    /// Wipe everything secret this screen holds (on lock): the
+    /// entries, the search index built from them, the audit
+    /// report, detail/editor residue, and the view caches.
+    pub fn wipe(&mut self) {
+        for e in &mut self.payload.entries {
+            for s in [&mut e.notes, &mut e.username, &mut e.card_number, &mut e.id_number] {
+                crate::ui::wipe(s);
+            }
+            for s in [
+                e.password.as_mut(),
+                e.totp_secret.as_mut(),
+                e.card_cvv.as_mut(),
+                e.card_pin.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                crate::ui::wipe(s);
+            }
+            for h in &mut e.password_history {
+                crate::ui::wipe(&mut h.password);
+            }
+            for f in &mut e.custom_fields {
+                crate::ui::wipe(&mut f.value);
+            }
+        }
+        self.payload.entries.clear();
+        self.index.clear();
+        self.index.shrink_to_fit();
+        self.indexed_generation = 0;
+        self.report = None;
+        self.report_generation = 0;
+        self.audit_ui = audit::AuditState::default();
+        self.detail.clear();
+        self.counts_cache = None;
+        self.visible_cache = None;
+        self.tags_cache = None;
+        self.selected = None;
+        self.tag = None;
+        self.confirm = None;
+        self.confirm_state = ConfirmState::default();
+        self.strength.clear();
+        self.generator.wipe();
+        self.settings.wipe();
+        if let Some(ed) = self.editor.as_mut() {
+            ed.wipe();
+        }
+        self.editor = None;
+        self.undo_edit = None;
+        self.rotated_key = None;
+        crate::ui::wipe(&mut self.search);
+    }
+
+    fn clipboard_secs(&self) -> u64 {
+        crate::service::clamp_ttl(u64::from(self.payload.settings.clipboard_clear_seconds))
+    }
+
+    /// Persist the payload; a failed write stays on screen.
+    fn commit(&mut self, svc: &Service, notices: &mut Notices) -> bool {
+        self.generation += 1;
+        match svc.save(&self.payload.to_json()) {
+            Ok(()) => true,
+            Err(_) => {
+                notices.sticky("Could not save changes to the vault file. Your change is only on this screen — lock and unlock to re-sync before trusting it.", Some(("Lock", ToastAction::Relock)));
+                false
+            }
+        }
+    }
+
+    fn copy_field(&self, svc: &Service, notices: &mut Notices, id: &str, spec: &str, label: &str) {
+        let ttl = self.clipboard_secs();
+        match svc.copy_entry_field(id, spec, ttl) {
+            Ok(()) => notices.copied(label, ttl),
+            Err(_) => notices.toast("Could not copy to the clipboard."),
+        }
+    }
+
+    pub fn copy_value(&self, svc: &Service, notices: &mut Notices, value: &str, label: &str) {
+        let ttl = self.clipboard_secs();
+        match svc.copy_secret(value, ttl) {
+            Ok(()) => notices.copied(label, ttl),
+            Err(_) => notices.toast("Could not copy to the clipboard."),
+        }
+    }
+
+    fn ensure_index(&mut self) {
+        if self.indexed_generation != self.generation {
+            self.index = self
+                .payload
+                .entries
+                .iter()
+                .map(search::index_entry)
+                .collect();
+            self.indexed_generation = self.generation;
+        }
+    }
+
+    fn ensure_audit(&mut self, ctx: &Context, notices: &mut Notices) {
+        match self.audit_job.poll() {
+            Some(Ok((gen, report))) => {
+                self.report = Some(Arc::new(report));
+                self.report_generation = gen;
+            }
+            Some(Err(e)) => {
+                // Toast it, and do not respawn every frame: the
+                // next vault change (new generation) retries.
+                notices.toast(e);
+                self.report_generation = self.generation;
+            }
+            None => {}
+        }
+        if self.report_generation != self.generation && !self.audit_job.busy() {
+            let entries = self.payload.entries.clone();
+            let cache = self.strength.clone();
+            let gen = self.generation;
+            self.audit_job = Job::start(ctx, move || (gen, compute(&entries, &cache)));
+        }
+    }
+
+    /// Indices of the entries the current section shows, in order.
+    /// Cached: the filter/sort/search runs only when the vault or
+    /// the view state changed, not every frame.
+    fn visible(&mut self) -> Vec<usize> {
+        let hit = self.visible_cache.as_ref().is_some_and(|(k, _)| {
+            k.generation == self.generation
+                && k.section == self.section
+                && k.tag == self.tag
+                && k.search == self.search
+                && k.sort_recent == self.sort_recent
+        });
+        if !hit {
+            let rows = self.compute_visible();
+            self.visible_cache = Some((
+                VisibleKey {
+                    generation: self.generation,
+                    section: self.section,
+                    tag: self.tag.clone(),
+                    search: self.search.clone(),
+                    sort_recent: self.sort_recent,
+                },
+                rows,
+            ));
+        }
+        // Cloning row indices is the cheap part; the sort is not.
+        self.visible_cache.as_ref().unwrap().1.clone()
+    }
+
+    fn compute_visible(&self) -> Vec<usize> {
+        let trash = self.section == Section::Trash;
+        let mut base: Vec<usize> = self
+            .payload
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_trashed() == trash)
+            .filter(|(_, e)| match self.section {
+                Section::Favorites => e.favorite,
+                Section::Totp => e.has_totp(),
+                s => s.category().is_none_or(|c| e.category == c),
+            })
+            .filter(|(_, e)| trash || self.tag.as_ref().is_none_or(|t| e.tags.contains(t)))
+            .map(|(i, _)| i)
+            .collect();
+        let entries = &self.payload.entries;
+        if !self.search.trim().is_empty() {
+            base.sort_by_key(|i| !entries[*i].favorite);
+            return search::search(&self.index, &base, &self.search);
+        }
+        base.sort_by(|a, b| {
+            let (x, y) = (&entries[*a], &entries[*b]);
+            y.favorite.cmp(&x.favorite).then_with(|| {
+                if self.sort_recent {
+                    y.updated_at.cmp(&x.updated_at)
+                } else {
+                    crate::logic::audit::compare_titles(&x.title, &y.title)
+                }
+            })
+        });
+        base
+    }
+
+    fn counts(&mut self) -> sidebar::Counts {
+        let key = (self.generation, self.report_generation);
+        if let Some((k, c)) = self.counts_cache {
+            if k == key {
+                return c;
+            }
+        }
+        // One pass, no intermediate vector.
+        let mut c = sidebar::Counts {
+            audit: self.report.as_ref().map_or(0, |r| r.issues.len()),
+            ..sidebar::Counts::default()
+        };
+        for e in &self.payload.entries {
+            if e.is_trashed() {
+                c.trash += 1;
+                continue;
+            }
+            c.all += 1;
+            if e.favorite {
+                c.favorites += 1;
+            }
+            if e.has_totp() {
+                c.totp += 1;
+            }
+            match e.category {
+                Category::Login => c.login += 1,
+                Category::Note => c.note += 1,
+                Category::Card => c.card += 1,
+                Category::Identity => c.identity += 1,
+            }
+        }
+        self.counts_cache = Some((key, c));
+        c
+    }
+
+    fn all_tags(&mut self) -> Arc<Vec<String>> {
+        if let Some((gen, tags)) = &self.tags_cache {
+            if *gen == self.generation {
+                return tags.clone();
+            }
+        }
+        let mut t: Vec<String> = self
+            .payload
+            .entries
+            .iter()
+            .filter(|e| !e.is_trashed())
+            .flat_map(|e| e.tags.iter().cloned())
+            .collect();
+        // Lowercase keys computed once, not per comparison.
+        t.sort_by_cached_key(|s| s.to_lowercase());
+        t.dedup();
+        let tags = Arc::new(t);
+        self.tags_cache = Some((self.generation, tags.clone()));
+        tags
+    }
+
+    fn select_section(&mut self, s: Section) {
+        self.section = s;
+        self.tag = None;
+        self.show_detail_only = false;
+        self.scroll_to_selected = true;
+    }
+
+    fn open_editor(&mut self, entry: Option<VaultEntry>, prefill: Option<String>) {
+        let cat = self.section.category().unwrap_or(Category::Login);
+        self.editor = Some(editor::Editor::new(entry, cat, prefill));
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        th: &Theme,
+        svc: &Arc<Service>,
+        notices: &mut Notices,
+        prefs: &mut Prefs,
+        toast_action: Option<ToastAction>,
+    ) -> Option<VaultEvent> {
+        let ctx = ui.ctx().clone();
+        self.ensure_index();
+        self.ensure_audit(&ctx, notices);
+        let mut event = None;
+        if let Some(a) = toast_action {
+            event = self.toast_action(a, svc, notices);
+        }
+        // Any modal — editor, confirm, rotated key, every settings
+        // dialog, the audit merge — owns the keyboard; Ctrl+L/K/N
+        // and list navigation must not leak behind it.
+        let modal_open = self.editor.is_some()
+            || self.confirm.is_some()
+            || self.rotated_key.is_some()
+            || self.settings.modal_open()
+            || self.audit_ui.modal_open();
+        if !modal_open {
+            if let Some(e) = self.shortcuts(&ctx) {
+                event = Some(e);
+            }
+        }
+
+        let area = ui.max_rect();
+        let compact = area.width() < 1024.0;
+        let single = area.width() < 820.0;
+        let pad = if compact { 12.0 } else { 20.0 };
+        let footer_h = if compact { 30.0 } else { 0.0 };
+        let mut top = area.top() + pad;
+        if self.via_recovery {
+            let banner = Rect::from_min_size(
+                Pos2::new(area.left() + pad, top),
+                Vec2::new(area.width() - 2.0 * pad, 48.0),
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(banner), |ui| {
+                neu::surface(ui.painter(), th, banner, 16.0, Depth::RaisedSm, th.bg);
+                icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(banner.left() + 26.0, banner.center().y), Vec2::splat(16.0)), Icon::KeyRound, th.warning, false, th.bg);
+                crate::ui::widgets::text_in(ui, Rect::from_min_max(Pos2::new(banner.left() + 46.0, banner.top()), Pos2::new(banner.right() - 170.0, banner.bottom())), "Unlocked with your recovery key. Set a master password so you can unlock normally again.", sans(12.0, Weight::Medium), th.text);
+                let br = Rect::from_min_max(Pos2::new(banner.right() - 156.0, banner.center().y - 16.0), Pos2::new(banner.right() - 14.0, banner.center().y + 16.0));
+                if Button::new("Set New Password").primary().size(32.0, 0.0, 12.0).show_at(ui, th, br, Id::unique("recovery-banner")).clicked() {
+                    self.select_section(Section::Settings);
+                    prefs.settings_tab = 0;
+                    prefs.save();
+                }
+            });
+            top += 48.0 + pad;
+        }
+        let body = Rect::from_min_max(
+            Pos2::new(area.left() + pad, top),
+            Pos2::new(area.right() - pad, area.bottom() - pad - footer_h),
+        );
+        let side_w = if compact {
+            sidebar::RAIL_WIDTH
+        } else {
+            sidebar::WIDTH
+        };
+        let side = Rect::from_min_size(body.min, Vec2::new(side_w, body.height()));
+        let main = Rect::from_min_max(Pos2::new(side.right() + pad, body.top()), body.max);
+
+        let counts = self.counts();
+        let side_action = ui
+            .scope_builder(
+                UiBuilder::new()
+                    .max_rect(side.shrink2(Vec2::new(if compact { 6.0 } else { 16.0 }, 12.0))),
+                |ui| sidebar::show(ui, th, compact, self.section, &counts, notices),
+            )
+            .inner;
+        match side_action {
+            Some(sidebar::SidebarAction::Select(s)) => self.select_section(s),
+            Some(sidebar::SidebarAction::ToggleTheme) => {
+                prefs.dark = !prefs.dark;
+                prefs.save();
+            }
+            Some(sidebar::SidebarAction::Lock) => event = Some(VaultEvent::Lock),
+            Some(sidebar::SidebarAction::HideToTray) => event = Some(VaultEvent::HideToTray),
+            None => {}
+        }
+
+        ui.scope_builder(UiBuilder::new().max_rect(main), |ui| match self.section {
+            Section::Audit => {
+                let report = self.report.clone();
+                if let Some(a) = audit::show(ui, th, &mut self.audit_ui, report.as_deref(), &ctx) {
+                    self.audit_action(a, svc, notices);
+                }
+            }
+            Section::Generator => match generator::show(ui, th, &mut self.generator) {
+                Some(generator::GeneratorAction::Copy(v, label)) => {
+                    self.copy_value(svc, notices, &v, label)
+                }
+                Some(generator::GeneratorAction::SaveAsLogin(v)) => self.open_editor(None, Some(v)),
+                None => {}
+            },
+            Section::Settings => {
+                let via = self.via_recovery;
+                if let Some(a) = settings::show(
+                    ui,
+                    th,
+                    &mut self.settings,
+                    prefs,
+                    &self.payload.settings,
+                    &self.payload.entries,
+                    svc,
+                    via,
+                ) {
+                    if let Some(e) = self.settings_action(a, svc, notices, prefs) {
+                        event = Some(e);
+                    }
+                }
+            }
+            _ => self.entries_view(ui, th, svc, notices, main, single),
+        });
+
+        if compact {
+            let foot = Rect::from_min_max(
+                Pos2::new(area.left(), area.bottom() - pad - footer_h),
+                Pos2::new(area.right(), area.bottom() - 4.0),
+            );
+            ui.scope_builder(UiBuilder::new().max_rect(foot), |ui| {
+                crate::ui::creator::credit_inline(ui, th, notices)
+            });
+        }
+
+        self.dialogs(&ctx, th, svc, notices);
+        event
+    }
+
+    fn entries_view(
+        &mut self,
+        ui: &mut Ui,
+        th: &Theme,
+        svc: &Arc<Service>,
+        notices: &mut Notices,
+        main: Rect,
+        single: bool,
+    ) {
+        let visible = self.visible();
+        if let Some(sel) = &self.selected {
+            if !visible.iter().any(|i| self.payload.entries[*i].id == *sel) {
+                self.selected = None;
+                self.show_detail_only = false;
+            }
+        }
+        if self.selected.is_none() && !single {
+            self.selected = visible.first().map(|i| self.payload.entries[*i].id.clone());
+        }
+        let list_w = if single {
+            main.width()
+        } else if main.width() + 300.0 >= 1280.0 {
+            370.0
+        } else {
+            340.0
+        };
+        let gap = 20.0;
+        let list_rect = Rect::from_min_size(main.min, Vec2::new(list_w, main.height()));
+        let detail_rect = if single {
+            main
+        } else {
+            Rect::from_min_max(Pos2::new(list_rect.right() + gap, main.top()), main.max)
+        };
+        let show_list = !single || !self.show_detail_only;
+        let show_detail = !single || self.show_detail_only;
+
+        if show_list {
+            neu::surface(ui.painter(), th, list_rect, 22.0, Depth::Raised, th.bg);
+            let all_tags = self.all_tags();
+            let total = self.counts().all;
+            let view = list::ListView {
+                section: self.section,
+                entries: &self.payload.entries,
+                visible: &visible,
+                total,
+                selected: self.selected.as_deref(),
+                sort_recent: self.sort_recent,
+                tags: &all_tags,
+                tag: self.tag.as_deref(),
+                duplicates: self.report.as_ref().map_or(0, |r| r.duplicates.len()),
+                focus_search: std::mem::take(&mut self.focus_search),
+                scroll_to_selected: std::mem::take(&mut self.scroll_to_selected),
+            };
+            let mut search = std::mem::take(&mut self.search);
+            // Change check without cloning the string every frame.
+            let before = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                search.hash(&mut h);
+                (search.len(), h.finish())
+            };
+            let action = ui
+                .scope_builder(UiBuilder::new().max_rect(list_rect.shrink(16.0)), |ui| {
+                    list::show(ui, th, &view, &mut search)
+                })
+                .inner;
+            let after = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                search.hash(&mut h);
+                (search.len(), h.finish())
+            };
+            if after != before {
+                self.scroll_to_selected = true;
+            }
+            self.search = search;
+            match action {
+                Some(list::ListAction::Select(id)) => {
+                    self.selected = Some(id);
+                    self.show_detail_only = single;
+                }
+                Some(list::ListAction::New) => self.open_editor(None, None),
+                Some(list::ListAction::EmptyTrash) => {
+                    self.confirm = Some(PendingConfirm::EmptyTrash)
+                }
+                Some(list::ListAction::ToggleSort) => self.sort_recent = !self.sort_recent,
+                Some(list::ListAction::Tag(t)) => self.tag = t,
+                Some(list::ListAction::GoToAudit) => {
+                    self.select_section(Section::Audit);
+                }
+                None => {}
+            }
+        }
+        if show_detail {
+            neu::surface(ui.painter(), th, detail_rect, 22.0, Depth::Raised, th.bg);
+            let inner = detail_rect.shrink(32.0);
+            // Borrow the selected entry; cloning it (secrets and
+            // history included) every frame was pure churn.
+            let entry_idx = self.selected.as_ref().and_then(|id| {
+                self.payload.entries.iter().position(|e| e.id == *id)
+            });
+            let action = ui
+                .scope_builder(UiBuilder::new().max_rect(inner), |ui| match entry_idx {
+                    Some(i) => detail::show(
+                        ui,
+                        th,
+                        &mut self.detail,
+                        &self.payload.entries[i],
+                        &self.strength,
+                        svc,
+                        single,
+                    ),
+                    None => {
+                        detail::empty(ui, th);
+                        None
+                    }
+                })
+                .inner;
+            if let (Some(a), Some(i)) = (action, entry_idx) {
+                let id = self.payload.entries[i].id.clone();
+                self.detail_action(a, &id, svc, notices);
+            }
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &Context) -> Option<VaultEvent> {
+        let (lock, find, new) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND, Key::L),
+                i.consume_key(Modifiers::COMMAND, Key::K),
+                i.consume_key(Modifiers::COMMAND, Key::N),
+            )
+        });
+        if lock {
+            return Some(VaultEvent::Lock);
+        }
+        if find && self.section.lists_entries() {
+            self.focus_search = true;
+        } else if find {
+            self.select_section(Section::All);
+            self.focus_search = true;
+        }
+        if new && self.section != Section::Trash {
+            self.open_editor(None, None);
+        }
+        let typing = ctx.memory(|m| {
+            m.focused()
+                .is_some_and(|f| f != Id::unique(list::SEARCH_ID))
+        });
+        if self.section.lists_entries() && !typing {
+            let (down, up, home, end) = ctx.input(|i| {
+                (
+                    i.key_pressed(Key::ArrowDown),
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::Home),
+                    i.key_pressed(Key::End),
+                )
+            });
+            if down || up || home || end {
+                let visible = self.visible();
+                if !visible.is_empty() {
+                    let ids: Vec<&str> = visible
+                        .iter()
+                        .map(|i| self.payload.entries[*i].id.as_str())
+                        .collect();
+                    let cur = self
+                        .selected
+                        .as_deref()
+                        .and_then(|s| ids.iter().position(|x| *x == s));
+                    let next = if home {
+                        0
+                    } else if end {
+                        ids.len() - 1
+                    } else if down {
+                        cur.map_or(0, |c| (c + 1).min(ids.len() - 1))
+                    } else {
+                        cur.map_or(0, |c| c.saturating_sub(1))
+                    };
+                    self.selected = Some(ids[next].to_string());
+                    self.scroll_to_selected = true;
+                }
+            }
+        }
+        None
+    }
+
+    fn detail_action(
+        &mut self,
+        a: detail::DetailAction,
+        id: &str,
+        svc: &Arc<Service>,
+        notices: &mut Notices,
+    ) {
+        use detail::DetailAction as A;
+        let now = now_ms();
+        let title = self
+            .payload
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.title.clone())
+            .unwrap_or_default();
+        match a {
+            A::CopyField { spec, label } => self.copy_field(svc, notices, id, &spec, &label),
+            A::CopyValue { value, label } => self.copy_value(svc, notices, &value, &label),
+            A::ToggleFavorite => {
+                entry_ops::toggle_favorite(&mut self.payload.entries, id, now);
+                self.commit(svc, notices);
+            }
+            A::Edit => {
+                // The one deliberate clone: the editor's draft.
+                let entry = self.payload.entries.iter().find(|e| e.id == id).cloned();
+                if let Some(e) = entry {
+                    self.open_editor(Some(e), None);
+                }
+            }
+            A::Trash => {
+                entry_ops::move_to_trash(&mut self.payload.entries, id, now);
+                if self.commit(svc, notices) {
+                    notices.toast_action(
+                        format!("\"{title}\" moved to Trash."),
+                        "Undo",
+                        ToastAction::UndoTrash(id.to_string()),
+                    );
+                }
+            }
+            A::Restore => {
+                entry_ops::restore_from_trash(&mut self.payload.entries, id, now);
+                if self.commit(svc, notices) {
+                    notices.toast(format!("\"{title}\" restored."));
+                }
+            }
+            A::DeleteForever => {
+                self.confirm = Some(PendingConfirm::DeleteForever(id.to_string()))
+            }
+            A::RestoreHistory(pw) => {
+                entry_ops::restore_password(&mut self.payload.entries, id, &pw, now);
+                if self.commit(svc, notices) {
+                    notices.toast(format!("Restored a previous password for \"{title}\"."));
+                }
+            }
+            A::OpenUrl(url) => {
+                if crate::platform::open::url(&url).is_err() {
+                    notices.toast("Could not open the link.");
+                }
+            }
+            A::Back => self.show_detail_only = false,
+        }
+    }
+
+    fn audit_action(&mut self, a: audit::AuditAction, svc: &Arc<Service>, notices: &mut Notices) {
+        match a {
+            audit::AuditAction::Fix(id) => {
+                self.select_section(Section::All);
+                self.selected = Some(id.clone());
+                if let Some(e) = self.payload.entries.iter().find(|e| e.id == id).cloned() {
+                    self.open_editor(Some(e), None);
+                }
+            }
+            audit::AuditAction::Mute(id) => {
+                entry_ops::set_muted(&mut self.payload.entries, &id, true);
+                if self.commit(svc, notices) {
+                    notices.toast("Finding muted. It no longer counts toward the score.");
+                }
+            }
+            audit::AuditAction::Unmute(id) => {
+                entry_ops::set_muted(&mut self.payload.entries, &id, false);
+                self.commit(svc, notices);
+            }
+            audit::AuditAction::Merge {
+                primary,
+                secondaries,
+            } => {
+                if let Some(n) = entry_ops::merge_duplicates(
+                    &mut self.payload.entries,
+                    &primary,
+                    &secondaries,
+                    now_ms(),
+                ) {
+                    if self.commit(svc, notices) {
+                        notices.toast(format!("Merged {n} entries. Duplicates moved to Trash."));
+                    }
+                }
+            }
+        }
+    }
+
+    fn settings_action(
+        &mut self,
+        a: settings::SettingsAction,
+        svc: &Arc<Service>,
+        notices: &mut Notices,
+        prefs: &mut Prefs,
+    ) -> Option<VaultEvent> {
+        use settings::SettingsAction as S;
+        match a {
+            S::ToggleTheme(dark) => {
+                prefs.dark = dark;
+                prefs.save();
+            }
+            S::Palette(p) => {
+                prefs.palette = p;
+                prefs.save();
+            }
+            S::Zoom(z) => {
+                prefs.zoom = crate::theme::zoom::clamp_zoom(z);
+                prefs.save();
+            }
+            S::AutoLock(m) => {
+                self.payload.settings.auto_lock_minutes = m;
+                svc.set_auto_lock_minutes(m);
+                self.commit(svc, notices);
+            }
+            S::ClipboardSeconds(s) => {
+                self.payload.settings.clipboard_clear_seconds = s;
+                self.commit(svc, notices);
+            }
+            S::PasswordChanged => {
+                self.via_recovery = false;
+                notices.toast("Master password updated and vault key re-encrypted.");
+            }
+            S::RecoveryRotated(key) => self.rotated_key = Some((key, None)),
+            S::Import { entries, notice } => {
+                if !entries.is_empty() {
+                    entry_ops::import_merge(&mut self.payload.entries, entries, now_ms());
+                    if !self.commit(svc, notices) {
+                        self.settings.import_failed(
+                            "The entries could not be saved to the vault file. Try again.",
+                        );
+                        return None;
+                    }
+                }
+                notices.toast(notice);
+            }
+            S::BackupSaved => {
+                self.payload.settings.last_backup_at = Some(now_ms());
+                self.commit(svc, notices);
+                notices.toast("Encrypted backup saved.");
+            }
+            S::ExportCsv => self.export_csv(notices),
+            S::Erased => return Some(VaultEvent::Erased),
+            S::Notify(m) => notices.toast(m),
+        }
+        None
+    }
+
+    fn export_csv(&self, notices: &mut Notices) {
+        use crate::platform::files;
+        let name = format!(
+            "aethervault-export-{}.csv",
+            &crate::vault::backup::iso8601_utc(crate::vault::now_unix())[..10]
+        );
+        let Some(path) = files::save(
+            "Export unencrypted CSV",
+            &files::Filter {
+                name: "CSV file",
+                extensions: &["csv"],
+            },
+            &name,
+        ) else {
+            return;
+        };
+        let csv = Zeroizing::new(crate::import::export::bitwarden_csv(&self.payload.entries));
+        match std::fs::write(&path, csv.as_bytes()) {
+            Ok(()) => {
+                crate::log::line("plaintext CSV export written");
+                notices.toast("CSV exported. It is not encrypted — delete it once you're done.");
+            }
+            Err(_) => notices.toast("Could not write the CSV file."),
+        }
+    }
+
+    fn toast_action(
+        &mut self,
+        a: ToastAction,
+        svc: &Arc<Service>,
+        notices: &mut Notices,
+    ) -> Option<VaultEvent> {
+        match a {
+            ToastAction::UndoTrash(id) => {
+                entry_ops::untrash(&mut self.payload.entries, &id);
+                self.commit(svc, notices);
+            }
+            ToastAction::UndoEdit(id) => {
+                if let Some(prev) = self.undo_edit.take().filter(|p| p.id == id) {
+                    if let Some(slot) = self.payload.entries.iter_mut().find(|e| e.id == id) {
+                        *slot = prev;
+                        self.commit(svc, notices);
+                    }
+                }
+            }
+            ToastAction::Relock => return Some(VaultEvent::Lock),
+        }
+        None
+    }
+
+    fn dialogs(&mut self, ctx: &Context, th: &Theme, svc: &Arc<Service>, notices: &mut Notices) {
+        if let Some(ed) = self.editor.as_mut() {
+            match ed.show(ctx, th, svc, self.via_recovery) {
+                editor::EditorOutcome::Close => self.editor = None,
+                editor::EditorOutcome::CopyPassword(v) => {
+                    self.copy_value(svc, notices, &v, "Password")
+                }
+                editor::EditorOutcome::Save {
+                    entry,
+                    previous_password,
+                } => {
+                    let id = entry.id.clone();
+                    let title = entry.title.clone();
+                    let before = self.payload.entries.iter().find(|e| e.id == id).cloned();
+                    let updated = entry_ops::upsert(
+                        &mut self.payload.entries,
+                        entry,
+                        previous_password.as_deref(),
+                    );
+                    if self.commit(svc, notices) {
+                        self.editor = None;
+                        self.selected = Some(id.clone());
+                        self.scroll_to_selected = true;
+                        if updated {
+                            self.undo_edit = before;
+                            notices.toast_action(
+                                format!("\"{title}\" updated."),
+                                "Undo Change",
+                                ToastAction::UndoEdit(id),
+                            );
+                        } else {
+                            notices.toast(format!("\"{title}\" added to your vault."));
+                        }
+                    } else {
+                        // Roll the screen back to what is on disk.
+                        match before {
+                            Some(b) => {
+                                if let Some(slot) =
+                                    self.payload.entries.iter_mut().find(|e| e.id == id)
+                                {
+                                    *slot = b;
+                                }
+                            }
+                            None => self.payload.entries.retain(|e| e.id != id),
+                        }
+                        notices.toast = None;
+                        if let Some(ed) = self.editor.as_mut() {
+                            ed.save_failed("The vault file could not be written — nothing was saved. Check the file is not locked by another program, then try again.");
+                        }
+                    }
+                }
+                editor::EditorOutcome::None => {}
+            }
+        }
+        if let Some(pending) = &self.confirm {
+            let n_trash = self
+                .payload
+                .entries
+                .iter()
+                .filter(|e| e.is_trashed())
+                .count();
+            let (spec, label_title) = match pending {
+                PendingConfirm::DeleteForever(id) => {
+                    let title = self.payload.entries.iter().find(|e| e.id == *id).map(|e| e.title.clone()).unwrap_or_default();
+                    ("delete-forever", format!("\"{title}\" will be permanently erased and cannot be recovered."))
+                }
+                PendingConfirm::EmptyTrash => ("empty-trash", format!("All {n_trash} items in Trash will be permanently erased and cannot be recovered.")),
+            };
+            let (title, confirm_label) = match pending {
+                PendingConfirm::DeleteForever(_) => ("Delete Forever?", "Delete Forever"),
+                PendingConfirm::EmptyTrash => ("Empty Trash Permanently?", "Empty Trash"),
+            };
+            let spec = ConfirmSpec {
+                id: spec,
+                title,
+                description: &label_title,
+                confirm_label,
+                destructive: true,
+            };
+            match dialogs::confirm(ctx, th, &mut self.confirm_state, &spec) {
+                ConfirmOutcome::Cancel => self.confirm = None,
+                ConfirmOutcome::Confirm => {
+                    match self.confirm.take() {
+                        Some(PendingConfirm::DeleteForever(id)) => {
+                            entry_ops::delete_forever(&mut self.payload.entries, &id)
+                        }
+                        Some(PendingConfirm::EmptyTrash) => {
+                            entry_ops::empty_trash(&mut self.payload.entries)
+                        }
+                        None => {}
+                    }
+                    if self.commit(svc, notices) {
+                        notices.toast("Permanently deleted.");
+                    }
+                }
+                ConfirmOutcome::Pending => {}
+            }
+        }
+        if let Some((key, copied)) = self.rotated_key.as_mut() {
+            let mut done = false;
+            let mut save = false;
+            let mut copy = false;
+            dialogs::modal(ctx, th, Id::unique("rotated-key"), 520.0, |ui| {
+                dialogs::title_row(
+                    ui,
+                    th,
+                    Icon::KeyRound,
+                    "New Recovery Key — save it now",
+                    false,
+                );
+                crate::ui::widgets::para(ui, "Your previous recovery key no longer works. This is the only copy of the new one, and this card stays here until you confirm you've saved it.", 12.0, th.muted);
+                ui.add_space(14.0);
+                let (r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
+                neu::surface(ui.painter(), th, r, 16.0, Depth::Inset, th.bg);
+                let g = crate::ui::widgets::galley(ui, key, mono(14.0, Weight::SemiBold), th.text);
+                ui.painter().galley(r.center() - g.size() / 2.0, g, th.text);
+                ui.add_space(10.0);
+                crate::ui::widgets::para(ui, "Copying keeps the key in the Windows clipboard history (Win+V) until you copy something else — deliberate, so it can't be lost to an auto-clear before you've saved it.", 11.0, th.muted);
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        done = Button::new("I've saved it")
+                            .primary()
+                            .size(40.0, 18.0, 14.0)
+                            .show(ui, th)
+                            .clicked();
+                        ui.add_space(10.0);
+                        let is_copied =
+                            copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1800));
+                        copy = Button::new(if is_copied { "Copied" } else { "Copy" })
+                            .icon(Icon::Copy)
+                            .size(40.0, 16.0, 14.0)
+                            .show(ui, th)
+                            .clicked();
+                        ui.add_space(10.0);
+                        save = Button::new("Save .txt")
+                            .icon(Icon::Download)
+                            .size(40.0, 16.0, 14.0)
+                            .show(ui, th)
+                            .clicked();
+                    });
+                });
+            });
+            if copy {
+                match svc.copy_persistent(key) {
+                    Ok(()) => *copied = Some(Instant::now()),
+                    Err(e) => notices.toast(e),
+                }
+            }
+            if save {
+                crate::ui::lock::save_recovery_file(key, "Rotated", notices);
+            }
+            if done {
+                self.rotated_key = None;
+            }
+        }
+    }
+}

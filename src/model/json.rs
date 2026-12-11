@@ -1,0 +1,101 @@
+//! JavaScript-style coercions for reading payloads written by the
+//! 1.1.0 frontend (or a damaged/foreign file): `String(v)`,
+//! `Number(v)` and truthiness, exactly as `normalizeEntry` applied
+//! them, so one malformed entry can never break the app.
+
+use serde_json::{Map, Value};
+use zeroize::Zeroize;
+
+/// `typeof v === 'string' ? v : v == null ? '' : String(v)`.
+pub fn js_str(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => js_number_text(n),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| js_str(Some(x)))
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::Object(_)) => "[object Object]".to_string(),
+    }
+}
+
+fn js_number_text(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        return i.to_string();
+    }
+    let f = n.as_f64().unwrap_or(0.0);
+    if f.fract() == 0.0 && f.abs() < 1e21 {
+        format!("{f:.0}")
+    } else {
+        f.to_string()
+    }
+}
+
+/// `Number(v)` reduced to an integer epoch; non-finite → 0.
+pub fn js_num(v: Option<&Value>) -> i64 {
+    let f = match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                0.0
+            } else {
+                t.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        Some(Value::Bool(true)) => 1.0,
+        _ => 0.0,
+    };
+    if f.is_finite() {
+        f as i64
+    } else {
+        0
+    }
+}
+
+/// JavaScript truthiness.
+pub fn js_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// An optional string field: absent/null stays absent, anything
+/// else is coerced to text.
+pub fn opt_str(v: Option<&Value>) -> Option<String> {
+    match v {
+        None | Some(Value::Null) => None,
+        other => Some(js_str(other)),
+    }
+}
+
+/// Remove every listed key from `map` and return what is left:
+/// the unknown fields that must survive a save untouched.
+pub fn take_rest(mut map: Map<String, Value>, known: &[&str]) -> Map<String, Value> {
+    for k in known {
+        map.remove(*k);
+    }
+    map
+}
+
+/// Overwrite every string inside a JSON value (unknown fields can
+/// carry secrets too).
+pub fn wipe_value(v: &mut Value) {
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(a) => a.iter_mut().for_each(wipe_value),
+        Value::Object(o) => o.values_mut().for_each(wipe_value),
+        _ => {}
+    }
+}
+
+pub fn wipe_map(m: &mut Map<String, Value>) {
+    m.values_mut().for_each(wipe_value);
+}

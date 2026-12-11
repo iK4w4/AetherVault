@@ -1,0 +1,373 @@
+//! One importer for the CSV exports of LastPass, KeePassXC, Chrome,
+//! Firefox, Safari / Apple Passwords and Dashlane — told apart by
+//! their header rows.
+
+use super::csv::{parse_rows, Columns};
+use super::time::parse_imported_time_str;
+use super::{check_size, field, normalize_totp, ImportResult, Imported};
+use crate::logic::ids::{new_id, now_ms};
+use crate::model::{Category, VaultEntry};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    KeePassXc,
+    LastPass,
+    Safari,
+    Chrome,
+    Dashlane,
+    Firefox,
+}
+
+struct Map {
+    kind: Kind,
+    title: &'static str,
+    notes: &'static str,
+    totp: &'static str,
+    group: &'static str,
+    fav: &'static str,
+}
+
+fn detect(c: &Columns) -> Option<Map> {
+    let all = |ks: &[&str]| ks.iter().all(|k| c.has(k));
+    let m = |kind, title, notes, totp, group, fav| {
+        Some(Map {
+            kind,
+            title,
+            notes,
+            totp,
+            group,
+            fav,
+        })
+    };
+    if all(&["group", "title"]) {
+        m(Kind::KeePassXc, "title", "notes", "totp", "group", "")
+    } else if all(&["url", "extra", "grouping"]) {
+        m(Kind::LastPass, "name", "extra", "totp", "grouping", "fav")
+    } else if all(&["title", "url", "username", "password", "otpauth"]) {
+        m(Kind::Safari, "title", "notes", "otpauth", "", "")
+    } else if all(&["title", "url", "username", "password"])
+        && !c.has("username2")
+        && !c.has("name")
+    {
+        m(Kind::Safari, "title", "notes", "", "", "")
+    } else if all(&["name", "url", "username", "password"]) {
+        m(Kind::Chrome, "name", "note", "", "", "")
+    } else if all(&["title", "username2", "url", "password"]) {
+        let totp = ["otpsecret", "otpurl", "totp"]
+            .into_iter()
+            .find(|n| c.has(n))
+            .unwrap_or("");
+        m(Kind::Dashlane, "title", "note", totp, "category", "")
+    } else if all(&["url", "username", "password", "httprealm"]) {
+        m(Kind::Firefox, "", "", "", "", "")
+    } else {
+        None
+    }
+}
+
+/// `new URL(url).hostname`, or `None` when it isn't a URL.
+fn hostname(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next()?;
+    let host = if host.starts_with('[') {
+        host
+    } else {
+        host.split(':').next()?
+    };
+    Some(host.to_lowercase())
+}
+
+pub fn import(raw: &str) -> Imported {
+    check_size(raw)?;
+    if raw.trim().is_empty() {
+        return Err("The CSV file is empty.".into());
+    }
+    let rows = parse_rows(raw, false);
+    if rows.len() < 2 {
+        return Err("Unrecognized CSV format.".into());
+    }
+    let cols = Columns::new(&rows[0]);
+    let Some(map) = detect(&cols) else {
+        return Err("CSV headers do not match LastPass, KeePassXC, Chrome, Firefox, Dashlane or Safari exports. Bitwarden and 1Password have their own formats in the list.".into());
+    };
+    let now = now_ms();
+    let (mut entries, mut skipped) = (Vec::new(), Vec::new());
+    for (i, r) in rows.iter().enumerate().skip(1) {
+        let g = |k: &str| {
+            if k.is_empty() {
+                String::new()
+            } else {
+                cols.get(r, k).to_string()
+            }
+        };
+        let (username, password, url) = (g("username"), g("password"), g("url"));
+        if username.is_empty() && password.is_empty() && url.is_empty() {
+            skipped.push(format!(
+                "Row {} — empty (no username, password or URL).",
+                i + 1
+            ));
+            continue;
+        }
+        let mut title = g(map.title);
+        if title.is_empty() {
+            title = match hostname(&url) {
+                Some(h) if !h.is_empty() => h,
+                _ if !url.is_empty() => url.clone(),
+                _ => "Imported Login".to_string(),
+            };
+        }
+        let group = g(map.group).trim().to_string();
+        let mut extra = Vec::new();
+        if map.kind == Kind::KeePassXc {
+            // Extra columns are KeePassXC custom attributes; keep
+            // them as custom fields instead of dropping them. The
+            // icon column is KeePassXC's own artwork, not user data.
+            const KNOWN: &[&str] = &[
+                "group",
+                "title",
+                "username",
+                "password",
+                "url",
+                "notes",
+                "totp",
+                "icon",
+                "created",
+                "last modified",
+            ];
+            for (lower, orig) in cols.headers() {
+                if KNOWN.contains(&lower) {
+                    continue;
+                }
+                let v = g(lower);
+                if !v.is_empty() {
+                    extra.push(field(orig.to_string(), v, false));
+                }
+            }
+        }
+        if map.kind == Kind::Firefox {
+            // The realm / form origin say which login form the
+            // password belongs to; there is no entry field for
+            // them, so they land as custom fields.
+            let realm = g("httprealm");
+            if !realm.is_empty() {
+                extra.push(field("HTTP realm", realm, false));
+            }
+            let origin = g("formactionorigin");
+            if !origin.is_empty() {
+                extra.push(field("Form action origin", origin, false));
+            }
+        }
+        if map.kind == Kind::Dashlane {
+            let (u2, u3) = (g("username2"), g("username3"));
+            if !u2.is_empty() {
+                extra.push(field("Secondary username", u2, false));
+            }
+            if !u3.is_empty() {
+                extra.push(field("Third username", u3, false));
+            }
+        }
+        let time = |k: &str| {
+            if cols.has(k) {
+                parse_imported_time_str(&g(k))
+            } else {
+                None
+            }
+        };
+        // Firefox: timeCreated/timeLastUsed. KeePassXC:
+        // Created/Last Modified.
+        let created = time("timecreated")
+            .or_else(|| time("created"))
+            .unwrap_or(now);
+        let updated = time("timelastused")
+            .or_else(|| time("last modified"))
+            .unwrap_or(created);
+        let pw_updated = time("timepasswordchanged").unwrap_or(updated);
+        let mut e = VaultEntry::new(Category::Login, created);
+        e.id = new_id();
+        e.title = title;
+        e.favorite = g(map.fav) == "1" || g(map.fav).to_lowercase() == "true";
+        e.tags = if group.is_empty() {
+            vec![]
+        } else {
+            vec![group]
+        };
+        e.notes = g(map.notes);
+        e.custom_fields = extra;
+        e.username = username;
+        e.password = Some(password);
+        e.url = url;
+        e.totp_secret = Some(normalize_totp(&g(map.totp)));
+        e.password_updated_at = Some(pw_updated);
+        e.created_at = created;
+        e.updated_at = updated;
+        entries.push(e);
+    }
+    Ok(ImportResult { entries, skipped })
+}
+
+#[cfg(test)]
+mod tests {
+    //! Ported from importers.test.ts (generic CSV cases).
+    use super::*;
+
+    fn run(lines: &[&str]) -> ImportResult {
+        import(&lines.join("\n")).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    #[test]
+    fn keepassxc_group_as_tag_and_totp() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP",
+            "Web,K Site,kuser,kpass,https://k.example.com,note,JBSWY3DPEHPK3PXP",
+        ]);
+        assert_eq!(r.entries[0].title, "K Site");
+        assert_eq!(r.entries[0].tags, vec!["Web".to_string()]);
+        assert_eq!(r.entries[0].totp(), "JBSWY3DPEHPK3PXP");
+    }
+
+    #[test]
+    fn lastpass_headers() {
+        let r = run(&[
+            "url,username,password,extra,name,grouping,fav",
+            "https://l.example.com,luser,lpass,lnote,L Site,LG,1",
+        ]);
+        assert_eq!(r.entries[0].title, "L Site");
+        assert!(r.entries[0].favorite);
+        assert_eq!(r.entries[0].notes, "lnote");
+    }
+
+    #[test]
+    fn lastpass_totp_column_imports() {
+        let r = run(&[
+            "url,username,password,totp,extra,name,grouping,fav",
+            "https://l.example.com,luser,lpass,JBSWY3DPEHPK3PXP,lnote,L Site,LG,1",
+        ]);
+        assert_eq!(r.entries[0].totp(), "JBSWY3DPEHPK3PXP");
+    }
+
+    #[test]
+    fn keepassxc_dates_and_extra_attributes_import() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP,Last Modified,Created,Recovery Email",
+            "Web,K Site,kuser,kpass,https://k.example.com,note,JBSWY3DPEHPK3PXP,2024-01-01T00:00:00Z,2023-01-01T00:00:00Z,k@example.com",
+        ]);
+        assert_eq!(r.entries[0].created_at, 1672531200000);
+        assert_eq!(r.entries[0].updated_at, 1704067200000);
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Recovery Email" && f.value == "k@example.com"));
+    }
+
+    #[test]
+    fn firefox_realm_and_form_origin_import() {
+        let r = run(&[
+            "url,username,password,httpRealm,formActionOrigin,guid,timeCreated",
+            "https://f.example.com,fuser,fpass,Members Area,https://f.example.com/login,,1609459200000",
+        ]);
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "HTTP realm" && f.value == "Members Area"));
+        assert!(r.entries[0].custom_fields.iter().any(|f| {
+            f.label == "Form action origin" && f.value == "https://f.example.com/login"
+        }));
+    }
+
+    #[test]
+    fn keeps_rows_after_an_unquoted_quote_inside_a_field() {
+        let r = run(&[
+            "url,username,password,extra,name,grouping,fav",
+            "https://q.example.com,quser,my\"pass,,Q Site,,0",
+            "https://r.example.com,ruser,rpass,,R Site,,0",
+        ]);
+        assert_eq!(r.entries.len(), 2);
+        assert_eq!(r.entries[0].password(), "my\"pass");
+        assert_eq!(r.entries[1].title, "R Site");
+    }
+
+    #[test]
+    fn firefox_title_from_the_host() {
+        let r = run(&[
+            "url,username,password,httpRealm,formActionOrigin,guid,timeCreated",
+            "https://f.example.com/login,fuser,fpass,,https://f.example.com,,1",
+        ]);
+        assert_eq!(r.entries[0].title, "f.example.com");
+    }
+
+    #[test]
+    fn dashlane_keeps_otp_secret_and_secondary_usernames() {
+        let r = run(&[
+            "username,username2,username3,title,password,note,url,category,otpSecret",
+            "john,john@example.com,,D Site,dpass,dnote,https://d.example.com,Web,JBSWY3DPEHPK3PXP",
+        ]);
+        assert_eq!(r.entries[0].totp(), "JBSWY3DPEHPK3PXP");
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "john@example.com"));
+    }
+
+    #[test]
+    fn safari_with_otpauth() {
+        let r = run(&["Title,URL,Username,Password,Notes,OTPAuth", "S Site,https://s.example.com,suser,spass,snote,otpauth://totp/S?secret=JBSWY3DPEHPK3PXP"]);
+        assert_eq!(r.entries[0].title, "S Site");
+        assert!(r.entries[0].totp().contains("JBSWY3DPEHPK3PXP"));
+    }
+
+    #[test]
+    fn does_not_strip_a_genuine_leading_apostrophe() {
+        let r = run(&[
+            "name,url,username,password,note",
+            "C Site,https://c.example.com,cuser,'@home,",
+        ]);
+        assert_eq!(r.entries[0].password(), "'@home");
+    }
+
+    #[test]
+    fn safari_without_otpauth() {
+        let r = run(&[
+            "Title,URL,Username,Password,Notes",
+            "Old Safari,https://old.example.com,su,sp,sn",
+        ]);
+        assert_eq!(r.entries[0].title, "Old Safari");
+        assert_eq!(r.entries[0].username, "su");
+    }
+
+    #[test]
+    fn recovers_rows_after_an_unterminated_quote() {
+        let r = run(&[
+            "url,username,password,extra,name,grouping,fav",
+            "https://a.example.com,auser,\"oops,,A Site,,0",
+            "https://b.example.com,buser,bpass,,B Site,,0",
+        ]);
+        assert_eq!(r.entries.len(), 2);
+        assert_eq!(
+            r.entries
+                .iter()
+                .map(|e| e.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A Site", "B Site"]
+        );
+        assert_eq!(r.entries[1].password(), "bpass");
+    }
+
+    #[test]
+    fn firefox_keeps_its_timestamps() {
+        let r = run(&[
+            "url,username,password,httpRealm,formActionOrigin,guid,timeCreated,timeLastUsed,timePasswordChanged",
+            "https://f.example.com,fuser,fpass,,https://f.example.com,,1609459200000,1640995200000,1625097600000",
+        ]);
+        assert_eq!(r.entries[0].created_at, 1609459200000);
+        assert_eq!(r.entries[0].updated_at, 1640995200000);
+        assert_eq!(r.entries[0].password_updated_at, Some(1625097600000));
+    }
+}
