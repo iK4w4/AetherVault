@@ -2,125 +2,53 @@
 
 ## 2.0.1
 
-- **Cleaner interface.** The sidebar footer is remade with a clear
-  layout: Lock Vault, Hide to Tray, the credit line with Telegram
-  and GitHub buttons, and the support line, all aligned with room
-  to breathe. The same tidy credit rows appear on the lock screen
-  and in the narrow sidebar.
-- **Sharper icons and logo.** Every icon now draws with smooth
-  edges at any size, and the app mark is drawn fresh instead of
-  shrinking a picture, so it stays clean in light and dark themes
-  and at every zoom level.
-- **No more overlapping controls.** Settings dropdowns and several
-  other rows that touched or covered each other now keep a proper
-  gap, stack neatly in narrow windows, and long names shorten
-  instead of painting over their neighbours. Dialogs always fit
-  the window.
-- **Everything lined up.** Every screen now shares one spacing
-  and alignment system: edges, labels, icons and buttons line up
-  in clean columns, the support line sits on one line with the
-  credit row, and the lock screen card and credit bar sit
-  centred as one block at any window size. The logo tile is the
-  same deep navy in light and dark themes.
-- **Plain words everywhere.** Screens, errors, and messages now
-  say things simply — what happened and what to do — with no
-  technical jargon. Your passwords stay locked and encrypted on
-  this computer, and only you can open them.
+A cleaner, calmer interface — same vault, same security, everything lined up and written in plain words.
+
+- **Cleaner interface.** The sidebar footer is remade with a clear layout: Lock Vault, Hide to Tray, the credit line with Telegram and GitHub buttons, and the support line, all aligned with room to breathe. The same tidy credit rows appear on the lock screen and in the narrow sidebar.
+- **Sharper icons and logo.** Every icon now draws with smooth edges at any size, and the app mark is drawn fresh instead of shrinking a picture, so it stays clean in light and dark themes and at every zoom level.
+- **No more overlapping controls.** Settings dropdowns and several other rows that touched or covered each other now keep a proper gap, stack neatly in narrow windows, and long names shorten instead of painting over their neighbours. Dialogs always fit the window.
+- **Everything lined up.** Every screen now shares one spacing and alignment system: edges, labels, icons and buttons line up in clean columns, the support line sits on one line with the credit row, and the lock screen card and credit bar sit centred as one block at any window size. The logo tile is the same deep navy in light and dark themes.
+- **Plain words everywhere.** Screens, errors, and messages now say things simply — what happened and what to do — with no technical jargon. Your passwords stay locked and encrypted on this computer, and only you can open them.
 
 ## 2.0.0
 
-The whole app is now one native Rust program. There is no WebView, no
-HTML and no TypeScript left: the window, every screen and every
-neumorphic surface are painted by Rust code.
+The whole app is now one native Rust program. There is no WebView, no HTML and no TypeScript left: the window, every screen and every neumorphic surface are painted by Rust code.
 
-### Kept identical
+### What stayed the same
 
-- **Vault file.** Format v3, field for field. 2.0.0 reads and writes
-  exactly what 1.1.0 does; v2 vaults still open and are migrated to v3
-  the same way. The engine (`crypto`, `vault`, `errors`, `log`) is
-  the 1.1.0 engine; the one deliberate change is that locking now
-  also overwrites the strings in the session's parsed payload cache.
-- **Cryptography.** Argon2id with the parameters stored in the vault,
-  hostile parameters refused before deriving; XChaCha20-Poly1305 with a
-  fresh nonce on every write; the authenticated header, so a tampered
-  file reads as damaged, never as a wrong password; keys zeroized on
-  lock, and the session's cached payload strings overwritten with
-  them (copies made while unlocked are not guaranteed wiped);
-  nothing secret logged or written in plain text.
+- **Vault file.** Format v3, field for field. 2.0.0 reads and writes exactly what 1.1.0 does; v2 vaults still open and are migrated to v3 the same way. The engine (`crypto`, `vault`, `errors`, `log`) is the 1.1.0 engine; the one deliberate change is that locking now also overwrites the strings in the session's parsed payload cache.
+- **Cryptography.** Argon2id with the parameters stored in the vault, hostile parameters refused before deriving; XChaCha20-Poly1305 with a fresh nonce on every write; the authenticated header, so a tampered file reads as damaged, never as a wrong password; keys zeroized on lock, and the session's cached payload strings overwritten with them (copies made while unlocked are not guaranteed wiped); nothing secret logged or written in plain text.
 - **Recovery keys.** Keys made by 1.1.0 unlock 2.0.0 vaults.
 - **Backups.** `.aevbackup` v2 and v1 import; exports are v2, as before.
-- **Saving.** Atomic writes with `vault.dat.bak`, verified after every
-  write; if `vault.dat` is missing the backup copy opens.
-- **Locking.** Growing lockout after wrong passwords, auto-lock after
-  inactivity, manual lock, erase with the master password or recovery
-  key checked by the engine.
-- **Entries.** Logins, notes, cards, identities; custom fields (plain
-  or hidden), tags, favorites, notes, trash with restore, password
-  history with restore; search with the same accent folding and ranking.
-- **Two-factor codes.** TOTP with 6, 7 or 8 digits and Steam Guard
-  (including base64 secrets), with the live countdown ring.
-- **Generator.** Random characters and passphrases from the full
-  7,776-word EFF list, honest entropy for what was generated, the same
-  strength meter for typed passwords.
-- **Health audit.** Weak, reused, duplicate, insecure http, missing 2FA
-  (including passwordless sites), per-entry mute; same scoring.
-- **Clipboard.** Copied entry secrets clear after the time you
-  choose and are kept out of clipboard history and cloud clipboard.
-  The master password and recovery key copy without auto-clear and
-  stay out of cloud clipboard, so they can be pasted where needed;
-  clear them from Windows clipboard history (Win+V) when done.
-- **Imports.** Bitwarden (including password-protected exports),
-  1Password, Proton Pass, LastPass, KeePassXC, Chrome, Firefox, Safari,
-  Dashlane and generic CSV; nothing is dropped silently — anything that
-  has no field of its own lands in the entry's notes.
-- **Look.** Neumorphic surfaces, shadows, switches, sliders, dropdowns,
-  the custom right-click menu and title bar, no browser chrome, the same
-  screens, 17 palettes (Classic plus 16) in light and dark, zoom
-  from 80 to 150 %.
-- **Tray.** Hide to tray, lock and quit from the tray menu; closing the
-  window quits.
+- **Saving.** Atomic writes with `vault.dat.bak`, verified after every write; if `vault.dat` is missing the backup copy opens.
+- **Locking.** Growing lockout after wrong passwords, auto-lock after inactivity, manual lock, erase with the master password or recovery key checked by the engine.
+- **Entries.** Logins, notes, cards, identities; custom fields (plain or hidden), tags, favorites, notes, trash with restore, password history with restore; search with the same accent folding and ranking.
+- **Two-factor codes.** TOTP with 6, 7 or 8 digits and Steam Guard (including base64 secrets), with the live countdown ring.
+- **Generator.** Random characters and passphrases from the full 7,776-word EFF list, honest entropy for what was generated, the same strength meter for typed passwords.
+- **Health audit.** Weak, reused, duplicate, insecure http, missing 2FA (including passwordless sites), per-entry mute; same scoring.
+- **Clipboard.** Copied entry secrets clear after the time you choose and are kept out of clipboard history and cloud clipboard. The master password and recovery key copy without auto-clear and stay out of cloud clipboard, so they can be pasted where needed; clear them from Windows clipboard history (Win+V) when done.
+- **Imports.** Bitwarden (including password-protected exports), 1Password, Proton Pass, LastPass, KeePassXC, Chrome, Firefox, Safari, Dashlane and generic CSV; nothing is dropped silently — anything that has no field of its own lands in the entry's notes.
+- **Look.** Neumorphic surfaces, shadows, switches, sliders, dropdowns, the custom right-click menu and title bar, no browser chrome, the same screens, 17 palettes (Classic plus 16) in light and dark, zoom from 80 to 150 %.
+- **Tray.** Hide to tray, lock and quit from the tray menu; closing the window quits.
 - **Log.** Events only, in `aethervault.log` next to the exe.
 - **Zero network.** No telemetry, no update checks, no connections.
 
-### Improved
+### What got better
 
-- **Startup.** One native process, with no browser engine to load
-  before the window appears.
-- **Unlock and every key derivation** run off the interface thread, so
-  the window never freezes while Argon2 works.
-- **Typing and search** stay instant on large vaults: the list only
-  draws the rows on screen, and audit work runs in the background.
+- **Startup.** One native process, with no browser engine to load before the window appears.
+- **Unlock and every key derivation** run off the interface thread, so the window never freezes while Argon2 works.
+- **Typing and search** stay instant on large vaults: the list only draws the rows on screen, and audit work runs in the background.
 - **Memory.** One process instead of the app plus its browser engine.
 - **Sidebar** fits every section at the default window size.
 - **Card details** lay out cleanly at every width.
-- **Crash safety.** A fault on one screen is logged and that frame is
-  dropped; the open vault and any unsaved editor keep their state, and
-  the vault file stays exactly as last saved.
+- **Crash safety.** A fault on one screen is logged and that frame is dropped; the open vault and any unsaved editor keep their state, and the vault file stays exactly as last saved.
 
-### Changed on purpose
+### What changed on purpose
 
-- **Typing CONFIRM** is required for every destructive action: Delete
-  Forever, Empty Trash, Erase Local Vault and Reset local vault.
-- **Credit and support.** "v2.0.0 · Made by iK4w4" with Telegram and
-  GitHub buttons sits next to the version, and "Support: @AskKawaBot"
-  is always visible, the lock screen included.
-- **One control per job.** Imports use one format list with Choose
-  File… and Paste Text… instead of a pair of buttons per format; the
-  editor has one Generate button whose options only set parameters; the
-  empty list explains New Entry instead of repeating it.
-- **No long scrolling screens.** The health audit has Findings,
-  Duplicates and Muted tabs under a fixed score header; settings are
-  Security, Appearance and Backup & Import tabs; the entry editor has
-  Details and Tags, Fields & Notes tabs.
-- **Text and buttons have more depth.** Glyphs are drawn from smooth,
-  unhinted outlines with sub-pixel placement, so edges are no longer
-  stepped. Every piece of text and every icon casts a soft one-pixel
-  drop shadow toward the lower right, the same light direction as the
-  surfaces; muted text gets less so it stays crisp. Buttons add a tight
-  contact shadow that deepens on hover, and accent and danger buttons
-  cast a soft glow in their own colour. Pressed buttons stay flat.
-- **Narrow windows** fold the sidebar into an icon rail instead of a
-  slide-out drawer.
-- **Theme, palette and zoom** are stored per device in
-  `aethervault.prefs.json` next to the exe, so the lock screen opens in
-  your theme before the vault is unlocked.
+- **Typing CONFIRM** is required for every destructive action: Delete Forever, Empty Trash, Erase Local Vault and Reset local vault.
+- **Credit and support.** "v2.0.0 · Made by iK4w4" with Telegram and GitHub buttons sits next to the version, and "Support: @AskKawaBot" is always visible, the lock screen included.
+- **One control per job.** Imports use one format list with Choose File… and Paste Text… instead of a pair of buttons per format; the editor has one Generate button whose options only set parameters; the empty list explains New Entry instead of repeating it.
+- **No long scrolling screens.** The health audit has Findings, Duplicates and Muted tabs under a fixed score header; settings are Security, Appearance and Backup & Import tabs; the entry editor has Details and Tags, Fields & Notes tabs.
+- **Text and buttons have more depth.** Glyphs are drawn from smooth, unhinted outlines with sub-pixel placement, so edges are no longer stepped. Every piece of text and every icon casts a soft one-pixel drop shadow toward the lower right, the same light direction as the surfaces; muted text gets less so it stays crisp. Buttons add a tight contact shadow that deepens on hover, and accent and danger buttons cast a soft glow in their own colour. Pressed buttons stay flat.
+- **Narrow windows** fold the sidebar into an icon rail instead of a slide-out drawer.
+- **Theme, palette and zoom** are stored per device in `aethervault.prefs.json` next to the exe, so the lock screen opens in your theme before the vault is unlocked.
