@@ -24,8 +24,8 @@ the file against the fingerprint below before running it.
 
 Release 2.0.1:
 
-- Size: 11,317,248 bytes
-- SHA-256: `707fb20f8c2afaaac954e92ecccae11668e8b7c6e6919622624bcf5907b6b73e`
+- Size: 11,347,968 bytes
+- SHA-256: `e7754b40ba37f9dba06aeb32f6b0c4f21f8dbb22bde38424cf4b27c7a7dac6aa`
 
 Release 2.0.0:
 
