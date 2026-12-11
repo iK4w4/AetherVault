@@ -1,4 +1,4 @@
-//! AetherVault 2.0.0 — local-first, offline password manager.
+//! AetherVault 2.0.1 — local-first, offline password manager.
 //!
 //! * `crypto`, `vault`, `errors`, `log` — the vault engine, carried
 //!   over from 1.1.0 byte for byte (formats, crypto, tests).

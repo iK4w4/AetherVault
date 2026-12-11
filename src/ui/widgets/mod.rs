@@ -12,8 +12,8 @@ pub mod toggle;
 pub mod tooltip;
 
 use eframe::egui::{
-    self, Color32, FontId, Galley, Pos2, Rect, Response, RichText, Role, Stroke, StrokeKind, Ui,
-    WidgetInfo,
+    self, Align, Color32, FontId, Galley, Pos2, Rect, Response, RichText, Role, Sense, Stroke,
+    StrokeKind, Ui, WidgetInfo,
 };
 use std::sync::Arc;
 
@@ -59,9 +59,75 @@ pub fn text_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) {
         .galley(pos, g, color);
 }
 
-/// A label that fits on one line, truncated with "…" when too wide.
+/// One line of inline text: allocates exactly its measured size
+/// (clipped to the width actually available, truncating with "…"
+/// past that) and never more.
+///
+/// This must not go through `egui::Label::truncate()`: a Label
+/// lays out against `ui.available_width()` and inherits the
+/// parent layout's justify flag, so in a justified or wrapping
+/// row it claims the whole remaining width and the next item in
+/// the row (the "@AskKawaBot" link after "Support:") is pushed
+/// onto a second, indented line. Measuring the galley first and
+/// allocating that exact size makes inline text safe in any row:
+/// horizontal, right-to-left, justified or wrapping.
+fn inline_text(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> egui::Response {
+    let avail = ui.available_width();
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = if avail.is_finite() {
+        avail.max(0.0)
+    } else {
+        f32::INFINITY
+    };
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.halign = Align::LEFT;
+    job.justify = false;
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    let g = ui.painter().layout_job(job);
+    let sense = if ui.memory(|mem| mem.options.screen_reader) {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut resp) = ui.allocate_exact_size(g.size(), sense);
+    resp.set_intrinsic_size(g.intrinsic_size());
+    name_widget(&resp, Role::Label, ui.is_enabled(), text);
+    if ui.is_rect_visible(rect) {
+        // The rect is the galley's size, except when a justified
+        // parent stretches it; then align inside it the way the
+        // parent aligns its children. Vertically the galley is
+        // centred on the rect, so its centre is the row's centre.
+        let x = match ui.layout().horizontal_align() {
+            Align::Min => rect.left(),
+            Align::Center => rect.center().x - g.size().x / 2.0,
+            Align::Max => rect.right() - g.size().x,
+        };
+        let pos = Pos2::new(x, rect.center().y - g.size().y / 2.0);
+        ui.painter()
+            .with_clip_rect(rect.intersect(ui.clip_rect()))
+            .galley(pos, g.clone(), color);
+    }
+    if g.elided {
+        resp = resp.on_hover_text(text.to_string());
+    }
+    resp
+}
+
+/// A single label that truncates with "…" when it is wider than
+/// the space it is given (entry titles, meta lines). Same exact
+/// measured allocation as `text`; the name marks the call sites
+/// where truncation is the expected behaviour, not a fallback.
 pub fn truncated(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> egui::Response {
-    ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).truncate())
+    inline_text(ui, text, font, color)
 }
 
 /// A wrapping paragraph.
@@ -76,13 +142,110 @@ pub fn para(ui: &mut Ui, text: &str, size: f32, color: Color32) -> egui::Respons
     )
 }
 
+/// One line of text, safe inline in a horizontal row: it takes
+/// exactly its measured width, so the next item sits right after
+/// it on the same line. Only when the text is wider than the
+/// space left does it truncate with "…" instead of painting over
+/// the neighbouring control.
 pub fn text(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> egui::Response {
-    ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).extend())
+    inline_text(ui, text, font, color)
+}
+
+/// Wrap prose to `max_width` at word boundaries.
+pub fn wrap_galley(
+    ui: &Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<Galley> {
+    wrap_galley_impl(ui, text, font, color, max_width, false)
+}
+
+/// Wrap an unspaced value (password, URL, recovery key) to
+/// `max_width`, breaking inside it so the galley can never be
+/// wider than the box it was measured for. Prose must use
+/// `wrap_galley`: break-anywhere split ordinary words across
+/// lines ("at ri/sk") in the health check.
+pub fn wrap_galley_anywhere(
+    ui: &Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<Galley> {
+    wrap_galley_impl(ui, text, font, color, max_width, true)
+}
+
+fn wrap_galley_impl(
+    ui: &Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    break_anywhere: bool,
+) -> Arc<Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width.max(1.0);
+    job.wrap.break_anywhere = break_anywhere;
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    ui.painter().layout_job(job)
+}
+
+/// Two equal columns with a real gutter, stacking vertically
+/// when the row is narrower than `stack_below`. `add` is called
+/// once per column (0, then 1).
+///
+/// Never use `ui.columns` here: egui takes the column gutter
+/// from `style.spacing.item_spacing.x`, which this app sets to
+/// 0 (every gap is an explicit `add_space`), so `ui.columns`
+/// produced columns that touched edge-to-edge — the Settings
+/// dropdowns painted as one overlapping pair.
+pub fn two_columns(ui: &mut Ui, gap: f32, stack_below: f32, mut add: impl FnMut(&mut Ui, usize)) {
+    let width = ui.available_width();
+    if width < stack_below {
+        add(ui, 0);
+        ui.add_space(gap);
+        add(ui, 1);
+        return;
+    }
+    let top_left = ui.cursor().min;
+    let avail_h = ui.available_height().max(64.0);
+    let col_w = (width - gap) / 2.0;
+    let mut heights = [0.0f32; 2];
+    for (i, x) in [top_left.x, top_left.x + col_w + gap]
+        .into_iter()
+        .enumerate()
+    {
+        let rect = Rect::from_min_size(Pos2::new(x, top_left.y), egui::vec2(col_w, avail_h));
+        let mut col = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        col.set_width(col_w);
+        add(&mut col, i);
+        heights[i] = col.min_rect().height();
+    }
+    ui.allocate_exact_size(
+        egui::vec2(width, heights[0].max(heights[1])),
+        egui::Sense::hover(),
+    );
 }
 
 /// 1 px divider line across the available width.
 pub fn divider(ui: &mut Ui, color: Color32) {
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(0.0), 1.0),
+        egui::Sense::hover(),
+    );
     ui.painter().rect_filled(rect, 0.0, color);
 }

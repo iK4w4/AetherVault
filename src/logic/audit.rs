@@ -48,8 +48,8 @@ impl IssueKind {
         match self {
             IssueKind::Weak => "Weak Passwords",
             IssueKind::Reused => "Reused Passwords",
-            IssueKind::NoTwoFactor => "Passwords Without 2FA",
-            IssueKind::InsecureUrl => "Passwords on Insecure URLs",
+            IssueKind::NoTwoFactor => "Logins Without 2FA",
+            IssueKind::InsecureUrl => "Logins on Unsafe Websites",
         }
     }
 }
@@ -253,7 +253,7 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
                 .map(|(_, g)| g.title.as_str())
                 .collect();
             let mut desc = format!(
-                "Shared with {}",
+                "Same password as {}",
                 others
                     .iter()
                     .take(2)
@@ -264,7 +264,7 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
             if others.len() > 2 {
                 desc.push_str(&format!(" +{} more", others.len() - 2));
             }
-            desc.push_str(". Give each account its own password.");
+            desc.push_str(". If one site leaks it, the others are at risk, so give each account its own password.");
             c.push(
                 e,
                 IssueKind::Reused,
@@ -284,8 +284,8 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
                 Severity::High,
                 "Weak Password",
                 format!(
-                    "About {} bits against a guessing attack. {}",
-                    strength.entropy_bits, strength.feedback
+                    "This password would be too easy to guess. {}",
+                    strength.feedback
                 ),
             );
         }
@@ -297,8 +297,8 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
                 e,
                 IssueKind::InsecureUrl,
                 Severity::Medium,
-                "Insecure Website Address",
-                "This login uses plain http://, which sends the sign-in page unencrypted. Switch it to https:// if the site supports it.".to_string(),
+                "Unsafe Website Address",
+                "This address starts with http:// instead of https://, so the connection isn't private. If the site offers https://, update the address here.".to_string(),
             );
         }
         if let Some(domain) = normalize_domain(&e.url) {
@@ -307,8 +307,8 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
                     e,
                     IssueKind::NoTwoFactor,
                     Severity::Medium,
-                    "Two-Factor Authentication Not Set Up",
-                    format!("{domain} supports authenticator-app codes, but this entry has none stored. Turn on 2FA at the site, then save the secret here."),
+                    "2FA Not Turned On",
+                    format!("{domain} offers 2FA sign-in codes, but you haven't saved a setup key here. Turn on 2FA on the site, then add the setup key to this entry."),
                 );
             }
         }

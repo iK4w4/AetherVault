@@ -71,12 +71,12 @@ pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("The Bitwarden export is empty.".into());
+        return Err("That Bitwarden export is empty. Export it again and pick the new file.".into());
     }
     if trimmed.starts_with('{') {
         let data: Value = serde_json::from_str(trimmed).map_err(|_| {
             ImportError::from(
-                "Invalid JSON syntax in Bitwarden export. Check that the full file was pasted.",
+                "That doesn't look like a complete Bitwarden export. Make sure you picked or pasted the whole file.",
             )
         })?;
         return import_json(&data);
@@ -107,7 +107,7 @@ fn import_json(data: &Value) -> Imported {
         .unwrap_or_default();
     for item in &items {
         if !item.is_object() {
-            skipped.push("Skipped an unreadable item in the export.".to_string());
+            skipped.push("Skipped one item that couldn't be read.".to_string());
             continue;
         }
         let name = |fallback: &str| or_default(item.get("name"), fallback);
@@ -291,7 +291,7 @@ fn import_json(data: &Value) -> Imported {
                 .is_some_and(|a| !a.is_empty())
             {
                 skipped.push(format!(
-                    "\"{}\" — its passkey was not imported; passkeys cannot be carried over. The login itself was imported.",
+                    "\"{}\" was imported, but its passkey couldn't come with it. Passkeys can't be moved between apps, so set up a new one on the site if you need it.",
                     name("Untitled item")
                 ));
             }
@@ -319,11 +319,11 @@ fn import_json(data: &Value) -> Imported {
 fn import_csv(raw: &str) -> Imported {
     let rows = parse_rows(raw, true);
     if rows.len() < 2 {
-        return Err("Unrecognized Bitwarden export format.".into());
+        return Err("AetherVault doesn't recognize that file as a Bitwarden export. Check the format you picked above matches the file.".into());
     }
     let cols = Columns::new(&rows[0]);
     if !cols.has("name") && !cols.has("login_username") && !cols.has("login_password") {
-        return Err("CSV headers do not match a Bitwarden export.".into());
+        return Err("That CSV file doesn't look like a Bitwarden export. Check the format you picked above matches the file.".into());
     }
     let now = now_ms();
     let mut entries = Vec::new();

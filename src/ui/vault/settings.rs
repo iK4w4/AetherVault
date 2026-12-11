@@ -20,6 +20,10 @@ use crate::ui::dialogs::{self, CredentialOutcome, CredentialSpec, CredentialStat
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
 use crate::ui::jobs::Job;
+use crate::ui::layout::{
+    space, BTN_H, BTN_H_S, CARD_PAD, FIELD_H, ICON, ICON_S, RADIUS_CARD, RADIUS_CTRL, SELECT_H,
+    TEXT_ROW_H,
+};
 use crate::ui::neu::{self, Depth};
 use crate::ui::prefs::Prefs;
 use crate::ui::style::Theme;
@@ -31,6 +35,13 @@ use crate::ui::widgets::select::select;
 use crate::ui::widgets::slider::slider;
 use crate::ui::widgets::toggle::checkbox;
 use crate::ui::wipe;
+
+/// Inline text in a horizontal row: allocate only its measured
+/// width, so it never claims the row or pushes the trailing
+/// control off the shared right edge.
+fn inline_text(ui: &mut Ui, text: &str, font: egui::FontId, color: egui::Color32) {
+    crate::ui::widgets::text(ui, text, font, color);
+}
 
 const AUTO_LOCK: [(u32, &str); 5] = [
     (1, "1 minute"),
@@ -175,30 +186,45 @@ impl SettingsState {
     }
 }
 
-fn row(ui: &mut Ui, th: &Theme, icon: Icon, title: &str, body: &str, add: impl FnOnce(&mut Ui)) {
+/// `btn_w` is the trailing button's width, reserved up front so
+/// the title/body column can never run underneath it (the old
+/// fixed 250 reserve both wasted space and, via the 160 floor,
+/// let long titles paint over the button on narrow windows).
+fn row(
+    ui: &mut Ui,
+    th: &Theme,
+    icon: Icon,
+    title: &str,
+    body: &str,
+    btn_w: f32,
+    add: impl FnOnce(&mut Ui),
+) {
+    // Every settings row shares this geometry: M inset, BTN_H
+    // icon tile, M gap, text column, M gap, control column whose
+    // right edge is the row's inner right edge.
     let w = ui.available_width();
     let bg = ui.painter().add(egui::Shape::Noop);
     let r = egui::Frame::NONE
-        .inner_margin(egui::Margin::symmetric(18, 16))
+        .inner_margin(egui::Margin::symmetric(space::M as i8, space::M as i8))
         .show(ui, |ui| {
-            ui.set_width(w - 36.0);
+            ui.set_width(w - 2.0 * space::M);
             ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                neu::surface(ui.painter(), th, ir, 13.0, Depth::RaisedXs, th.bg);
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(BTN_H), Sense::hover());
+                neu::surface(ui.painter(), th, ir, RADIUS_CTRL, Depth::RaisedXs, th.bg);
                 icons::paint(
                     ui.painter(),
-                    Rect::from_center_size(ir.center(), Vec2::splat(18.0)),
+                    Rect::from_center_size(ir.center(), Vec2::splat(ICON)),
                     icon,
                     th.accent,
                     false,
                     th.bg,
                 );
-                ui.add_space(14.0);
-                let text_w = (w - 36.0 - 54.0 - 250.0).max(160.0);
+                ui.add_space(space::M);
+                let text_w = (w - 2.0 * space::M - BTN_H - space::M - btn_w - space::M).max(120.0);
                 ui.vertical(|ui| {
                     ui.set_width(text_w);
                     crate::ui::widgets::text(ui, title, sans(14.0, Weight::SemiBold), th.text);
-                    ui.add_space(2.0);
+                    ui.add_space(space::XXS);
                     crate::ui::widgets::para(ui, body, 12.0, th.muted);
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
@@ -206,9 +232,9 @@ fn row(ui: &mut Ui, th: &Theme, icon: Icon, title: &str, body: &str, add: impl F
         });
     ui.painter().set(
         bg,
-        neu::surface_shape(th, r.response.rect, 18.0, Depth::InsetSm, th.bg),
+        neu::surface_shape(th, r.response.rect, RADIUS_CARD, Depth::InsetSm, th.bg),
     );
-    ui.add_space(14.0);
+    ui.add_space(space::S);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -229,8 +255,8 @@ pub fn show(
     }
     let full = ui.available_width();
     let w = full.min(800.0);
-    let rest_h = ui.available_height() - 4.0 - 50.0 - 22.0;
-    ui.add_space(4.0);
+    let rest_h = (ui.available_height() - space::XXS - FIELD_H - space::L).max(80.0);
+    ui.add_space(space::XXS);
     let top = ui.cursor().min;
     let column = Rect::from_min_size(
         Pos2::new(ui.max_rect().left() + (full - w) / 2.0, top.y),
@@ -257,7 +283,7 @@ pub fn show(
             Id::unique("settings-tabs"),
             &segs,
             prefs.settings_tab as usize,
-            50.0,
+            FIELD_H,
             true,
         ) {
             if i as u8 != prefs.settings_tab {
@@ -266,18 +292,21 @@ pub fn show(
                 st.import_error.clear();
             }
         }
-        ui.add_space(22.0);
+        ui.add_space(space::L);
         let bg = ui.painter().add(egui::Shape::Noop);
         let card = egui::Frame::NONE
-            .inner_margin(egui::Margin::same(28))
+            .inner_margin(egui::Margin::same(CARD_PAD as i8))
             .show(ui, |ui| {
-                ui.set_width(w - 56.0);
+                ui.set_width(w - 2.0 * CARD_PAD);
                 ScrollArea::vertical()
                     .id_salt(("settings-body", prefs.settings_tab))
-                    .max_height(rest_h - 56.0 - 8.0)
+                    .max_height((rest_h - 2.0 * CARD_PAD - space::XS).max(40.0))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.set_width(w - 56.0 - 10.0);
+                        // Reserve the scrollbar column so section
+                        // headers and control right edges keep one
+                        // column whether it shows or not.
+                        ui.set_width(w - 2.0 * CARD_PAD - space::S);
                         let a = match prefs.settings_tab {
                             0 => security(ui, th, st, settings),
                             1 => appearance(ui, th, prefs),
@@ -290,7 +319,7 @@ pub fn show(
             });
         ui.painter().set(
             bg,
-            neu::surface_shape(th, card.response.rect, 22.0, Depth::Raised, th.bg),
+            neu::surface_shape(th, card.response.rect, RADIUS_CARD, Depth::Raised, th.bg),
         );
     });
     if let Some(a) = dialogs_layer(&ctx, th, st, svc, via_recovery, entries) {
@@ -300,10 +329,12 @@ pub fn show(
 }
 
 fn header(ui: &mut Ui, th: &Theme, title: &str, subtitle: &str) {
+    // Same left edge as every section below it; the subtitle
+    // wraps inside the column instead of truncating.
     crate::ui::widgets::text(ui, title, sans(18.0, Weight::SemiBold), th.text);
-    ui.add_space(2.0);
-    crate::ui::widgets::text(ui, subtitle, sans(12.0, Weight::Regular), th.muted);
-    ui.add_space(20.0);
+    ui.add_space(space::XXS);
+    crate::ui::widgets::para(ui, subtitle, 12.0, th.muted);
+    ui.add_space(space::L);
 }
 
 fn security(
@@ -324,10 +355,11 @@ fn security(
         th,
         Icon::KeyRound,
         "Master Password",
-        "Re-wraps the vault key with a password of your choice; your entries are not re-encrypted.",
+        "Change the password you use to unlock your vault. Your saved entries stay as they are.",
+        96.0,
         |ui| {
             if Button::new("Change…")
-                .size(38.0, 18.0, 14.0)
+                .size(BTN_H_S, space::M, RADIUS_CTRL)
                 .show(ui, th)
                 .clicked()
             {
@@ -340,10 +372,11 @@ fn security(
         th,
         Icon::ShieldCheck,
         "Emergency Recovery Key",
-        "Rotates and replaces your previous recovery key immediately.",
+        "Make a new recovery key. Your old key stops working right away.",
+        126.0,
         |ui| {
             if Button::new("Regenerate…")
-                .size(38.0, 18.0, 14.0)
+                .size(BTN_H_S, space::M, RADIUS_CTRL)
                 .show(ui, th)
                 .clicked()
             {
@@ -351,36 +384,39 @@ fn security(
             }
         },
     );
-    ui.columns(2, |cols| {
-        field::label(&mut cols[0], th, "Auto-Lock After Inactivity");
-        let sel = AUTO_LOCK
-            .iter()
-            .position(|(v, _)| *v == settings.auto_lock_minutes)
-            .unwrap_or(1);
-        let labels: Vec<&str> = AUTO_LOCK.iter().map(|(_, l)| *l).collect();
-        if let Some(i) = select(&mut cols[0], th, Id::unique("autolock"), &labels, sel) {
-            action = Some(SettingsAction::AutoLock(AUTO_LOCK[i].0));
-        }
-        field::label(&mut cols[1], th, "Clear Clipboard After Copy");
-        let sel = CLIPBOARD
-            .iter()
-            .position(|(v, _)| *v == settings.clipboard_clear_seconds)
-            .unwrap_or(1);
-        let labels: Vec<&str> = CLIPBOARD.iter().map(|(_, l)| *l).collect();
-        if let Some(i) = select(&mut cols[1], th, Id::unique("clipboard"), &labels, sel) {
-            action = Some(SettingsAction::ClipboardSeconds(CLIPBOARD[i].0));
+    crate::ui::widgets::two_columns(ui, space::M, 500.0, |col, i| {
+        if i == 0 {
+            field::label(col, th, "Auto-Lock When Idle");
+            let sel = AUTO_LOCK
+                .iter()
+                .position(|(v, _)| *v == settings.auto_lock_minutes)
+                .unwrap_or(1);
+            let labels: Vec<&str> = AUTO_LOCK.iter().map(|(_, l)| *l).collect();
+            if let Some(i) = select(col, th, Id::unique("autolock"), &labels, sel) {
+                action = Some(SettingsAction::AutoLock(AUTO_LOCK[i].0));
+            }
+        } else {
+            field::label(col, th, "Clear Clipboard After Copying");
+            let sel = CLIPBOARD
+                .iter()
+                .position(|(v, _)| *v == settings.clipboard_clear_seconds)
+                .unwrap_or(1);
+            let labels: Vec<&str> = CLIPBOARD.iter().map(|(_, l)| *l).collect();
+            if let Some(i) = select(col, th, Id::unique("clipboard"), &labels, sel) {
+                action = Some(SettingsAction::ClipboardSeconds(CLIPBOARD[i].0));
+            }
         }
     });
-    ui.add_space(22.0);
+    ui.add_space(space::XL);
     crate::ui::widgets::text(
         ui,
-        "Unlock Strength (Argon2id)",
+        "Unlock Protection (Advanced)",
         sans(12.0, Weight::Medium),
         th.muted,
     );
-    ui.add_space(6.0);
+    ui.add_space(space::XS);
     let info = st.slot_info.as_ref().map_or_else(
-        || "Reading key settings…".to_string(),
+        || "Checking…".to_string(),
         |s| {
             let mut t = format!("Master password: {}", s.password_slot);
             if let Some(r) = &s.recovery_slot {
@@ -396,12 +432,7 @@ fn security(
 
 fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsAction> {
     let mut action = None;
-    header(
-        ui,
-        th,
-        "Appearance",
-        "Tactile surface theme and interface scale",
-    );
+    header(ui, th, "Appearance", "Colors, light or dark, and text size");
     if let Some(i) = segmented(
         ui,
         th,
@@ -417,25 +448,25 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
             },
         ],
         usize::from(prefs.dark),
-        48.0,
+        FIELD_H,
         true,
     ) {
         if (i == 1) != prefs.dark {
             action = Some(SettingsAction::ToggleTheme(i == 1));
         }
     }
-    ui.add_space(26.0);
+    ui.add_space(space::XL);
     // Zoom: steppers, slider, reset; the value commits on release.
     let id = Id::unique("zoom-draft");
     let committed = (prefs.zoom * 100.0).round() as i32;
     let mut draft = ui.data(|d| d.get_temp::<i32>(id)).unwrap_or(committed);
     ui.horizontal(|ui| {
-        crate::ui::widgets::text(ui, "Interface Zoom", sans(14.0, Weight::Medium), th.text);
+        inline_text(ui, "Interface Zoom", sans(14.0, Weight::Medium), th.text);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if draft != 100
                 && Button::new("Reset")
                     .kind(Kind::Link)
-                    .size(22.0, 4.0, 6.0)
+                    .size(TEXT_ROW_H, space::XXS, space::XS)
                     .font(sans(12.0, Weight::SemiBold))
                     .show(ui, th)
                     .clicked()
@@ -443,8 +474,8 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
                 draft = 100;
                 action = Some(SettingsAction::Zoom(1.0));
             }
-            ui.add_space(10.0);
-            crate::ui::widgets::text(
+            ui.add_space(space::XS);
+            inline_text(
                 ui,
                 &format!("{draft}%"),
                 mono(14.0, Weight::SemiBold),
@@ -452,12 +483,12 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
             );
         });
     });
-    ui.add_space(12.0);
+    ui.add_space(space::S);
     ui.horizontal(|ui| {
         let lo = (ZOOM_MIN * 100.0) as i32;
         let hi = (ZOOM_MAX * 100.0) as i32;
-        if Button::icon_only(Icon::Minus, 36.0)
-            .icon_size(14.0)
+        if Button::icon_only(Icon::Minus, BTN_H_S)
+            .icon_size(ICON_S)
             .tooltip("Zoom out 5%")
             .show(ui, th)
             .clicked()
@@ -465,10 +496,11 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
             draft = (draft - 5).clamp(lo, hi);
             action = Some(SettingsAction::Zoom(f64::from(draft) / 100.0));
         }
-        ui.add_space(14.0);
+        ui.add_space(space::S);
         ui.vertical(|ui| {
-            ui.set_width(ui.available_width() - 50.0);
-            ui.add_space(4.0);
+            ui.set_width(ui.available_width() - BTN_H_S - space::S);
+            // Centre the 28pt slider track on the stepper row.
+            ui.add_space(space::XXS);
             let out = slider(ui, th, Id::unique("zoom-slider"), &mut draft, lo, hi);
             if out.released {
                 action = Some(SettingsAction::Zoom(f64::from(draft) / 100.0));
@@ -510,12 +542,12 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
                         action = Some(SettingsAction::Zoom(f64::from(t) / 100.0));
                     }
                 }
-                ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(w, TEXT_ROW_H), Sense::hover());
             });
         });
-        ui.add_space(14.0);
-        if Button::icon_only(Icon::Plus, 36.0)
-            .icon_size(14.0)
+        ui.add_space(space::S);
+        if Button::icon_only(Icon::Plus, BTN_H_S)
+            .icon_size(ICON_S)
             .tooltip("Zoom in 5%")
             .show(ui, th)
             .clicked()
@@ -529,29 +561,40 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
     } else if draft != committed {
         ui.data_mut(|d| d.insert_temp(id, draft));
     }
-    ui.add_space(26.0);
-    crate::ui::widgets::text(ui, "Color Palette", sans(14.0, Weight::Medium), th.text);
-    ui.add_space(2.0);
-    crate::ui::widgets::para(ui, "Seventeen palettes: Classic, plus sixteen color stacks. Every surface, shadow and accent is derived from the stack, in both light and dark.", 12.0, th.muted);
-    ui.add_space(14.0);
+    ui.add_space(space::XL);
+    crate::ui::widgets::text(ui, "Color Theme", sans(14.0, Weight::Medium), th.text);
+    ui.add_space(space::XXS);
+    crate::ui::widgets::para(
+        ui,
+        "Pick a color theme. It applies to the whole app, in both light and dark mode.",
+        12.0,
+        th.muted,
+    );
+    ui.add_space(space::S);
     let cards: Vec<(&str, &str, Vec<&str>)> =
         std::iter::once((CLASSIC_ID, "Classic", CLASSIC_SWATCH.to_vec()))
             .chain(PALETTES.iter().map(|p| (p.id, p.name, p.slots.to_vec())))
             .collect();
     let cols = 4;
-    let gap = 12.0;
+    let gap = space::S;
     let cw = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
     for chunk in cards.chunks(cols) {
         ui.horizontal(|ui| {
-            for (id, name, swatch) in chunk {
+            for (n, (id, name, swatch)) in chunk.iter().enumerate() {
+                if n > 0 {
+                    ui.add_space(gap);
+                }
                 let selected = prefs.palette == *id;
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 70.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(
+                    Vec2::new(cw, space::S + TEXT_ROW_H + space::XS + TEXT_ROW_H),
+                    Sense::click(),
+                );
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 neu::surface(
                     ui.painter(),
                     th,
                     r,
-                    16.0,
+                    RADIUS_CTRL,
                     if selected {
                         Depth::InsetSm
                     } else {
@@ -560,8 +603,8 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
                     th.bg,
                 );
                 let bar = Rect::from_min_max(
-                    r.min + Vec2::new(10.0, 10.0),
-                    Pos2::new(r.right() - 10.0, r.top() + 34.0),
+                    r.min + Vec2::new(space::S, space::S),
+                    Pos2::new(r.right() - space::S, r.top() + space::S + TEXT_ROW_H),
                 );
                 let seg = bar.width() / swatch.len() as f32;
                 let mut mesh = egui::epaint::Mesh::default();
@@ -589,8 +632,11 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
                 crate::ui::widgets::text_in(
                     ui,
                     Rect::from_min_max(
-                        Pos2::new(r.left() + 12.0, r.top() + 40.0),
-                        Pos2::new(r.right() - 10.0, r.bottom() - 6.0),
+                        Pos2::new(
+                            r.left() + space::S,
+                            r.top() + space::S + TEXT_ROW_H + space::XS,
+                        ),
+                        Pos2::new(r.right() - space::S, r.bottom() - space::XXS),
                     ),
                     name,
                     sans(12.0, Weight::SemiBold),
@@ -599,25 +645,24 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
                 if selected {
                     ui.painter().rect_stroke(
                         r.shrink(1.0),
-                        15.0,
+                        RADIUS_CTRL - 1.0,
                         egui::Stroke::new(2.0, th.accent),
                         egui::StrokeKind::Inside,
                     );
                 }
                 if resp.has_focus() {
-                    crate::ui::widgets::focus_ring(ui, th, r, 16.0);
+                    crate::ui::widgets::focus_ring(ui, th, r, RADIUS_CTRL);
                 }
                 crate::ui::widgets::name_toggle(
                     &resp,
                     egui::Role::RadioButton,
                     true,
                     selected,
-                    &format!("{name} palette"),
+                    &format!("{name} theme"),
                 );
                 if resp.clicked() && !selected {
                     action = Some(SettingsAction::Palette(id.to_string()));
                 }
-                ui.add_space(gap);
             }
         });
         ui.add_space(gap);
@@ -635,22 +680,23 @@ fn backup(
         ui,
         th,
         "Backup & Import",
-        "Encrypted offline backups, imports and exports",
+        "Save a backup, bring entries in, or take them out",
     );
     let last = settings.last_backup_at.map_or_else(
-        || "No backup exported from this vault yet.".to_string(),
+        || "You haven't saved a backup yet.".to_string(),
         |t| format!("Last backup: {}", crate::platform::time::short_date(t)),
     );
     row(
         ui,
         th,
         Icon::Download,
-        "Export Encrypted Backup (.aevbackup)",
+        "Save an Encrypted Backup (.aevbackup)",
         &last,
+        96.0,
         |ui| {
             if Button::new("Export…")
                 .primary()
-                .size(38.0, 18.0, 14.0)
+                .size(BTN_H_S, space::M, RADIUS_CTRL)
                 .show(ui, th)
                 .clicked()
             {
@@ -662,11 +708,12 @@ fn backup(
         ui,
         th,
         Icon::Upload,
-        "Restore Encrypted Backup",
-        "Decrypts and merges entries from a previous .aevbackup file.",
+        "Restore From a Backup",
+        "Bring back entries from a backup file you saved earlier. They'll be added to this vault.",
+        126.0,
         |ui| {
             if Button::new("Choose File…")
-                .size(38.0, 18.0, 14.0)
+                .size(BTN_H_S, space::M, RADIUS_CTRL)
                 .show(ui, th)
                 .clicked()
             {
@@ -678,52 +725,96 @@ fn backup(
     let w = ui.available_width();
     let bg = ui.painter().add(egui::Shape::Noop);
     let r = egui::Frame::NONE
-        .inner_margin(egui::Margin::symmetric(18, 16))
+        .inner_margin(egui::Margin::symmetric(space::M as i8, space::M as i8))
         .show(ui, |ui| {
-            ui.set_width(w - 36.0);
-            crate::ui::widgets::text(ui, "Import Entries", sans(14.0, Weight::SemiBold), th.text);
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let labels: Vec<&str> = Source::ALL.iter().map(|s| s.label()).collect();
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width() - 270.0);
-                    if let Some(i) = select(ui, th, Id::unique("import-source"), &labels, st.source)
+            ui.set_width(w - 2.0 * space::M);
+            crate::ui::widgets::text(
+                ui,
+                "Import From Another App",
+                sans(14.0, Weight::SemiBold),
+                th.text,
+            );
+            ui.add_space(space::S);
+            let labels: Vec<&str> = Source::ALL.iter().map(|s| s.label()).collect();
+            // Buttons need ~270pt; below that the picker would be
+            // squeezed to a sliver, so stack: picker full width,
+            // then the two buttons sharing a row.
+            if ui.available_width() < 560.0 {
+                if let Some(i) = select(ui, th, Id::unique("import-source"), &labels, st.source) {
+                    st.source = i;
+                    st.import_error.clear();
+                }
+                ui.add_space(space::S);
+                ui.horizontal(|ui| {
+                    let bw = (ui.available_width() - space::XS) / 2.0;
+                    if Button::new("Choose File…")
+                        .icon(Icon::FileUp)
+                        .width(bw)
+                        .size(BTN_H, 0.0, RADIUS_CTRL)
+                        .show(ui, th)
+                        .clicked()
                     {
-                        st.source = i;
+                        pick_import(st);
+                    }
+                    ui.add_space(space::XS);
+                    if Button::new("Paste Text…")
+                        .icon(Icon::ClipboardPaste)
+                        .width(bw)
+                        .size(BTN_H, 0.0, RADIUS_CTRL)
+                        .show(ui, th)
+                        .clicked()
+                    {
+                        st.paste = Some(String::new());
                         st.import_error.clear();
                     }
                 });
-                ui.add_space(14.0);
-                if Button::new("Choose File…")
-                    .icon(Icon::FileUp)
-                    .size(42.0, 14.0, 14.0)
-                    .show(ui, th)
-                    .clicked()
-                {
-                    pick_import(st);
-                }
-                ui.add_space(10.0);
-                if Button::new("Paste Text…")
-                    .icon(Icon::ClipboardPaste)
-                    .size(42.0, 14.0, 14.0)
-                    .show(ui, th)
-                    .clicked()
-                {
-                    st.paste = Some(String::new());
-                    st.import_error.clear();
-                }
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    // Select + two fixed-width buttons share
+                    // SELECT_H top/bottom edges and the right edge.
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width() - 2.0 * 136.0 - 2.0 * space::S);
+                        if let Some(i) =
+                            select(ui, th, Id::unique("import-source"), &labels, st.source)
+                        {
+                            st.source = i;
+                            st.import_error.clear();
+                        }
+                    });
+                    ui.add_space(space::S);
+                    if Button::new("Choose File…")
+                        .icon(Icon::FileUp)
+                        .width(136.0)
+                        .size(SELECT_H, 0.0, RADIUS_CTRL)
+                        .show(ui, th)
+                        .clicked()
+                    {
+                        pick_import(st);
+                    }
+                    ui.add_space(space::S);
+                    if Button::new("Paste Text…")
+                        .icon(Icon::ClipboardPaste)
+                        .width(136.0)
+                        .size(SELECT_H, 0.0, RADIUS_CTRL)
+                        .show(ui, th)
+                        .clicked()
+                    {
+                        st.paste = Some(String::new());
+                        st.import_error.clear();
+                    }
+                });
+            }
             if !st.import_error.is_empty() {
                 field::message(ui, th.danger, &st.import_error);
             }
         });
     ui.painter().set(
         bg,
-        neu::surface_shape(th, r.response.rect, 18.0, Depth::InsetSm, th.bg),
+        neu::surface_shape(th, r.response.rect, RADIUS_CARD, Depth::InsetSm, th.bg),
     );
-    ui.add_space(14.0);
-    row(ui, th, Icon::FileText, "Export Unencrypted CSV", "A plain-text CSV of every entry in the common import layout — readable by anyone who gets the file. Delete it once you're done. Only the first tag is kept; card PINs and password history are not.", |ui| {
-        if Button::new("Export CSV…").size(38.0, 18.0, 14.0).show(ui, th).clicked() {
+    ui.add_space(space::S);
+    row(ui, th, Icon::FileText, "Export as Plain CSV (Not Protected)", "Saves every entry to a CSV file that anyone can read, with no password on it. Only use it to move to another app, then delete the file. Card PINs and old passwords aren't included, and only the first tag on each entry is kept.", 116.0, |ui| {
+        if Button::new("Export CSV…").size(BTN_H_S, space::M, RADIUS_CTRL).show(ui, th).clicked() {
             st.verify = Some((Verify::Csv, CredentialState::default()));
         }
     });
@@ -732,13 +823,14 @@ fn backup(
         th,
         Icon::TriangleAlert,
         "Erase Local Vault",
-        "Permanently deletes every encrypted entry and key on this device.",
+        "Permanently deletes your vault and everything in it from this computer.",
+        102.0,
         |ui| {
             if Button::new("Erase…")
                 .kind(Kind::Neu)
                 .color(th.danger)
                 .icon(Icon::Trash)
-                .size(38.0, 18.0, 14.0)
+                .size(BTN_H_S, space::M, RADIUS_CTRL)
                 .show(ui, th)
                 .clicked()
             {
@@ -751,7 +843,7 @@ fn backup(
 
 fn pick_restore(st: &mut SettingsState) {
     let Some(path) = files::open(
-        "Restore encrypted backup",
+        "Restore from backup",
         &files::Filter {
             name: "AetherVault backup",
             extensions: &["aevbackup", "json"],
@@ -770,7 +862,7 @@ fn pick_restore(st: &mut SettingsState) {
                     )
             });
             if !ok {
-                st.import_error = "Not a valid AetherVault .aevbackup file.".into();
+                st.import_error = "That file isn't an AetherVault backup. Pick a .aevbackup file you saved from AetherVault.".into();
                 return;
             }
             let exported = v
@@ -812,9 +904,9 @@ fn pick_import(st: &mut SettingsState) {
 fn parse_import(st: &mut SettingsState, source: Source, text: &str) {
     st.import_error.clear();
     match source.import(text) {
-        Ok(r) if r.entries.is_empty() && r.skipped.is_empty() => {
-            st.import_error = "No entries were found in that export.".into()
-        }
+        Ok(r) if r.entries.is_empty() && r.skipped.is_empty() => st.import_error =
+            "No entries were found in that file. Check you picked the right export and try again."
+                .into(),
         Ok(r) => {
             st.preview = Some(Preview {
                 source,
@@ -855,7 +947,7 @@ fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
                     } else if e.to_lowercase().contains("incorrect")
                         || e.to_lowercase().contains("invalid")
                     {
-                        f.current_error = "Current master password is incorrect.".into();
+                        f.current_error = "That current password isn't right. Try again.".into();
                         wipe(&mut f.current);
                     } else {
                         f.error = e;
@@ -918,7 +1010,7 @@ fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
                 }
                 st.export = None;
                 if let Some(path) = files::save(
-                    "Save encrypted backup",
+                    "Save backup",
                     &files::Filter {
                         name: "AetherVault backup",
                         extensions: &["aevbackup"],
@@ -927,7 +1019,7 @@ fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
                 ) {
                     return Some(match std::fs::write(&path, json.as_bytes()) {
                         Ok(()) => SettingsAction::BackupSaved,
-                        Err(_) => SettingsAction::Notify("Could not write the backup file.".into()),
+                        Err(_) => SettingsAction::Notify("Couldn't save the backup file. Check the folder isn't read-only, then try again.".into()),
                     });
                 }
             }
@@ -948,7 +1040,7 @@ fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
                 st.restore = None;
                 return Some(SettingsAction::Import {
                     entries: payload.entries.clone(),
-                    notice: format!("Restored {n} entries from encrypted backup."),
+                    notice: format!("Restored {n} entries from your backup."),
                 });
             }
             Err(e) => {
@@ -1014,7 +1106,7 @@ fn dialogs_layer(
                 if !f.current_error.is_empty() {
                     field::message(ui, th.danger, &f.current_error);
                 }
-                ui.add_space(14.0);
+                ui.add_space(space::S);
             }
             field::label(ui, th, "New Master Password");
             let o = Field::new("new-pw", &mut f.new)
@@ -1027,13 +1119,13 @@ fn dialogs_layer(
                 f.new_error.clear();
             }
             if !f.new.is_empty() {
-                ui.add_space(8.0);
+                ui.add_space(space::XS);
                 meter(ui, th, Some(&strength::evaluate(&f.new, &[])), false);
             }
             if !f.new_error.is_empty() {
                 field::message(ui, th.danger, &f.new_error);
             }
-            ui.add_space(14.0);
+            ui.add_space(space::M);
             field::label(ui, th, "Confirm New Master Password");
             let o2 = Field::new("confirm-pw", &mut f.confirm)
                 .hint("Re-enter new master password")
@@ -1054,7 +1146,7 @@ fn dialogs_layer(
                 field::message(ui, th.danger, &f.error);
             }
             f.reveal = reveal;
-            ui.add_space(20.0);
+            ui.add_space(space::L);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Button::new(if busy {
@@ -1063,7 +1155,7 @@ fn dialogs_layer(
                         "Update Master Password"
                     })
                     .primary()
-                    .size(42.0, 18.0, 14.0)
+                    .size(BTN_H, space::M, RADIUS_CTRL)
                     .enabled(!busy && !f.new.is_empty() && !f.confirm.is_empty())
                     .show(ui, th)
                     .clicked()
@@ -1071,9 +1163,9 @@ fn dialogs_layer(
                     {
                         submit = true;
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(space::XS);
                     if Button::new("Cancel")
-                        .size(42.0, 18.0, 14.0)
+                        .size(BTN_H, space::M, RADIUS_CTRL)
                         .enabled(!busy)
                         .show(ui, th)
                         .clicked()
@@ -1090,15 +1182,17 @@ fn dialogs_layer(
             f.error.clear();
             let mut bad = false;
             if !via_recovery && f.current.is_empty() {
-                f.current_error = "Enter your current master password.".into();
+                f.current_error = "Enter your current master password to continue.".into();
                 bad = true;
             }
             if !via_recovery && !f.current.is_empty() && f.new == f.current {
-                f.new_error = "The new password is the same as the current one.".into();
+                f.new_error =
+                    "That's the same as your current password. Pick a different one.".into();
                 bad = true;
             }
             if f.new != f.confirm {
-                f.confirm_error = "New passwords do not match.".into();
+                f.confirm_error =
+                    "Those passwords don't match. Type the same password in both boxes.".into();
                 bad = true;
             }
             if !bad {
@@ -1121,9 +1215,9 @@ fn dialogs_layer(
     if let Some((which, cred)) = st.verify.as_mut() {
         let which = *which;
         let spec = match which {
-            Verify::Rotate => CredentialSpec { id: "verify-rotate", title: "Verify Master Password", description: "Confirm your master password before generating a new recovery key.", action_label: "Generate Key", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
-            Verify::Csv => CredentialSpec { id: "verify-csv", title: "Verify Master Password", description: "Confirm your master password before exporting every entry as an unencrypted CSV file.", action_label: "Export CSV", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
-            Verify::Erase => CredentialSpec { id: "verify-erase", title: "Erase Local Vault?", description: "This permanently deletes all encrypted entries and keys stored on this device. Export a backup first if you want to keep your data. The credential is checked again before anything is erased.", action_label: "Erase Everything", allow_recovery: true, prefer_recovery: via_recovery, destructive: true },
+            Verify::Rotate => CredentialSpec { id: "verify-rotate", title: "Enter Your Master Password", description: "Enter your master password before making a new recovery key. Your old key will stop working.", action_label: "Generate Key", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
+            Verify::Csv => CredentialSpec { id: "verify-csv", title: "Enter Your Master Password", description: "Enter your master password to export every entry as a plain CSV file that anyone can read.", action_label: "Export CSV", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
+            Verify::Erase => CredentialSpec { id: "verify-erase", title: "Erase Local Vault?", description: "This permanently deletes your vault and everything in it from this computer. Save a backup first if you want to keep your data. Enter your master password or recovery key to prove this vault is yours.", action_label: "Erase Everything", allow_recovery: true, prefer_recovery: via_recovery, destructive: true },
         };
         match dialogs::credential(ctx, th, cred, &spec) {
             CredentialOutcome::Cancel => st.verify = None,
@@ -1142,9 +1236,11 @@ fn dialogs_layer(
                             };
                             if !ok {
                                 Err(if recovery {
-                                    "Incorrect recovery key.".to_string()
+                                    "That recovery key isn't right. Check it and try again."
+                                        .to_string()
                                 } else {
-                                    "Incorrect master password.".to_string()
+                                    "That master password isn't right. Check it and try again."
+                                        .to_string()
                                 })
                             } else if which == Verify::Rotate {
                                 svc.regenerate_recovery_key().map(Some)
@@ -1165,22 +1261,22 @@ fn dialogs_layer(
         let mut submit = false;
         let mut cancel = false;
         let (_, esc) = dialogs::modal(ctx, th, Id::unique("export-backup"), 480.0, |ui| {
-            dialogs::title_row(ui, th, Icon::Download, "Export Encrypted Backup", false);
-            crate::ui::widgets::para(ui, "The backup is encrypted with this password (Argon2id + XChaCha20-Poly1305). You'll need it to restore — it is not your master password unless you choose it to be.", 12.0, th.muted);
-            ui.add_space(16.0);
+            dialogs::title_row(ui, th, Icon::Download, "Save an Encrypted Backup", false);
+            crate::ui::widgets::para(ui, "This backup is locked with a password you choose now. You'll need that exact password to restore it later, so write it down somewhere safe. It doesn't have to be your master password.", 12.0, th.muted);
+            ui.add_space(space::M);
             let mut reveal = f.reveal;
             field::label(ui, th, "Backup Password");
             Field::new("bk-pw", &mut f.new)
-                .hint("Choose backup encryption password")
+                .hint("Choose a password for this backup")
                 .password(&mut reveal)
                 .error(!f.error.is_empty())
                 .enabled(!busy)
                 .show(ui, th);
             if !f.new.is_empty() {
-                ui.add_space(8.0);
+                ui.add_space(space::XS);
                 meter(ui, th, Some(&strength::evaluate(&f.new, &[])), true);
             }
-            ui.add_space(14.0);
+            ui.add_space(space::M);
             field::label(ui, th, "Confirm Backup Password");
             let o = Field::new("bk-confirm", &mut f.confirm)
                 .hint("Confirm backup password")
@@ -1191,16 +1287,16 @@ fn dialogs_layer(
             if !f.error.is_empty() {
                 field::message(ui, th.danger, &f.error);
             }
-            ui.add_space(20.0);
+            ui.add_space(space::L);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Button::new(if busy {
-                        "Encrypting..."
+                        "Saving backup..."
                     } else {
                         "Export Backup"
                     })
                     .primary()
-                    .size(42.0, 18.0, 14.0)
+                    .size(BTN_H, space::M, RADIUS_CTRL)
                     .enabled(!busy && !f.new.is_empty() && !f.confirm.is_empty())
                     .show(ui, th)
                     .clicked()
@@ -1208,9 +1304,9 @@ fn dialogs_layer(
                     {
                         submit = true;
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(space::XS);
                     if Button::new("Cancel")
-                        .size(42.0, 18.0, 14.0)
+                        .size(BTN_H, space::M, RADIUS_CTRL)
                         .enabled(!busy)
                         .show(ui, th)
                         .clicked()
@@ -1223,7 +1319,8 @@ fn dialogs_layer(
         if submit {
             f.error.clear();
             if f.new != f.confirm {
-                f.error = "Backup passwords do not match.".into();
+                f.error =
+                    "Those passwords don't match. Type the same password in both boxes.".into();
             } else if let Some(p) = strength::master_password_problem(&f.new, "Backup password") {
                 f.error = p;
             } else {
@@ -1245,17 +1342,17 @@ fn dialogs_layer(
         let mut submit = false;
         let mut cancel = false;
         let (_, esc) = dialogs::modal(ctx, th, Id::unique("restore-backup"), 460.0, |ui| {
-            dialogs::title_row(ui, th, Icon::Upload, "Restore Encrypted Backup", false);
+            dialogs::title_row(ui, th, Icon::Upload, "Restore From a Backup", false);
             crate::ui::widgets::para(
                 ui,
                 &format!(
-                    "Backup from {} — entries are merged into this vault.",
+                    "Backup from {} — its entries will be added to this vault.",
                     rs.exported
                 ),
                 12.0,
                 th.muted,
             );
-            ui.add_space(16.0);
+            ui.add_space(space::M);
             field::label(ui, th, "Backup Password");
             let mut reveal = rs.reveal;
             let first = rs.pw.is_empty() && rs.error.is_empty();
@@ -1270,16 +1367,16 @@ fn dialogs_layer(
             if !rs.error.is_empty() {
                 field::message(ui, th.danger, &rs.error);
             }
-            ui.add_space(20.0);
+            ui.add_space(space::L);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Button::new(if busy {
-                        "Decrypting..."
+                        "Restoring..."
                     } else {
                         "Restore Entries"
                     })
                     .primary()
-                    .size(42.0, 18.0, 14.0)
+                    .size(BTN_H, space::M, RADIUS_CTRL)
                     .enabled(!busy && !rs.pw.is_empty())
                     .show(ui, th)
                     .clicked()
@@ -1287,9 +1384,9 @@ fn dialogs_layer(
                     {
                         submit = true;
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(space::XS);
                     if Button::new("Cancel")
-                        .size(42.0, 18.0, 14.0)
+                        .size(BTN_H, space::M, RADIUS_CTRL)
                         .enabled(!busy)
                         .show(ui, th)
                         .clicked()
@@ -1324,28 +1421,28 @@ fn dialogs_layer(
             );
             let text = st.paste.as_mut().expect("checked above");
             Field::new("paste-text", text)
-                .hint("Paste the exported JSON or CSV contents here…")
+                .hint("Paste the contents of your export file here…")
                 .mono()
                 .rows(8)
                 .show(ui, th);
             if !st.import_error.is_empty() {
                 field::message(ui, th.danger, &st.import_error);
             }
-            ui.add_space(18.0);
+            ui.add_space(space::L);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Button::new("Preview Import")
                         .primary()
-                        .size(42.0, 18.0, 14.0)
+                        .size(BTN_H, space::M, RADIUS_CTRL)
                         .enabled(!text.trim().is_empty())
                         .show(ui, th)
                         .clicked()
                     {
                         go = Some(Zeroizing::new(text.clone()));
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(space::XS);
                     if Button::new("Cancel")
-                        .size(42.0, 18.0, 14.0)
+                        .size(BTN_H, space::M, RADIUS_CTRL)
                         .show(ui, th)
                         .clicked()
                     {
@@ -1378,8 +1475,8 @@ fn dialogs_layer(
                 "This Bitwarden export is password-protected",
                 false,
             );
-            crate::ui::widgets::para(ui, "Enter the password you set when exporting. It is only used to decrypt the file on this device.", 12.0, th.muted);
-            ui.add_space(16.0);
+            crate::ui::widgets::para(ui, "Enter the password you set when you exported it from Bitwarden. It only unlocks the file on this computer. Nothing is sent anywhere.", 12.0, th.muted);
+            ui.add_space(space::M);
             let mut reveal = false;
             let first = pw.is_empty() && error.is_empty();
             let o = Field::new("bw-pw", pw)
@@ -1392,26 +1489,22 @@ fn dialogs_layer(
             if !error.is_empty() {
                 field::message(ui, th.danger, error);
             }
-            ui.add_space(20.0);
+            ui.add_space(space::L);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if Button::new(if busy {
-                        "Decrypting..."
-                    } else {
-                        "Decrypt & Preview"
-                    })
-                    .primary()
-                    .size(42.0, 18.0, 14.0)
-                    .enabled(!busy && !pw.is_empty())
-                    .show(ui, th)
-                    .clicked()
+                    if Button::new(if busy { "Opening..." } else { "Open & Preview" })
+                        .primary()
+                        .size(BTN_H, space::M, RADIUS_CTRL)
+                        .enabled(!busy && !pw.is_empty())
+                        .show(ui, th)
+                        .clicked()
                         || (o.submitted && !busy && !pw.is_empty())
                     {
                         submit = true;
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(space::XS);
                     if Button::new("Cancel")
-                        .size(42.0, 18.0, 14.0)
+                        .size(BTN_H, space::M, RADIUS_CTRL)
                         .enabled(!busy)
                         .show(ui, th)
                         .clicked()
@@ -1460,7 +1553,7 @@ fn dialogs_layer(
                 12.0,
                 th.muted,
             );
-            ui.add_space(14.0);
+            ui.add_space(space::S);
             let mut skip = st.skip_dupes;
             checkbox(
                 ui,
@@ -1470,7 +1563,7 @@ fn dialogs_layer(
             );
             st.skip_dupes = skip;
             if !p.skipped.is_empty() {
-                ui.add_space(14.0);
+                ui.add_space(space::S);
                 let n = p.skipped.len();
                 crate::ui::widgets::text(
                     ui,
@@ -1481,7 +1574,7 @@ fn dialogs_layer(
                     sans(12.0, Weight::SemiBold),
                     th.warning,
                 );
-                ui.add_space(6.0);
+                ui.add_space(space::XS);
                 for s in p.skipped.iter().take(5) {
                     crate::ui::widgets::para(ui, &format!("• {s}"), 12.0, th.muted);
                 }
@@ -1492,21 +1585,21 @@ fn dialogs_layer(
             if !st.import_error.is_empty() {
                 field::message(ui, th.danger, &st.import_error);
             }
-            ui.add_space(20.0);
+            ui.add_space(space::L);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Button::new("Confirm Import")
                         .primary()
-                        .size(42.0, 18.0, 14.0)
+                        .size(BTN_H, space::M, RADIUS_CTRL)
                         .enabled(!p.items.is_empty())
                         .show(ui, th)
                         .clicked()
                     {
                         confirm = true;
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(space::XS);
                     if Button::new("Cancel")
-                        .size(42.0, 18.0, 14.0)
+                        .size(BTN_H, space::M, RADIUS_CTRL)
                         .show(ui, th)
                         .clicked()
                     {

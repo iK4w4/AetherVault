@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, CursorIcon, Id, Key, Pos2, Rect, Sense, Ui, Vec2};
 
+use super::super::layout::BTN_H_XS;
 use super::super::neu::{self, Depth};
 use super::super::style::Theme;
 
@@ -15,14 +16,17 @@ pub struct SliderOut {
 }
 
 pub fn slider(ui: &mut Ui, th: &Theme, id: Id, value: &mut i32, min: i32, max: i32) -> SliderOut {
-    let width = ui.available_width();
+    let width = ui.available_width().max(0.0);
     // One interact for the whole track: allocating with a click
     // sense too would add a second, invisible Tab stop.
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+    // Row height on the button scale, so a slider beside a small
+    // button shares its top and bottom edges; the knob (22) and
+    // groove (10) are centred in it.
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, BTN_H_XS), Sense::hover());
     let resp = ui
         .interact(rect, id, Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let knob_r = 11.0;
+    let knob_r = 11.0f32.min(width / 2.0);
     let track = Rect::from_min_max(
         Pos2::new(rect.left() + knob_r, rect.center().y - 5.0),
         Pos2::new(rect.right() - knob_r, rect.center().y + 5.0),

@@ -5,6 +5,9 @@ use eframe::egui::{self, Color32, CursorIcon, FontId, Pos2, Rect, Response, Sens
 
 use super::super::fonts::{sans, Weight};
 use super::super::icons::{self, Icon};
+use super::super::layout::{
+    space, BTN_H, FIELD_PAD_X, ICON, ICON_BTN, ICON_BTN_GLYPH, ICON_BTN_L, ICON_S, RADIUS_CTRL,
+};
 use super::super::neu::{self, Depth};
 use super::super::style::Theme;
 use super::tooltip;
@@ -47,11 +50,11 @@ impl<'a> Button<'a> {
             icon: None,
             icon_fill: false,
             kind: Kind::Neu,
-            height: 40.0,
-            pad_x: 16.0,
-            radius: 14.0,
+            height: BTN_H,
+            pad_x: FIELD_PAD_X,
+            radius: RADIUS_CTRL,
             font: sans(12.0, Weight::SemiBold),
-            icon_size: 14.0,
+            icon_size: ICON_BTN_GLYPH,
             text_color: None,
             icon_color: None,
             width: None,
@@ -69,7 +72,13 @@ impl<'a> Button<'a> {
         b.height = size;
         b.width = Some(size);
         b.pad_x = 0.0;
-        b.icon_size = (size * 0.4).clamp(14.0, 20.0);
+        b.icon_size = if size <= ICON_BTN {
+            ICON_S
+        } else if size >= ICON_BTN_L {
+            ICON
+        } else {
+            ICON_BTN_GLYPH
+        };
         b
     }
 
@@ -131,6 +140,14 @@ impl<'a> Button<'a> {
         self
     }
 
+    /// The fixed icon column: every icon+text button reserves the
+    /// same column (the glyph centred in it) plus the standard
+    /// icon-to-text gap, so labels line up across buttons whose
+    /// glyphs differ in size.
+    fn icon_column(&self) -> f32 {
+        self.icon_size.max(ICON_BTN_GLYPH)
+    }
+
     fn content_width(&self, ui: &Ui) -> f32 {
         let text_w = if self.label.is_empty() {
             0.0
@@ -139,17 +156,14 @@ impl<'a> Button<'a> {
                 .size()
                 .x
         };
-        let icon_w = if self.icon.is_some() {
+        if self.icon.is_none() {
+            return text_w;
+        }
+        if text_w > 0.0 {
+            text_w + self.icon_column() + space::XS
+        } else {
             self.icon_size
-        } else {
-            0.0
-        };
-        let gap = if text_w > 0.0 && icon_w > 0.0 {
-            6.0
-        } else {
-            0.0
-        };
-        text_w + icon_w + gap
+        }
     }
 
     fn accessible_name(&self) -> String {
@@ -165,9 +179,12 @@ impl<'a> Button<'a> {
     }
 
     pub fn show(self, ui: &mut Ui, th: &Theme) -> Response {
+        // +XXS slack (2 a side): glyph ink runs a couple of points
+        // past the measured advance, and a zero-pad link button
+        // clipped the last letter ("@AskKawaBo", "Recen").
         let w = self
             .width
-            .unwrap_or_else(|| self.content_width(ui) + 2.0 * self.pad_x);
+            .unwrap_or_else(|| self.content_width(ui) + 2.0 * self.pad_x + space::XXS);
         let (rect, resp) = ui.allocate_exact_size(
             Vec2::new(w, self.height),
             if self.enabled {
@@ -176,7 +193,12 @@ impl<'a> Button<'a> {
                 Sense::hover()
             },
         );
-        super::name_widget(&resp, egui::Role::Button, self.enabled, &self.accessible_name());
+        super::name_widget(
+            &resp,
+            egui::Role::Button,
+            self.enabled,
+            &self.accessible_name(),
+        );
         self.paint(ui, th, rect, &resp);
         let resp = if self.enabled {
             resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -200,7 +222,12 @@ impl<'a> Button<'a> {
                 Sense::hover()
             },
         );
-        super::name_widget(&resp, egui::Role::Button, self.enabled, &self.accessible_name());
+        super::name_widget(
+            &resp,
+            egui::Role::Button,
+            self.enabled,
+            &self.accessible_name(),
+        );
         self.paint(ui, th, rect, &resp);
         let resp = if self.enabled {
             resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -278,16 +305,27 @@ impl<'a> Button<'a> {
             }
         };
         let content = self.content_width(ui);
-        let mut x = rect.center().x - content / 2.0;
+        // A caller-fixed width narrower than the content clips
+        // inside the button; it never paints over neighbours.
+        let painter = painter.with_clip_rect(rect.expand(1.0));
+        let mut x = (rect.center().x - content / 2.0).max(rect.left() + space::XXS);
         let cy = rect.center().y;
+        // Icon centred in its fixed column, on the button's exact
+        // vertical centre; the label's galley centre sits on the
+        // same line, so icon and text share a centreline.
         let draw_icon = |x: &mut f32| {
             if let Some(icon) = self.icon {
+                let col = if self.label.is_empty() {
+                    self.icon_size
+                } else {
+                    self.icon_column()
+                };
                 let r = Rect::from_center_size(
-                    Pos2::new(*x + self.icon_size / 2.0, cy),
+                    Pos2::new(*x + col / 2.0, cy),
                     Vec2::splat(self.icon_size),
                 );
                 icons::paint(&painter, r, icon, icon_fg, self.icon_fill, th.bg);
-                *x += self.icon_size + 6.0;
+                *x += col + space::XS;
             }
         };
         if !self.trailing_icon {
@@ -297,18 +335,13 @@ impl<'a> Button<'a> {
             let g = super::galley(ui, self.label, self.font.clone(), fg);
             let w = g.size().x;
             painter.galley(Pos2::new(x, cy - g.size().y / 2.0), g, fg);
-            x += w + 6.0;
+            x += w + space::XS;
         }
         if self.trailing_icon {
             draw_icon(&mut x);
         }
         if resp.has_focus() && self.enabled {
-            painter.rect_stroke(
-                rect.expand(3.0),
-                self.radius + 3.0,
-                egui::Stroke::new(2.0, th.accent),
-                egui::StrokeKind::Outside,
-            );
+            super::focus_ring(ui, th, rect, self.radius);
         }
     }
 }

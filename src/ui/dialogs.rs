@@ -3,10 +3,11 @@
 //! credential prompt (master password, or recovery key where
 //! allowed) whose check runs in the backend.
 
-use eframe::egui::{self, Context, Frame, Id, Key, Margin, Modal, Shape, Ui};
+use eframe::egui::{self, Context, Frame, Id, Key, Margin, Modal, ScrollArea, Shape, Ui};
 
 use super::fonts::{sans, Weight};
 use super::icons::Icon;
+use super::layout::{self, space};
 use super::neu::{self, Depth};
 use super::style::Theme;
 use super::widgets::button::{Button, Kind};
@@ -24,18 +25,53 @@ pub fn modal<R>(
     width: f32,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
+    // Never wider or taller than the window: at 150% zoom the
+    // logical window can be ~613x413, where a fixed 640-wide
+    // editor (or a tall credential card) clipped off both edges
+    // with its buttons unreachable. Clamp the width and scroll
+    // the body when it is taller than the screen.
+    let screen = ctx.content_rect();
+    // One M margin to the window edge on every side; DIALOG_PAD
+    // inside the card. Title, body and footer all live in the
+    // same content column, so their edges line up.
+    let width = width.min((screen.width() - 2.0 * space::M).max(240.0));
+    let max_body_h = (screen.height() - 2.0 * space::M - 2.0 * layout::DIALOG_PAD).max(120.0);
+    // The area's sizing pass caps content at egui's default area
+    // size (~400 tall) and the measured size then sticks: the
+    // editor opened half-height with Save/Cancel below the fold.
+    // Seed the sizing pass with the full height we allow; small
+    // dialogs still shrink to their content.
+    let area = Modal::default_area(id).default_size(egui::vec2(
+        width,
+        (screen.height() - 2.0 * space::M).max(120.0),
+    ));
     let resp = Modal::new(id)
+        .area(area)
         .backdrop_color(th.scrim)
         .frame(Frame::NONE)
         .show(ctx, |ui| {
             let bg = ui.painter().add(Shape::Noop);
-            let inner = Frame::NONE.inner_margin(Margin::same(28)).show(ui, |ui| {
-                ui.set_width(width - 56.0);
-                add(ui)
-            });
+            let inner = Frame::NONE
+                .inner_margin(Margin::same(layout::DIALOG_PAD as i8))
+                .show(ui, |ui| {
+                    ui.set_width(width - 2.0 * layout::DIALOG_PAD);
+                    ScrollArea::vertical()
+                        .id_salt(id.with("modal-body"))
+                        .max_height(max_body_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            // XS reserved for the scrollbar so it
+                            // never paints over the content column.
+                            ui.set_width(width - 2.0 * layout::DIALOG_PAD - space::XS);
+                            add(ui)
+                        })
+                        .inner
+                });
             let rect = inner.response.rect;
-            ui.painter()
-                .set(bg, neu::surface_shape(th, rect, 22.0, Depth::Raised, th.bg));
+            ui.painter().set(
+                bg,
+                neu::surface_shape(th, rect, layout::RADIUS_CARD, Depth::Raised, th.bg),
+            );
             inner.inner
         });
     let close = resp.should_close();
@@ -43,24 +79,57 @@ pub fn modal<R>(
 }
 
 pub fn title_row(ui: &mut Ui, th: &Theme, icon: Icon, title: &str, danger: bool) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
-        neu::surface(ui.painter(), th, rect, 14.0, Depth::InsetSm, th.bg);
+    ui.horizontal_top(|ui| {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(layout::ICON_BTN_L, layout::ICON_BTN_L),
+            egui::Sense::hover(),
+        );
+        neu::surface(
+            ui.painter(),
+            th,
+            rect,
+            layout::RADIUS_CTRL,
+            Depth::InsetSm,
+            th.bg,
+        );
         super::icons::paint(
             ui.painter(),
-            egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0)),
+            egui::Rect::from_center_size(rect.center(), egui::vec2(layout::ICON, layout::ICON)),
             icon,
             if danger { th.danger } else { th.accent },
             false,
             th.bg,
         );
-        ui.add_space(14.0);
-        ui.vertical(|ui| {
-            ui.add_space(10.0);
-            super::widgets::text(ui, title, sans(18.0, Weight::Bold), th.text);
-        });
+        ui.add_space(space::S);
+        // Title measured to the remaining width and centred on
+        // the icon box's axis; it never claims the full row.
+        let text_w = ui.available_width().max(80.0);
+        let g = super::widgets::wrap_galley(ui, title, sans(18.0, Weight::Bold), th.text, text_w);
+        let h = g.size().y.max(layout::ICON_BTN_L);
+        let (trect, _) = ui.allocate_exact_size(egui::vec2(text_w, h), egui::Sense::hover());
+        ui.painter().galley(
+            egui::pos2(trect.left(), trect.center().y - g.size().y / 2.0),
+            g,
+            th.text,
+        );
     });
-    ui.add_space(14.0);
+    ui.add_space(space::M);
+}
+
+/// Width of a footer button: measured label plus M padding a
+/// side (and the button widget's own 4 pt ink slack), so a
+/// right-aligned footer lands exactly on the content edge.
+fn footer_btn_w(ui: &Ui, label: &str) -> f32 {
+    // Colour does not affect the measured width.
+    super::widgets::galley(
+        ui,
+        label,
+        sans(12.0, Weight::SemiBold),
+        egui::Color32::WHITE,
+    )
+    .size()
+    .x + 2.0 * space::M
+        + 4.0
 }
 
 #[derive(Default)]
@@ -104,31 +173,35 @@ pub fn confirm(
         super::widgets::para(ui, spec.description, 13.0, th.muted);
         let mut submit = false;
         if spec.destructive {
-            ui.add_space(16.0);
+            ui.add_space(space::M);
             field::label(ui, th, &format!("Type {CONFIRM_WORD} to continue"));
             let first = state.typed.is_empty();
             let out = Field::new((spec.id, "confirm"), &mut state.typed)
                 .hint(CONFIRM_WORD)
                 .mono()
-                .size(42.0, 13.0)
+                .size(layout::FIELD_H, 13.0)
                 .focus(first)
                 .show(ui, th);
             submit = out.submitted;
         }
         let ready = !spec.destructive || state.typed == CONFIRM_WORD;
-        ui.add_space(20.0);
+        ui.add_space(space::L);
         let mut result = ConfirmOutcome::Pending;
+        // Footer: same BTN_H, S gap, right edge on the content edge.
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 12.0) / 2.0;
+            let cancel_w = footer_btn_w(ui, "Cancel");
+            let confirm_w = footer_btn_w(ui, spec.confirm_label);
+            ui.add_space((ui.available_width() - cancel_w - space::S - confirm_w).max(0.0));
             if Button::new("Cancel")
-                .width(w)
-                .size(42.0, 0.0, 14.0)
+                .width(cancel_w)
+                .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+                .font(sans(12.0, Weight::SemiBold))
                 .show(ui, th)
                 .clicked()
             {
                 result = ConfirmOutcome::Cancel;
             }
-            ui.add_space(12.0);
+            ui.add_space(space::S);
             let kind = if spec.destructive {
                 Kind::Danger
             } else {
@@ -136,8 +209,9 @@ pub fn confirm(
             };
             let b = Button::new(spec.confirm_label)
                 .kind(kind)
-                .width(w)
-                .size(42.0, 0.0, 14.0)
+                .width(confirm_w)
+                .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+                .font(sans(12.0, Weight::SemiBold))
                 .enabled(ready)
                 .show(ui, th);
             if (b.clicked() || (submit && ready)) && ready {
@@ -227,7 +301,7 @@ pub fn credential(
             spec.destructive,
         );
         super::widgets::para(ui, spec.description, 13.0, th.muted);
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         let recovery = spec.allow_recovery && st.use_recovery;
         field::label(
             ui,
@@ -241,6 +315,7 @@ pub fn credential(
         let submitted = if recovery {
             let before = st.secret.clone();
             let out = Field::new((spec.id, "rk"), &mut st.secret)
+                .size(layout::FIELD_H, 14.0)
                 .hint("AEV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
                 .mono()
                 .error(!st.error.is_empty())
@@ -257,6 +332,7 @@ pub fn credential(
             let mut reveal = st.reveal;
             let first = st.secret.is_empty() && st.error.is_empty();
             let out = Field::new((spec.id, "pw"), &mut st.secret)
+                .size(layout::FIELD_H, 14.0)
                 .hint("Enter master password")
                 .password(&mut reveal)
                 .error(!st.error.is_empty())
@@ -273,17 +349,17 @@ pub fn credential(
             field::message(ui, th.danger, &st.error);
         }
         if spec.destructive {
-            ui.add_space(14.0);
+            ui.add_space(space::M);
             field::label(ui, th, &format!("Type {CONFIRM_WORD} to continue"));
             Field::new((spec.id, "confirm"), &mut st.typed_confirm)
                 .hint(CONFIRM_WORD)
                 .mono()
-                .size(42.0, 13.0)
+                .size(layout::FIELD_H, 13.0)
                 .enabled(!st.busy)
                 .show(ui, th);
         }
         if spec.allow_recovery {
-            ui.add_space(10.0);
+            ui.add_space(space::XS);
             let label = if st.use_recovery {
                 "Use master password instead"
             } else {
@@ -291,7 +367,7 @@ pub fn credential(
             };
             if Button::new(label)
                 .kind(Kind::Link)
-                .size(24.0, 0.0, 6.0)
+                .size(layout::TEXT_ROW_H, 0.0, layout::RADIUS_S)
                 .font(sans(12.0, Weight::SemiBold))
                 .enabled(!st.busy)
                 .show(ui, th)
@@ -302,23 +378,34 @@ pub fn credential(
                 st.error.clear();
             }
         }
-        ui.add_space(18.0);
+        ui.add_space(space::L);
         let ready = !st.secret.trim().is_empty()
             && !st.busy
             && (!spec.destructive || st.typed_confirm == CONFIRM_WORD);
         let mut result = CredentialOutcome::Pending;
+        // Footer: same BTN_H, S gap, right edge on the content edge.
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 12.0) / 2.0;
+            let cancel_w = footer_btn_w(ui, "Cancel");
+            let action_w = footer_btn_w(
+                ui,
+                if st.busy {
+                    "Verifying..."
+                } else {
+                    spec.action_label
+                },
+            );
+            ui.add_space((ui.available_width() - cancel_w - space::S - action_w).max(0.0));
             if Button::new("Cancel")
-                .width(w)
-                .size(42.0, 0.0, 14.0)
+                .width(cancel_w)
+                .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+                .font(sans(12.0, Weight::SemiBold))
                 .enabled(!st.busy)
                 .show(ui, th)
                 .clicked()
             {
                 result = CredentialOutcome::Cancel;
             }
-            ui.add_space(12.0);
+            ui.add_space(space::S);
             let kind = if spec.destructive {
                 Kind::Danger
             } else {
@@ -331,8 +418,9 @@ pub fn credential(
             };
             let b = Button::new(label)
                 .kind(kind)
-                .width(w)
-                .size(42.0, 0.0, 14.0)
+                .width(action_w)
+                .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+                .font(sans(12.0, Weight::SemiBold))
                 .enabled(ready)
                 .show(ui, th);
             if ready && (b.clicked() || submitted) {

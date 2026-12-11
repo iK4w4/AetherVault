@@ -6,6 +6,7 @@ use eframe::egui::{CursorIcon, Id, Pos2, Rect, Sense, Ui, Vec2};
 
 use super::super::fonts::{sans, Weight};
 use super::super::icons::{self, Icon};
+use super::super::layout::{space, ICON_BTN_GLYPH, RADIUS_S};
 use super::super::neu::{self, Depth};
 use super::super::style::Theme;
 
@@ -25,25 +26,38 @@ pub fn segmented(
     height: f32,
     fill: bool,
 ) -> Option<usize> {
-    let pad = 6.0;
+    // Track pad XS, chip gap XXS, chip radius RADIUS_S; the track
+    // radius is concentric (chip radius + pad). One gap value for
+    // both the natural-width sum and the paint loop — they used
+    // to disagree (4 vs 6), so a non-fill track's last chip
+    // overflowed the track edge.
+    let pad = space::XS;
+    let gap = space::XXS;
+    let icon_col = ICON_BTN_GLYPH + space::XS;
     let font = sans(12.0, Weight::SemiBold);
     let natural: Vec<f32> = items
         .iter()
         .map(|s| {
             super::galley(ui, s.label, font.clone(), th.text).size().x
-                + 32.0
-                + if s.icon.is_some() { 22.0 } else { 0.0 }
+                + 2.0 * space::M
+                + if s.icon.is_some() { icon_col } else { 0.0 }
         })
         .collect();
     let total = if fill {
-        ui.available_width()
+        ui.available_width().max(0.0)
     } else {
-        natural.iter().sum::<f32>() + pad * 2.0 + 4.0 * (items.len() as f32 - 1.0)
+        natural.iter().sum::<f32>() + pad * 2.0 + gap * (items.len() as f32 - 1.0).max(0.0)
     };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total, height), Sense::hover());
-    neu::surface(ui.painter(), th, rect, 16.0, Depth::InsetSm, th.bg);
+    neu::surface(
+        ui.painter(),
+        th,
+        rect,
+        RADIUS_S + pad,
+        Depth::InsetSm,
+        th.bg,
+    );
     let inner = rect.shrink(pad);
-    let gap = 6.0;
     let mut x = inner.left();
     let each = (inner.width() - gap * (items.len() as f32 - 1.0)) / items.len() as f32;
     let mut clicked = None;
@@ -56,7 +70,7 @@ pub fn segmented(
             .on_hover_cursor(CursorIcon::PointingHand);
         let active = i == selected;
         if active {
-            neu::surface(ui.painter(), th, r, 12.0, Depth::RaisedXs, th.bg);
+            neu::surface(ui.painter(), th, r, RADIUS_S, Depth::RaisedXs, th.bg);
         }
         let color = if active {
             th.accent
@@ -66,27 +80,41 @@ pub fn segmented(
             th.muted
         };
         let g = super::galley(ui, seg.label, font.clone(), color);
-        let icon_w = if seg.icon.is_some() { 22.0 } else { 0.0 };
-        let start = r.center().x - (g.size().x + icon_w) / 2.0;
-        if let Some(icon) = seg.icon {
+        // On a narrow track the label alone may fill the chip:
+        // drop the icon rather than paint over the neighbour.
+        let show_icon = seg.icon.is_some() && g.size().x + icon_col <= r.width() - 2.0 * space::XXS;
+        let icon_w = if show_icon { icon_col } else { 0.0 };
+        let start = (r.center().x - (g.size().x + icon_w) / 2.0).max(r.left() + space::XXS);
+        if let (true, Some(icon)) = (show_icon, seg.icon) {
             icons::paint(
                 ui.painter(),
-                Rect::from_center_size(Pos2::new(start + 8.0, r.center().y), Vec2::splat(16.0)),
+                Rect::from_center_size(
+                    Pos2::new(start + ICON_BTN_GLYPH / 2.0, r.center().y),
+                    Vec2::splat(ICON_BTN_GLYPH),
+                ),
                 icon,
                 color,
                 false,
                 th.bg,
             );
         }
-        ui.painter().galley(
-            Pos2::new(start + icon_w, r.center().y - g.size().y / 2.0),
-            g,
-            color,
-        );
+        ui.painter()
+            .with_clip_rect(r.shrink2(Vec2::new(space::XXS, 0.0)))
+            .galley(
+                Pos2::new(start + icon_w, r.center().y - g.size().y / 2.0),
+                g,
+                color,
+            );
         if resp.has_focus() {
-            super::focus_ring(ui, th, r, 12.0);
+            super::focus_ring(ui, th, r, RADIUS_S);
         }
-        super::name_toggle(&resp, eframe::egui::Role::RadioButton, true, active, seg.label);
+        super::name_toggle(
+            &resp,
+            eframe::egui::Role::RadioButton,
+            true,
+            active,
+            seg.label,
+        );
         if resp.clicked() {
             clicked = Some(i);
         }

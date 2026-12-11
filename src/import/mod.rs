@@ -92,7 +92,7 @@ const MAX_IMPORT_BYTES: usize = 10 * 1024 * 1024;
 
 pub(crate) fn check_size(text: &str) -> Result<(), ImportError> {
     if text.len() > MAX_IMPORT_BYTES {
-        return Err("Import file is too large (10 MB limit).".into());
+        return Err("That import file is too large to open (over 10 MB).".into());
     }
     Ok(())
 }

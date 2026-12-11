@@ -7,6 +7,7 @@ use eframe::egui::{self, Color32, LayerId, Order, Pos2, Rect, Response, Ui, Vec2
 use super::super::neu::{drop_shadow, Shadow};
 
 use super::super::fonts::{sans, Weight};
+use super::super::layout::{space, RADIUS_S};
 use super::super::style::Theme;
 
 pub fn show(ui: &Ui, th: &Theme, resp: &Response, text: &str, below: bool) {
@@ -22,30 +23,53 @@ pub fn show(ui: &Ui, th: &Theme, resp: &Response, text: &str, below: bool) {
     let painter = ui
         .ctx()
         .layer_painter(LayerId::new(Order::Tooltip, resp.id.with("tip")));
-    let g = painter.layout_no_wrap(text.to_string(), sans(11.0, Weight::SemiBold), th.bg);
-    let size = g.size() + Vec2::new(20.0, 14.0);
-    let anchor = resp.rect;
-    let (center_y, arrow_y) = if below {
-        (anchor.bottom() + 9.0 + size.y / 2.0, anchor.bottom() + 8.0)
-    } else {
-        (anchor.top() - 9.0 - size.y / 2.0, anchor.top() - 8.0)
-    };
     let screen = ui.ctx().content_rect();
+    let g = painter.layout(
+        text.to_string(),
+        sans(11.0, Weight::SemiBold),
+        th.bg,
+        (screen.width() - 2.0 * (space::S + space::XXS)).max(40.0),
+    );
+    // S pad across, XS pad down; XS gap to the anchor, XXS
+    // minimum margin to the screen edge.
+    let size = g.size() + Vec2::new(2.0 * space::S, 2.0 * space::XS);
+    let anchor = resp.rect;
+    // Flip to the other side when the preferred side has no room.
+    let below = if below {
+        anchor.bottom() + space::XS + size.y <= screen.bottom() - space::XXS
+            || anchor.top() - space::XS - size.y < screen.top() + space::XXS
+    } else {
+        !(anchor.top() - space::XS - size.y >= screen.top() + space::XXS
+            || anchor.bottom() + space::XS + size.y > screen.bottom() - space::XXS)
+    };
+    let (center_y, arrow_y) = if below {
+        (
+            anchor.bottom() + space::XS + size.y / 2.0,
+            anchor.bottom() + space::XS - 1.0,
+        )
+    } else {
+        (
+            anchor.top() - space::XS - size.y / 2.0,
+            anchor.top() - space::XS + 1.0,
+        )
+    };
     let mut rect = Rect::from_center_size(Pos2::new(anchor.center().x, center_y), size);
-    let dx = (screen.left() + 4.0 - rect.left()).max(0.0)
-        + (screen.right() - 4.0 - rect.right()).min(0.0);
-    rect = rect.translate(Vec2::new(dx, 0.0));
+    let dx = (screen.left() + space::XXS - rect.left()).max(0.0)
+        + (screen.right() - space::XXS - rect.right()).min(0.0);
+    let dy = (screen.top() + space::XXS - rect.top()).max(0.0)
+        + (screen.bottom() - space::XXS - rect.bottom()).min(0.0);
+    rect = rect.translate(Vec2::new(dx, dy));
     drop_shadow(
         &painter,
         rect,
-        9.0,
+        RADIUS_S,
         Shadow {
             offset: Vec2::new(0.0, 4.0),
             blur: 14.0,
             color: Color32::from_rgba_unmultiplied(15, 20, 35, 71),
         },
     );
-    painter.rect_filled(rect, 9.0, th.text);
+    painter.rect_filled(rect, RADIUS_S, th.text);
     let arrow = Rect::from_center_size(Pos2::new(anchor.center().x, arrow_y), Vec2::splat(6.0));
     painter.add(egui::Shape::convex_polygon(
         vec![

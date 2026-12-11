@@ -7,9 +7,9 @@ pub mod svg;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use eframe::egui::{epaint::Mesh, Color32, Painter, Pos2, Rect, Shape, Stroke};
+use eframe::egui::{epaint::Mesh, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
-use super::depth::{step_offsets, TextDepth};
+use super::depth::TextDepth;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
@@ -152,39 +152,127 @@ fn geometry(icon: Icon) -> std::sync::Arc<Geometry> {
     let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(icon)
         .or_insert_with(|| {
-            let subs = svg::parse(data::markup(icon));
-            let tris = if icon.is_brand() {
-                subs.iter().map(|s| svg::triangulate(&s.points)).collect()
-            } else {
-                Vec::new()
-            };
+            let mut subs = svg::parse(data::markup(icon));
+            for sub in &mut subs {
+                clean(&mut sub.points, sub.closed);
+            }
+            // Brand marks and any closed outline (the filled star)
+            // are painted as feathered filled meshes.
+            let tris = subs
+                .iter()
+                .map(|s| {
+                    if icon.is_brand() || s.closed {
+                        svg::triangulate(&s.points)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
             std::sync::Arc::new(Geometry { subs, tris })
         })
         .clone()
 }
 
+/// Drop consecutive duplicate points (arc joins repeat endpoints);
+/// a zero-length edge would poison the feather normals and the
+/// stroke joins.
+fn clean(points: &mut Vec<[f32; 2]>, closed: bool) {
+    points.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4);
+    if closed && points.len() > 1 {
+        let (first, last) = (points[0], points[points.len() - 1]);
+        if (first[0] - last[0]).abs() < 1e-4 && (first[1] - last[1]).abs() < 1e-4 {
+            points.pop();
+        }
+    }
+}
+
+/// Fill a polygon as a mesh with a feathered edge: the boundary
+/// ring is pulled in by half the feather at full colour and an
+/// outer ring pushed out by half fades to transparent, the same
+/// anti-aliasing egui's own tessellator gives filled shapes. A
+/// plain mesh has hard aliased edges, worst on the small filled
+/// brand marks. `feather` is in points (one device pixel).
+pub(crate) fn feathered_polygon(
+    painter: &Painter,
+    pts: &[Pos2],
+    tris: &[[u32; 3]],
+    feather: f32,
+    color: &dyn Fn(Pos2) -> Color32,
+) {
+    let n = pts.len();
+    if n < 3 || tris.is_empty() {
+        return;
+    }
+    // Winding decides which side of each edge is outside.
+    let area: f32 = (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+    let edge_normal = |a: Pos2, b: Pos2| {
+        let d = b - a;
+        let len = d.length();
+        if len < 1e-6 {
+            Vec2::ZERO
+        } else {
+            Vec2::new(sign * d.y, -sign * d.x) / len
+        }
+    };
+    let mut mesh = Mesh::default();
+    for i in 0..n {
+        let p = pts[i];
+        let n1 = edge_normal(pts[(i + n - 1) % n], p);
+        let n2 = edge_normal(p, pts[(i + 1) % n]);
+        let miter = n1 + n2;
+        let miter = if miter.length() < 1e-6 {
+            n2
+        } else {
+            miter.normalized()
+        };
+        // Stretch along the miter so the feather keeps its width
+        // across the edge; clamped so sharp notches don't spike.
+        let stretch = (1.0 / miter.dot(n2).max(0.4)).min(2.5);
+        let dm = miter * (0.5 * feather * stretch);
+        mesh.colored_vertex(p - dm, color(p));
+        mesh.colored_vertex(p + dm, Color32::TRANSPARENT);
+    }
+    for t in tris {
+        mesh.add_triangle(t[0] * 2, t[1] * 2, t[2] * 2);
+    }
+    for i in 0..n as u32 {
+        let j = (i + 1) % n as u32;
+        mesh.add_triangle(i * 2, j * 2, j * 2 + 1);
+        mesh.add_triangle(i * 2, j * 2 + 1, i * 2 + 1);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 /// Paint `icon` into the square `rect`. Outline icons use a 2/24
 /// stroke with round caps and joins; `fill` paints the outline
 /// filled too (the favourite star). Brand marks are filled: the
-/// first subpath in `color`, later ones (holes) in `hole`. Each icon
-/// casts the same soft drop shadow as text.
+/// first subpath in `color`, later ones (holes) in `hole`.
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, fill: bool, hole: Color32) {
+    let ppp = painter.ctx().pixels_per_point().max(0.5);
+    // One soft shadow copy, offset a fraction of a pixel and well
+    // under half strength. The two whole-pixel text steps at 60%
+    // doubled every icon edge into a rough staircase: an icon
+    // stroke is ~1.3 device pixels, so the shadow was nearly as
+    // dark as the stroke and exactly one pixel off it.
     if let Some(shadow) = TextDepth::icon_shadow(painter.ctx(), color) {
-        for (offset, k) in step_offsets(painter.ctx().pixels_per_point())
-            .into_iter()
-            .rev()
-        {
-            draw(
-                painter,
-                rect.translate(offset),
-                icon,
-                shadow.gamma_multiply(k),
-                fill,
-                None,
-            );
-        }
+        let offset = Vec2::new(0.3, 0.75) / ppp;
+        draw(
+            painter,
+            rect.translate(offset),
+            icon,
+            shadow.gamma_multiply(0.25),
+            fill,
+            None,
+            ppp,
+        );
     }
-    draw(painter, rect, icon, color, fill, Some(hole));
+    draw(painter, rect, icon, color, fill, Some(hole), ppp);
 }
 
 /// One pass of `paint`; `hole: None` draws the silhouette only.
@@ -195,11 +283,13 @@ fn draw(
     color: Color32,
     fill: bool,
     hole: Option<Color32>,
+    ppp: f32,
 ) {
     let g = geometry(icon);
     let s = rect.width().min(rect.height()) / 24.0;
-    let origin = rect.center() - eframe::egui::vec2(12.0 * s, 12.0 * s);
+    let origin = rect.center() - Vec2::splat(12.0 * s);
     let map = |p: [f32; 2]| Pos2::new(origin.x + p[0] * s, origin.y + p[1] * s);
+    let feather = 1.0 / ppp;
     if icon.is_brand() {
         for (k, (sub, tris)) in g.subs.iter().zip(&g.tris).enumerate() {
             let c = match (k, hole) {
@@ -207,36 +297,20 @@ fn draw(
                 (_, Some(h)) => h,
                 (_, None) => break,
             };
-            let mut mesh = Mesh::default();
-            for p in &sub.points {
-                mesh.colored_vertex(map(*p), c);
-            }
-            for t in tris {
-                mesh.add_triangle(t[0], t[1], t[2]);
-            }
-            painter.add(Shape::mesh(mesh));
+            let pts: Vec<Pos2> = sub.points.iter().map(|p| map(*p)).collect();
+            feathered_polygon(painter, &pts, tris, feather, &|_| c);
         }
         return;
     }
-    let w = (2.0 * s).max(1.0);
+    // 2/24 of the icon, but never under ~1.25 device pixels: a
+    // thinner stroke is all feather and no core, so it washes out
+    // and the shadow edge takes over.
+    let w = (2.0 * s).max(1.25 / ppp);
     let silhouette = hole.is_none();
-    for sub in &g.subs {
+    for (sub, tris) in g.subs.iter().zip(&g.tris) {
         let pts: Vec<Pos2> = sub.points.iter().map(|p| map(*p)).collect();
         if fill && sub.closed && pts.len() > 2 {
-            let mut mesh = Mesh::default();
-            let c = pts
-                .iter()
-                .fold(eframe::egui::Vec2::ZERO, |acc, p| acc + p.to_vec2())
-                / pts.len() as f32;
-            mesh.colored_vertex(c.to_pos2(), color);
-            for p in &pts {
-                mesh.colored_vertex(*p, color);
-            }
-            let n = pts.len() as u32;
-            for i in 0..n {
-                mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
-            }
-            painter.add(Shape::mesh(mesh));
+            feathered_polygon(painter, &pts, tris, feather, &|_| color);
             if silhouette {
                 continue;
             }
@@ -245,17 +319,35 @@ fn draw(
             painter.circle_filled(pts[0], w / 2.0, color);
             continue;
         }
+        if pts.is_empty() {
+            continue;
+        }
         let stroke = Stroke::new(w, color);
         if sub.closed {
             painter.add(Shape::closed_line(pts.clone(), stroke));
         } else {
             painter.add(Shape::line(pts.clone(), stroke));
         }
-        // Round joins and caps; a translucent shadow skips them so
-        // the overlaps don't show as darker beads.
+        // Round caps and joins (egui strokes join with a plain
+        // miter). Only where the path actually turns: a disc on
+        // every flattened curve point is wasted tessellation, and
+        // with a translucent colour the overlaps bead. A
+        // translucent shadow skips them entirely so its overlaps
+        // don't show as darker beads.
         if !silhouette {
-            for p in &pts {
-                painter.circle_filled(*p, w / 2.0, color);
+            let n = pts.len();
+            for i in 0..n {
+                let cap = !sub.closed && (i == 0 || i == n - 1);
+                let turn = if sub.closed || (i > 0 && i + 1 < n) {
+                    let d1 = (pts[i] - pts[(i + n - 1) % n]).normalized();
+                    let d2 = (pts[(i + 1) % n] - pts[i]).normalized();
+                    d1.dot(d2) < 0.94
+                } else {
+                    false
+                };
+                if cap || turn {
+                    painter.circle_filled(pts[i], w / 2.0, color);
+                }
             }
         }
     }

@@ -17,6 +17,7 @@ use super::dialogs::{self, CredentialOutcome, CredentialSpec, CredentialState};
 use super::fonts::{mono, sans, Weight};
 use super::icons::{self, Icon};
 use super::jobs::Job;
+use super::layout::{self, space};
 use super::neu::{self, Depth};
 use super::notices::Notices;
 use super::style::Theme;
@@ -28,6 +29,20 @@ use super::wipe;
 use crate::logic::strength;
 use crate::model::VaultPayload;
 use crate::service::{Service, Unlocked};
+
+/// Lock card width cap. The credit block below uses the same cap
+/// (see `creator::credit`), so card and credit share left/right
+/// edges; the window margin either side is `space::XL`.
+const CARD_W: f32 = 448.0;
+/// Smallest card width before the card stops shrinking.
+const CARD_W_MIN: f32 = 240.0;
+/// Logo box in the card header, centred on the card axis. The
+/// one shared `sidebar::logo` draws it — identical navy tile +
+/// violet A in light and dark; no tint or overlay here.
+const LOGO: f32 = layout::ICON_BTN_L + layout::ICON_COL + space::XXS;
+/// Height of the credit block under the card: icon-button row,
+/// gap, support row (mirrors `creator::credit`).
+const CREDIT_H: f32 = layout::ICON_BTN + space::XXS + layout::TEXT_ROW_H;
 
 enum Stage {
     Boot,
@@ -96,6 +111,8 @@ pub struct LockScreen {
     boot_job: Job<Result<bool, String>>,
     /// The payload to open once the recovery key card is dismissed.
     pending_open: Option<Value>,
+    /// Last frame's card height, for optical centring.
+    card_h: f32,
 }
 
 impl LockScreen {
@@ -131,6 +148,7 @@ impl LockScreen {
             reset_job: Job::default(),
             boot_job: Job::default(),
             pending_open: None,
+            card_h: 440.0,
         };
         s.boot(ctx, svc);
         s
@@ -300,17 +318,20 @@ impl LockScreen {
 
         // Theme toggle, top right.
         let toggle = Rect::from_min_size(
-            Pos2::new(area.right() - 24.0 - 44.0, area.top() + 24.0),
-            Vec2::splat(44.0),
+            Pos2::new(
+                area.right() - space::XL - layout::ICON_BTN_L,
+                area.top() + space::XL,
+            ),
+            Vec2::splat(layout::ICON_BTN_L),
         );
         let (icon, tip) = if th.dark {
             (Icon::Sun, "Switch to light mode")
         } else {
             (Icon::Moon, "Switch to dark mode")
         };
-        if Button::icon_only(icon, 44.0)
-            .size(44.0, 0.0, 14.0)
-            .icon_size(18.0)
+        if Button::icon_only(icon, layout::ICON_BTN_L)
+            .size(layout::ICON_BTN_L, 0.0, layout::RADIUS_CTRL)
+            .icon_size(layout::ICON)
             .tooltip(tip)
             .show_at(ui, th, toggle, Id::unique("lock-theme"))
             .clicked()
@@ -333,8 +354,16 @@ impl LockScreen {
             .show(ui, |ui| {
                 ui.set_min_height(area.height());
                 ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.add_space(56.0);
-                    let card_w = 448.0f32.min(ui.available_width() - 48.0);
+                    // One composed block — card, gap, credit bar —
+                    // optically centred in the window at any size:
+                    // no card pinned to the top, no footer stranded
+                    // at the bottom. Card height is last frame's
+                    // measured height (settles in one frame).
+                    let block_h = self.card_h + space::XL + CREDIT_H;
+                    let top = ((area.height() - block_h) / 2.0).max(space::L);
+                    ui.add_space(top);
+                    let card_w =
+                        CARD_W.min((ui.available_width() - 2.0 * space::XL).max(CARD_W_MIN));
                     let bg = ui.painter().add(egui::Shape::Noop);
                     let start = ui.cursor().min;
                     let inner = ui
@@ -342,10 +371,10 @@ impl LockScreen {
                             UiBuilder::new()
                                 .max_rect(Rect::from_min_size(
                                     Pos2::new(
-                                        area.center().x - card_w / 2.0 + 32.0 + shake,
-                                        start.y + 32.0,
+                                        area.center().x - card_w / 2.0 + layout::CARD_PAD + shake,
+                                        start.y + layout::CARD_PAD,
                                     ),
-                                    Vec2::new(card_w - 64.0, 4000.0),
+                                    Vec2::new(card_w - 2.0 * layout::CARD_PAD, 4000.0),
                                 ))
                                 .layout(Layout::top_down(Align::Min)),
                             |ui| self.card(ui, th, svc, notices),
@@ -353,19 +382,44 @@ impl LockScreen {
                         .response
                         .rect;
                     let card = Rect::from_min_max(
-                        Pos2::new(inner.left() - 32.0, start.y),
-                        Pos2::new(inner.right() + 32.0, inner.bottom() + 32.0),
+                        Pos2::new(inner.left() - layout::CARD_PAD, start.y),
+                        Pos2::new(
+                            inner.right() + layout::CARD_PAD,
+                            inner.bottom() + layout::CARD_PAD,
+                        ),
                     );
-                    ui.painter()
-                        .set(bg, neu::surface_shape(th, card, 22.0, Depth::Raised, th.bg));
+                    ui.painter().set(
+                        bg,
+                        neu::surface_shape(th, card, layout::RADIUS_CARD, Depth::Raised, th.bg),
+                    );
                     ui.allocate_rect(
                         Rect::from_min_max(Pos2::new(card.left(), start.y), card.max),
                         Sense::hover(),
                     );
-                    let remaining = (area.bottom() - ui.cursor().min.y - 90.0).max(32.0);
-                    ui.add_space(remaining);
-                    super::creator::credit(ui, th, notices);
-                    ui.add_space(20.0);
+                    self.card_h = card.height();
+                    // Credit bar directly under the card, same
+                    // width, same left/right edges — one composed
+                    // block. Laid out in a zone CARD_W + 2*XL wide
+                    // centred on the card axis: `creator::credit`
+                    // subtracts the 2*XL window margin itself, so
+                    // its rows come out exactly card_w wide (at
+                    // rest; the shake offset is the card's alone).
+                    ui.add_space(space::XL);
+                    let credit_zone = Rect::from_min_size(
+                        Pos2::new(
+                            area.center().x - (card_w + 2.0 * space::XL) / 2.0,
+                            ui.cursor().min.y,
+                        ),
+                        Vec2::new(card_w + 2.0 * space::XL, CREDIT_H),
+                    );
+                    ui.scope_builder(
+                        UiBuilder::new()
+                            .max_rect(credit_zone)
+                            .layout(Layout::top_down(Align::Center)),
+                        |ui| super::creator::credit(ui, th, notices),
+                    );
+                    ui.allocate_rect(credit_zone, Sense::hover());
+                    ui.add_space(space::L);
                 });
             });
 
@@ -373,7 +427,7 @@ impl LockScreen {
             let spec = CredentialSpec {
                 id: "reset-vault",
                 title: "Reset Local Vault?",
-                description: "This permanently erases the encrypted vault on this device so you can start fresh. Existing encrypted entries cannot be recovered unless you exported a backup. Enter your master password or recovery key to prove this vault is yours.",
+                description: "This permanently deletes your vault on this computer so you can start fresh. Everything in it will be gone unless you saved a backup first. Enter your master password or recovery key to prove this vault is yours.",
                 action_label: "Erase & Start Fresh",
                 allow_recovery: true,
                 prefer_recovery: false,
@@ -398,14 +452,23 @@ impl LockScreen {
 
     fn header(&self, ui: &mut Ui, th: &Theme, subtitle: &str) {
         ui.vertical_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(LOGO), Sense::hover());
             super::vault::sidebar::logo(ui, th, rect);
-            ui.add_space(14.0);
+            ui.add_space(space::S);
             super::widgets::text(ui, "AetherVault", sans(24.0, Weight::Bold), th.text);
-            ui.add_space(4.0);
-            super::widgets::text(ui, subtitle, sans(13.0, Weight::Regular), th.muted);
+            ui.add_space(space::XXS);
+            ui.set_max_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(subtitle)
+                        .font(sans(13.0, Weight::Regular))
+                        .color(th.muted),
+                )
+                .wrap()
+                .halign(egui::Align::Center),
+            );
         });
-        ui.add_space(26.0);
+        ui.add_space(space::XL);
     }
 
     fn caps_hint(ui: &mut Ui, th: &Theme, has_focus: bool) {
@@ -418,7 +481,7 @@ impl LockScreen {
         let ctx = ui.ctx().clone();
         match &self.stage {
             Stage::Boot => {
-                ui.add_space(120.0);
+                ui.add_space(3.0 * space::XXL + space::XL);
             }
             Stage::BootError => {
                 dialogs::title_row(
@@ -428,12 +491,12 @@ impl LockScreen {
                     "Couldn't check for your vault",
                     true,
                 );
-                super::widgets::para(ui, "Something went wrong while looking for the vault file on this device. Your vault has NOT been changed — don't create a new one over it. Try again.", 13.0, th.muted);
-                ui.add_space(20.0);
+                super::widgets::para(ui, "Something went wrong while looking for your vault on this computer. Your vault has NOT been changed, so don't create a new one over it. Try again.", 13.0, th.muted);
+                ui.add_space(space::L);
                 if Button::new("Retry")
                     .primary()
                     .width(ui.available_width())
-                    .size(48.0, 0.0, 16.0)
+                    .size(layout::BTN_H, 0.0, layout::RADIUS_CTRL)
                     .font(sans(14.0, Weight::SemiBold))
                     .show(ui, th)
                     .clicked()
@@ -468,6 +531,7 @@ impl LockScreen {
             field::label(ui, th, "Master Password");
             let mut reveal = self.reveal;
             let out = Field::new("unlock-password", &mut self.password)
+                .size(layout::FIELD_H, 14.0)
                 .hint("Enter master password")
                 .password(&mut reveal)
                 .leading(Icon::Lock)
@@ -484,6 +548,7 @@ impl LockScreen {
         } else {
             field::label(ui, th, "Recovery Key");
             let out = Field::new("unlock-recovery", &mut self.recovery)
+                .size(layout::FIELD_H, 14.0)
                 .hint("AEV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
                 .mono()
                 .leading(Icon::KeyRound)
@@ -501,48 +566,44 @@ impl LockScreen {
             field::message(ui, th.danger, &self.error);
         }
         if self.damaged {
-            ui.add_space(14.0);
+            ui.add_space(space::S);
             self.notice_box(
                 ui,
                 th,
-                "Your vault file appears damaged",
-                "Retrying the password won't fix this. If you have an .aevbackup export, use \"Reset local vault\" below, then restore from that backup on the setup screen. Without a backup, resetting starts a fresh, empty vault.",
+                "Your vault looks damaged",
+                "Trying the password again won't fix this. If you saved a backup file (.aevbackup), use \"Reset local vault\" below, then restore from that backup. Without a backup, resetting starts a fresh, empty vault.",
                 th.danger,
             );
         }
         if lock_left > 0 && password_mode {
-            ui.add_space(14.0);
+            ui.add_space(space::S);
             let t = if lock_left >= 60 {
                 format!("{}m {}s", lock_left / 60, lock_left % 60)
             } else {
                 format!("{lock_left}s")
             };
-            super::widgets::para(ui, &format!("Too many failed attempts — password unlock is paused for {t}. Your recovery key still works."), 12.0, th.warning);
+            super::widgets::para(ui, &format!("Too many wrong tries, so password unlock is paused for {t}. Your recovery key still works."), 12.0, th.warning);
         }
-        ui.add_space(22.0);
+        ui.add_space(space::L);
         let can = !busy
             && if password_mode {
                 !self.password.is_empty() && lock_left == 0
             } else {
                 !self.recovery.trim().is_empty()
             };
-        let label = if busy {
-            "Decrypting..."
-        } else {
-            "Unlock Vault"
-        };
+        let label = if busy { "Unlocking..." } else { "Unlock Vault" };
         let b = Button::new(label)
             .icon(Icon::Lock)
             .primary()
             .width(ui.available_width())
-            .size(50.0, 0.0, 16.0)
+            .size(layout::BTN_H, 0.0, layout::RADIUS_CTRL)
             .font(sans(14.0, Weight::SemiBold))
             .enabled(can)
             .show(ui, th);
         if can && (b.clicked() || submitted) {
             self.start_unlock(&ctx, svc);
         }
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         ui.vertical_centered(|ui| {
             let switch = if password_mode {
                 "Use Recovery Key instead"
@@ -552,7 +613,7 @@ impl LockScreen {
             if Button::new(switch)
                 .icon(Icon::KeyRound)
                 .kind(Kind::Link)
-                .size(28.0, 0.0, 8.0)
+                .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
                 .font(sans(12.0, Weight::SemiBold))
                 .enabled(!busy)
                 .show(ui, th)
@@ -566,10 +627,10 @@ impl LockScreen {
                 self.error.clear();
                 self.focus_next = true;
             }
-            ui.add_space(4.0);
+            ui.add_space(space::XXS);
             if Button::new("Reset local vault")
                 .kind(Kind::Ghost)
-                .size(28.0, 0.0, 8.0)
+                .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
                 .font(sans(12.0, Weight::Medium))
                 .enabled(!busy)
                 .show(ui, th)
@@ -590,7 +651,7 @@ impl LockScreen {
         } else {
             let key = Zeroizing::new(self.recovery.trim().to_string());
             if key.len() < 33 {
-                self.fail("Enter your full recovery key — 33 characters including the AEV prefix and dashes.".into());
+                self.fail("That key looks too short. Enter the full recovery key, including the AEV at the start and the dashes.".into());
                 return;
             }
             self.unlock_job = Job::start(ctx, move || (svc.unlock_recovery(&key), true));
@@ -600,16 +661,22 @@ impl LockScreen {
     fn notice_box(&self, ui: &mut Ui, th: &Theme, title: &str, body: &str, color: egui::Color32) {
         let bg = ui.painter().add(egui::Shape::Noop);
         let inner = egui::Frame::NONE
-            .inner_margin(egui::Margin::same(14))
+            .inner_margin(egui::Margin::same(space::M as i8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 super::widgets::text(ui, title, sans(13.0, Weight::SemiBold), color);
-                ui.add_space(4.0);
+                ui.add_space(space::XXS);
                 super::widgets::para(ui, body, 12.0, th.muted);
             });
         ui.painter().set(
             bg,
-            neu::surface_shape(th, inner.response.rect, 14.0, Depth::InsetSm, th.bg),
+            neu::surface_shape(
+                th,
+                inner.response.rect,
+                layout::RADIUS_CTRL,
+                Depth::InsetSm,
+                th.bg,
+            ),
         );
     }
 
@@ -619,12 +686,13 @@ impl LockScreen {
         self.header(
             ui,
             th,
-            "Create a local encrypted vault · Offline & zero-knowledge",
+            "Your passwords stay on this computer · No account, no internet needed",
         );
         let focus = std::mem::take(&mut self.focus_next);
         field::label(ui, th, "Master Password");
         let mut reveal = self.setup_reveal;
         let out = Field::new("setup-pw", &mut self.setup_pw)
+            .size(layout::FIELD_H, 14.0)
             .hint("Minimum 8 characters")
             .password(&mut reveal)
             .error(!self.setup_pw_error.is_empty())
@@ -640,13 +708,14 @@ impl LockScreen {
             field::message(ui, th.danger, &self.setup_pw_error);
         }
         if !self.setup_pw.is_empty() {
-            ui.add_space(10.0);
+            ui.add_space(space::XS);
             let s = strength::evaluate(&self.setup_pw, &[]);
             meter(ui, th, Some(&s), false);
         }
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         field::label(ui, th, "Confirm Master Password");
         let out2 = Field::new("setup-confirm", &mut self.setup_confirm)
+            .size(layout::FIELD_H, 14.0)
             .hint("Re-enter master password")
             .masked(!self.setup_reveal)
             .error(!self.setup_confirm_error.is_empty())
@@ -663,24 +732,25 @@ impl LockScreen {
         if !self.error.is_empty() {
             field::message(ui, th.danger, &self.error);
         }
-        ui.add_space(22.0);
+        ui.add_space(space::L);
         let can = !busy && !self.setup_pw.is_empty() && !self.setup_confirm.is_empty();
         let b = Button::new(if busy {
-            "Encrypting Vault..."
+            "Creating your vault..."
         } else {
-            "Create Encrypted Vault"
+            "Create My Vault"
         })
         .icon(Icon::ShieldCheck)
         .primary()
         .width(ui.available_width())
-        .size(50.0, 0.0, 16.0)
+        .size(layout::BTN_H, 0.0, layout::RADIUS_CTRL)
         .font(sans(14.0, Weight::SemiBold))
         .enabled(can)
         .show(ui, th);
         if can && (b.clicked() || out2.submitted) {
             self.error.clear();
             if self.setup_pw != self.setup_confirm {
-                self.setup_confirm_error = "Master passwords do not match.".into();
+                self.setup_confirm_error =
+                    "Those passwords don't match. Type the same password in both boxes.".into();
             } else if let Some(problem) =
                 strength::master_password_problem(&self.setup_pw, "Master password")
             {
@@ -696,12 +766,12 @@ impl LockScreen {
                 });
             }
         }
-        ui.add_space(14.0);
+        ui.add_space(space::S);
         ui.vertical_centered(|ui| {
-            if Button::new("Restore from .aevbackup file")
+            if Button::new("Restore from a backup file")
                 .icon(Icon::Upload)
                 .kind(Kind::Link)
-                .size(30.0, 0.0, 8.0)
+                .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
                 .font(sans(12.0, Weight::SemiBold))
                 .enabled(!busy)
                 .show(ui, th)
@@ -715,7 +785,7 @@ impl LockScreen {
     fn pick_backup(&mut self) {
         use crate::platform::files;
         let Some(path) = files::open(
-            "Restore encrypted backup",
+            "Restore from backup",
             &files::Filter {
                 name: "AetherVault backup",
                 extensions: &["aevbackup", "json"],
@@ -740,7 +810,7 @@ impl LockScreen {
                 )
         });
         if !valid {
-            self.error = "Selected file is not a valid AetherVault .aevbackup file.".into();
+            self.error = "That file isn't an AetherVault backup. Pick a .aevbackup file you saved from AetherVault.".into();
             return;
         }
         let exported = parsed
@@ -768,19 +838,20 @@ impl LockScreen {
             return;
         };
         let (backup, exported) = (backup.clone(), exported.clone());
-        dialogs::title_row(ui, th, Icon::Upload, "Restore Encrypted Backup", false);
+        dialogs::title_row(ui, th, Icon::Upload, "Restore From Backup", false);
         super::widgets::text(
             ui,
             &format!("Backup from {exported}"),
             sans(12.0, Weight::Regular),
             th.muted,
         );
-        ui.add_space(18.0);
+        ui.add_space(space::M);
         let focus = std::mem::take(&mut self.focus_next);
         let mut reveal = self.restore_reveal;
-        field::label(ui, th, "Backup Decryption Password");
+        field::label(ui, th, "Backup Password");
         let o1 = Field::new("restore-bk-pw", &mut self.restore_pw)
-            .hint("Password used when exporting")
+            .size(layout::FIELD_H, 14.0)
+            .hint("The password you set for this backup")
             .password(&mut reveal)
             .error(!self.restore_pw_error.is_empty())
             .enabled(!busy)
@@ -793,9 +864,10 @@ impl LockScreen {
         if !self.restore_pw_error.is_empty() {
             field::message(ui, th.danger, &self.restore_pw_error);
         }
-        ui.add_space(14.0);
+        ui.add_space(space::M);
         field::label(ui, th, "Master Password for This Device");
         let o2 = Field::new("restore-new-pw", &mut self.restore_new)
+            .size(layout::FIELD_H, 14.0)
             .hint("Minimum 8 characters")
             .masked(!self.restore_reveal)
             .error(!self.restore_new_error.is_empty())
@@ -805,7 +877,7 @@ impl LockScreen {
             self.restore_new_error.clear();
         }
         if !self.restore_new.is_empty() {
-            ui.add_space(8.0);
+            ui.add_space(space::XS);
             meter(
                 ui,
                 th,
@@ -816,9 +888,10 @@ impl LockScreen {
         if !self.restore_new_error.is_empty() {
             field::message(ui, th.danger, &self.restore_new_error);
         }
-        ui.add_space(14.0);
+        ui.add_space(space::M);
         field::label(ui, th, "Confirm Master Password");
         let o3 = Field::new("restore-confirm-pw", &mut self.restore_confirm)
+            .size(layout::FIELD_H, 14.0)
             .hint("Re-enter the master password")
             .masked(!self.restore_reveal)
             .error(!self.restore_confirm_error.is_empty())
@@ -838,19 +911,19 @@ impl LockScreen {
         if !self.error.is_empty() {
             field::message(ui, th.danger, &self.error);
         }
-        ui.add_space(22.0);
+        ui.add_space(space::L);
         let mut back = false;
         let mut go = false;
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 12.0) / 2.0;
+            let w = (ui.available_width() - space::S) / 2.0;
             back = Button::new("Back")
                 .width(w)
-                .size(48.0, 0.0, 16.0)
+                .size(layout::BTN_H, 0.0, layout::RADIUS_CTRL)
                 .font(sans(13.0, Weight::SemiBold))
                 .enabled(!busy)
                 .show(ui, th)
                 .clicked();
-            ui.add_space(12.0);
+            ui.add_space(space::S);
             let can = !busy
                 && !self.restore_pw.is_empty()
                 && !self.restore_new.is_empty()
@@ -858,11 +931,11 @@ impl LockScreen {
             go = Button::new(if busy {
                 "Restoring..."
             } else {
-                "Decrypt & Restore"
+                "Restore My Vault"
             })
             .primary()
             .width(w)
-            .size(48.0, 0.0, 16.0)
+            .size(layout::BTN_H, 0.0, layout::RADIUS_CTRL)
             .font(sans(13.0, Weight::SemiBold))
             .enabled(can)
             .show(ui, th)
@@ -883,7 +956,8 @@ impl LockScreen {
         }
         if go {
             if self.restore_new != self.restore_confirm {
-                self.restore_confirm_error = "Master passwords do not match.".into();
+                self.restore_confirm_error =
+                    "Those passwords don't match. Type the same password in both boxes.".into();
                 return;
             }
             if let Some(p) = strength::master_password_problem(&self.restore_new, "Master password")
@@ -920,27 +994,45 @@ impl LockScreen {
         dialogs::title_row(ui, th, Icon::KeyRound, "Save Your Recovery Key", false);
         super::widgets::para(
             ui,
-            "Shown once at setup · Unlocks your vault if you forget your master password",
+            "This is the only time you'll see it · It opens your vault if you forget your master password",
             12.0,
             th.muted,
         );
-        ui.add_space(18.0);
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
-        neu::surface(ui.painter(), th, rect, 16.0, Depth::Inset, th.bg);
-        let g = super::widgets::galley(ui, &key, mono(15.0, Weight::Bold), th.accent);
+        ui.add_space(space::M);
+        let g = super::widgets::wrap_galley_anywhere(
+            ui,
+            &key,
+            mono(15.0, Weight::Bold),
+            th.accent,
+            (ui.available_width() - 2.0 * space::M).max(80.0),
+        );
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(
+                ui.available_width(),
+                (g.size().y + 2.0 * space::M).max(2.0 * space::XXL),
+            ),
+            Sense::hover(),
+        );
+        neu::surface(
+            ui.painter(),
+            th,
+            rect,
+            layout::RADIUS_CTRL,
+            Depth::Inset,
+            th.bg,
+        );
         ui.painter()
             .galley(rect.center() - g.size() / 2.0, g, th.accent);
-        ui.add_space(14.0);
+        ui.add_space(space::S);
         let copied = self
             .copied_at
             .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 12.0) / 2.0;
+            let w = (ui.available_width() - space::S) / 2.0;
             if Button::new(if copied { "Copied" } else { "Copy Key" })
                 .icon(if copied { Icon::Check } else { Icon::Copy })
                 .width(w)
-                .size(42.0, 0.0, 14.0)
+                .size(layout::BTN_H_S, 0.0, layout::RADIUS_CTRL)
                 .show(ui, th)
                 .clicked()
             {
@@ -950,27 +1042,51 @@ impl LockScreen {
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(1600));
             }
-            ui.add_space(12.0);
+            ui.add_space(space::S);
             if Button::new("Save as .txt")
                 .icon(Icon::Download)
                 .width(w)
-                .size(42.0, 0.0, 14.0)
+                .size(layout::BTN_H_S, 0.0, layout::RADIUS_CTRL)
                 .show(ui, th)
                 .clicked()
             {
                 save_recovery_file(&key, "Created", notices);
             }
         });
-        ui.add_space(10.0);
-        super::widgets::para(ui, "This copy is not cleared automatically, so the key can't be lost before you've saved it — it stays in the Windows clipboard history (Win+V) until you copy something else.", 11.0, th.muted);
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-            icons::paint(ui.painter(), r, Icon::ShieldAlert, th.warning, false, th.bg);
-            ui.add_space(10.0);
-            ui.vertical(|ui| super::widgets::para(ui, "AetherVault runs fully offline, with no servers and no password resets. Without your master password or this recovery key, encrypted entries cannot be recovered.", 12.0, th.muted));
+        ui.add_space(space::XS);
+        super::widgets::para(ui, "The copied key stays in your Windows clipboard history (Win+V) until you copy something else, so it can't disappear before you've saved it.", 11.0, th.muted);
+        ui.add_space(space::S);
+        ui.horizontal_top(|ui| {
+            // Icon column + gap + text measured to the remaining
+            // width: the paragraph never claims the full row.
+            let text_w =
+                (ui.available_width() - layout::ICON_COL - space::XS).max(80.0);
+            let g = super::widgets::wrap_galley(
+                ui,
+                "AetherVault works fully offline. There is no company server and no way to reset a forgotten password. If you lose both your master password and this recovery key, nobody can get your passwords back.",
+                sans(12.0, Weight::Regular),
+                th.muted,
+                text_w,
+            );
+            let (col, _) =
+                ui.allocate_exact_size(Vec2::new(layout::ICON_COL, g.size().y), Sense::hover());
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(
+                    Pos2::new(col.center().x, col.top() + layout::ICON / 2.0),
+                    Vec2::splat(layout::ICON),
+                ),
+                Icon::ShieldAlert,
+                th.warning,
+                false,
+                th.bg,
+            );
+            ui.add_space(space::XS);
+            let (trect, _) =
+                ui.allocate_exact_size(Vec2::new(text_w, g.size().y), Sense::hover());
+            ui.painter().galley(trect.min, g, th.muted);
         });
-        ui.add_space(14.0);
+        ui.add_space(space::S);
         let mut confirmed = self.saved_confirmed;
         switch_row(
             ui,
@@ -981,13 +1097,13 @@ impl LockScreen {
             true,
         );
         self.saved_confirmed = confirmed;
-        ui.add_space(18.0);
+        ui.add_space(space::M);
         if Button::new("Open My Vault")
             .icon(Icon::ArrowRight)
             .icon_after()
             .primary()
             .width(ui.available_width())
-            .size(50.0, 0.0, 16.0)
+            .size(layout::BTN_H, 0.0, layout::RADIUS_CTRL)
             .font(sans(14.0, Weight::SemiBold))
             .enabled(self.saved_confirmed)
             .show(ui, th)
@@ -1016,10 +1132,12 @@ pub fn save_recovery_file(key: &str, when: &str, notices: &mut Notices) {
         return;
     };
     let text = Zeroizing::new(format!(
-        "AetherVault Emergency Recovery Key\n===================================\n\nStore this key offline in a safe place (printed or hardware-backed).\nIt replaces any previous recovery key for this local vault.\n\nRecovery Key: {key}\n{when}: {}",
+        "AetherVault Emergency Recovery Key\n===================================\n\nKeep this key somewhere safe and offline. Printed on paper is a good choice.\nIt replaces any older recovery key for this vault.\n\nRecovery Key: {key}\n{when}: {}",
         crate::vault::backup::iso8601_utc(crate::vault::now_unix())
     ));
     if std::fs::write(&path, text.as_bytes()).is_err() {
-        notices.toast("Could not save the recovery key file.");
+        notices.toast(
+            "Couldn't save that file. Try again, or copy the key and paste it somewhere safe.",
+        );
     }
 }

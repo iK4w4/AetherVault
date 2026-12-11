@@ -44,15 +44,15 @@ pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("The 1Password export is empty.".into());
+        return Err("That 1Password export is empty. Export it again and pick the new file.".into());
     }
     if trimmed.starts_with("PK\u{3}\u{4}") {
-        return Err("This .1pux archive is compressed. Extract export.data from the .1pux archive or export as CSV/JSON from 1Password.".into());
+        return Err("That .1pux file is a packed archive AetherVault can't open directly. In 1Password, export as CSV or JSON instead, then import that file.".into());
     }
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         let data: Value = serde_json::from_str(trimmed).map_err(|_| {
             ImportError::from(
-                "Invalid JSON syntax in 1Password export. Check that the full file was pasted.",
+                "That doesn't look like a complete 1Password export. Make sure you picked or pasted the whole file.",
             )
         })?;
         return Ok(import_json(&data));
@@ -91,7 +91,7 @@ fn import_json(data: &Value) -> ImportResult {
     let empty = Value::Object(Default::default());
     for item in &raw_items {
         if !item.is_object() {
-            skipped.push("Skipped an unreadable item in the export.".to_string());
+            skipped.push("Skipped one item that couldn't be read.".to_string());
             continue;
         }
         let overview = item
@@ -338,11 +338,11 @@ fn import_json(data: &Value) -> ImportResult {
 fn import_csv(raw: &str) -> Imported {
     let rows = parse_rows(raw, false);
     if rows.len() < 2 {
-        return Err("Unrecognized 1Password export format.".into());
+        return Err("AetherVault doesn't recognize that file as a 1Password export. Check the format you picked above matches the file.".into());
     }
     let cols = Columns::new(&rows[0]);
     if !cols.has("title") && !cols.has("username") && !cols.has("password") {
-        return Err("CSV headers do not match a 1Password export.".into());
+        return Err("That CSV file doesn't look like a 1Password export. Check the format you picked above matches the file.".into());
     }
     let now = now_ms();
     let (mut entries, mut skipped) = (Vec::new(), Vec::new());

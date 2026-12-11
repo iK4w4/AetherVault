@@ -10,6 +10,7 @@ use crate::logic::totp_input;
 use crate::service::{Service, TotpReading};
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
+use crate::ui::layout::{self, space};
 use crate::ui::neu::{self, Depth};
 use crate::ui::style::Theme;
 use crate::ui::widgets::button::Button;
@@ -96,15 +97,26 @@ impl TotpView {
         let mut copy = None;
         match &self.reading {
             Some(Ok(r)) => {
-                let h = if compact { 64.0 } else { 80.0 };
+                // Same card grid as the detail field rows: ring
+                // column at CARD_PAD, Copy BTN_H_XS tall ending
+                // at CARD_PAD with the shared Copy width.
+                let h = if compact {
+                    layout::LIST_ROW_H + space::XS
+                } else {
+                    layout::LIST_ROW_H + space::XL
+                };
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-                neu::surface(ui.painter(), th, rect, 16.0, Depth::Inset, th.bg);
+                neu::surface(ui.painter(), th, rect, layout::RADIUS_CARD, Depth::Inset, th.bg);
                 let now = now_unix();
                 let remaining = self.until_unix.saturating_sub(now).max(1);
                 let period = r.step.max(1);
                 let urgent = remaining <= 5.min((period as f32 * 0.2).ceil() as u64);
-                let radius = if compact { 13.0 } else { 17.0 };
-                let c = Pos2::new(rect.left() + 18.0 + radius, rect.center().y);
+                let radius = if compact {
+                    (layout::ICON_BTN_M - space::XXS) / 2.0
+                } else {
+                    (layout::BTN_H - space::XXS) / 2.0
+                };
+                let c = Pos2::new(rect.left() + layout::CARD_PAD + radius, rect.center().y);
                 ring(
                     ui.painter(),
                     c,
@@ -121,7 +133,7 @@ impl TotpView {
                     if urgent { th.danger } else { th.text },
                 );
                 ui.painter().galley(c - n.size() / 2.0, n, th.text);
-                let x = c.x + radius + 18.0;
+                let x = c.x + radius + space::M;
                 let code = &r.code;
                 let shown = if r.steam || code.len() < 6 {
                     code.to_string()
@@ -131,7 +143,7 @@ impl TotpView {
                 };
                 let label_g = crate::ui::widgets::galley(
                     ui,
-                    "One-Time Verification Code",
+                    "2FA Sign-In Code",
                     sans(12.0, Weight::Medium),
                     th.muted,
                 );
@@ -141,30 +153,54 @@ impl TotpView {
                     mono(if compact { 20.0 } else { 26.0 }, Weight::Bold),
                     th.text,
                 );
-                let top = rect.center().y - (label_g.size().y + 2.0 + code_g.size().y) / 2.0;
+                let top =
+                    rect.center().y - (label_g.size().y + space::XXS + code_g.size().y) / 2.0;
                 icons::paint(
                     ui.painter(),
-                    Rect::from_min_size(Pos2::new(x, top + 1.0), Vec2::splat(13.0)),
+                    Rect::from_min_size(
+                        Pos2::new(x, top + (label_g.size().y - layout::ICON_S) / 2.0),
+                        Vec2::splat(layout::ICON_S),
+                    ),
                     Icon::ShieldCheck,
                     th.accent,
                     false,
                     th.bg,
                 );
                 let lh = label_g.size().y;
+                let copy_w = super::detail::copy_width(ui);
+                // Label and code clip before the Copy button.
+                let clip = Rect::from_min_max(
+                    Pos2::new(x, rect.top()),
+                    Pos2::new(
+                        rect.right() - layout::CARD_PAD - copy_w - space::M,
+                        rect.bottom(),
+                    ),
+                );
+                ui.painter().with_clip_rect(clip).galley(
+                    Pos2::new(x + layout::ICON_S + space::XXS, top),
+                    label_g,
+                    th.muted,
+                );
                 ui.painter()
-                    .galley(Pos2::new(x + 18.0, top), label_g, th.muted);
-                ui.painter()
-                    .galley(Pos2::new(x, top + lh + 2.0), code_g, th.text);
+                    .with_clip_rect(clip)
+                    .galley(Pos2::new(x, top + lh + space::XXS), code_g, th.text);
                 let copied = self
                     .copied_until
                     .is_some_and(|t| t > std::time::Instant::now());
                 let br = Rect::from_min_max(
-                    Pos2::new(rect.right() - 12.0 - 84.0, rect.center().y - 18.0),
-                    Pos2::new(rect.right() - 12.0, rect.center().y + 18.0),
+                    Pos2::new(
+                        rect.right() - layout::CARD_PAD - copy_w,
+                        rect.center().y - layout::BTN_H_XS / 2.0,
+                    ),
+                    Pos2::new(
+                        rect.right() - layout::CARD_PAD,
+                        rect.center().y + layout::BTN_H_XS / 2.0,
+                    ),
                 );
                 let mut b = Button::new(if copied { "Copied" } else { "Copy" })
                     .icon(if copied { Icon::Check } else { Icon::Copy })
-                    .size(36.0, 0.0, 14.0)
+                    .icon_size(layout::ICON_S)
+                    .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
                     .font(sans(12.0, Weight::Medium));
                 b = if copied {
                     b.color(th.success)
@@ -181,25 +217,49 @@ impl TotpView {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
             Some(Err(_)) | None => {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 48.0), Sense::hover());
-                neu::surface(ui.painter(), th, rect, 14.0, Depth::InsetSm, th.bg);
+                let retry_w = crate::ui::widgets::galley(
+                    ui,
+                    "Retry",
+                    sans(12.0, Weight::SemiBold),
+                    th.text,
+                )
+                .size()
+                .x
+                    + 2.0 * space::S
+                    + space::XXS;
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(w, layout::FIELD_H + space::XXS),
+                    Sense::hover(),
+                );
+                neu::surface(ui.painter(), th, rect, layout::RADIUS_CTRL, Depth::InsetSm, th.bg);
                 crate::ui::widgets::text_in(
                     ui,
                     Rect::from_min_max(
-                        Pos2::new(rect.left() + 16.0, rect.top()),
-                        Pos2::new(rect.right() - 90.0, rect.bottom()),
+                        Pos2::new(rect.left() + layout::CARD_PAD, rect.top()),
+                        Pos2::new(
+                            rect.right()
+                                - layout::CARD_PAD
+                                - if compact { 0.0 } else { retry_w + space::M },
+                            rect.bottom(),
+                        ),
                     ),
-                    "Invalid authenticator secret. Check the key in Edit mode.",
+                    "That 2FA setup key doesn't work. Open Edit and check it for typos.",
                     sans(12.0, Weight::Regular),
                     th.danger,
                 );
                 if !compact {
                     let br = Rect::from_min_max(
-                        Pos2::new(rect.right() - 82.0, rect.center().y - 15.0),
-                        Pos2::new(rect.right() - 12.0, rect.center().y + 15.0),
+                        Pos2::new(
+                            rect.right() - layout::CARD_PAD - retry_w,
+                            rect.center().y - layout::BTN_H_XS / 2.0,
+                        ),
+                        Pos2::new(
+                            rect.right() - layout::CARD_PAD,
+                            rect.center().y + layout::BTN_H_XS / 2.0,
+                        ),
                     );
                     if Button::new("Retry")
-                        .size(30.0, 0.0, 10.0)
+                        .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
                         .show_at(ui, th, br, Id::unique("totp-retry"))
                         .clicked()
                     {

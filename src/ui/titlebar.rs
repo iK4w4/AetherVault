@@ -1,7 +1,13 @@
-//! The frameless window's title bar: mark, name, "LOCAL VAULT",
+//! The frameless window's title bar: mark, name, "ON THIS COMPUTER",
 //! drag to move, double-click to maximise, and the three caption
 //! buttons (minimise, maximise/restore, close — close quits).
 //! Also the resize edges a frameless window needs.
+//!
+//! Layout is `ui::layout` tokens only: PANE_PAD_X left inset,
+//! ICON_COL mark, XS gaps, ICON_BTN_L-wide caption buttons
+//! flush with the right edge, everything vertically centred
+//! on the bar height. All painted into exact rects — no flow
+//! layout, so nothing can wrap or drift off the baseline.
 
 use eframe::egui::{
     self, Color32, CursorIcon, Id, Pos2, Rect, ResizeDirection, Sense, Ui, Vec2, ViewportCommand,
@@ -9,11 +15,16 @@ use eframe::egui::{
 
 use super::fonts::{sans, Weight};
 use super::icons::{self, Icon};
-use super::neu::{self, Depth};
+use super::layout::{self, space};
 use super::style::Theme;
 use super::widgets::tooltip;
 
-pub const HEIGHT: f32 = 36.0;
+/// Bar height: the compact button height, so the mark and the
+/// caption glyphs centre on the same row rhythm as the panes.
+pub const HEIGHT: f32 = layout::BTN_H_S;
+/// Caption button width (full bar height, standard Windows
+/// caption proportions at this bar height).
+const CAPTION_W: f32 = layout::ICON_BTN_L;
 
 /// Returns true when the close button was pressed.
 pub fn show(ui: &mut Ui, th: &Theme) -> bool {
@@ -34,29 +45,36 @@ pub fn show(ui: &mut Ui, th: &Theme) -> bool {
         egui::Stroke::new(1.0, th.divider),
     );
 
-    let mark = Rect::from_min_size(
-        Pos2::new(bar.left() + 12.0, bar.center().y - 11.0),
-        Vec2::splat(22.0),
+    // Mark on the PANE_PAD_X inset, centred on the bar; the
+    // glyph is ICON inside it. Name after an XS gap, tag after
+    // an S gap; both centred on the bar, so mark, name and tag
+    // share one baseline row.
+    let mark = Rect::from_center_size(
+        Pos2::new(bar.left() + layout::PANE_PAD_X + layout::ICON_COL / 2.0, bar.center().y),
+        Vec2::splat(layout::ICON_COL),
     );
-    neu::surface(ui.painter(), th, mark, 7.0, Depth::RaisedXs, th.bg);
-    icons::paint(
-        ui.painter(),
-        mark.shrink(5.0),
-        Icon::ShieldCheck,
-        th.accent,
-        false,
-        th.bg,
-    );
+    // The one brand tile, identical in light and dark (see
+    // `sidebar::logo`) — not a theme-tinted glyph tile.
+    super::vault::sidebar::logo(ui, th, mark);
+    // Caption buttons own the right 3xCAPTION_W; nothing may
+    // paint there (XS clear of them).
+    let text_limit = bar.right() - 3.0 * CAPTION_W - space::XS;
+    let name_x = mark.right() + space::XS;
     let name = super::widgets::galley(ui, "AetherVault", sans(13.0, Weight::Bold), th.text);
     let nw = name.size().x;
-    ui.painter().galley(
-        Pos2::new(mark.right() + 10.0, bar.center().y - name.size().y / 2.0),
-        name,
-        th.text,
-    );
+    ui.painter()
+        .with_clip_rect(Rect::from_min_max(
+            Pos2::new(name_x, bar.top()),
+            Pos2::new(text_limit, bar.bottom()),
+        ))
+        .galley(
+            Pos2::new(name_x, bar.center().y - name.size().y / 2.0),
+            name,
+            th.text,
+        );
     let mut job = egui::text::LayoutJob::default();
     job.append(
-        "LOCAL VAULT",
+        "ON THIS COMPUTER",
         0.0,
         egui::TextFormat {
             font_id: sans(10.0, Weight::SemiBold),
@@ -66,14 +84,14 @@ pub fn show(ui: &mut Ui, th: &Theme) -> bool {
         },
     );
     let tag = ui.painter().layout_job(job);
-    ui.painter().galley(
-        Pos2::new(
-            mark.right() + 10.0 + nw + 10.0,
-            bar.center().y - tag.size().y / 2.0,
-        ),
-        tag,
-        th.subtle,
-    );
+    let tag_x = name_x + nw + space::S;
+    if tag_x + tag.size().x <= text_limit {
+        ui.painter().galley(
+            Pos2::new(tag_x, bar.center().y - tag.size().y / 2.0),
+            tag,
+            th.subtle,
+        );
+    }
 
     let mut closed = false;
     let buttons: [(Icon, &str, u8); 3] = [
@@ -90,9 +108,11 @@ pub fn show(ui: &mut Ui, th: &Theme) -> bool {
         (Icon::X, "Close", 2),
     ];
     for (i, (icon, tip, which)) in buttons.iter().enumerate() {
+        // Flush with the right edge, full bar height, glyph
+        // centred: caption row and title row share the centre.
         let r = Rect::from_min_size(
-            Pos2::new(bar.right() - (3 - i) as f32 * 44.0, bar.top()),
-            Vec2::new(44.0, HEIGHT),
+            Pos2::new(bar.right() - (3 - i) as f32 * CAPTION_W, bar.top()),
+            Vec2::new(CAPTION_W, HEIGHT),
         );
         let resp = ui.interact(r, Id::unique(("caption", which)), Sense::click());
         let close = *which == 2;
@@ -110,7 +130,7 @@ pub fn show(ui: &mut Ui, th: &Theme) -> bool {
         };
         icons::paint(
             ui.painter(),
-            Rect::from_center_size(r.center(), Vec2::splat(15.0)),
+            Rect::from_center_size(r.center(), Vec2::splat(layout::ICON_BTN_GLYPH)),
             *icon,
             fg,
             false,
@@ -118,7 +138,7 @@ pub fn show(ui: &mut Ui, th: &Theme) -> bool {
         );
         tooltip::show(ui, th, &resp, tip, true);
         if resp.has_focus() {
-            super::widgets::focus_ring(ui, th, r.shrink(4.0), 6.0);
+            super::widgets::focus_ring(ui, th, r.shrink(space::XXS), space::XS);
         }
         super::widgets::name_widget(&resp, egui::Role::Button, true, tip);
         if resp.clicked() {
@@ -139,6 +159,7 @@ pub fn resize_edges(ui: &mut Ui) {
         return;
     }
     let r = ui.max_rect();
+    // Hit-area slop, not visual layout: 5 pt edges, 10 pt corners.
     let e = 5.0;
     let zones = [
         (

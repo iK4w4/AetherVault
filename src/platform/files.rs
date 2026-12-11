@@ -8,12 +8,12 @@ pub const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 pub fn read_text(path: &Path) -> Result<String, String> {
     let meta =
-        std::fs::metadata(path).map_err(|_| "Could not read the selected file.".to_string())?;
+        std::fs::metadata(path).map_err(|_| "Couldn't read that file. Try picking it again.".to_string())?;
     if meta.len() > MAX_READ_BYTES {
-        return Err("That file is too large (32 MB limit).".to_string());
+        return Err("That file is too large to open (over 32 MB).".to_string());
     }
-    let bytes = std::fs::read(path).map_err(|_| "Could not read the selected file.".to_string())?;
-    String::from_utf8(bytes).map_err(|_| "The selected file is not a text export.".to_string())
+    let bytes = std::fs::read(path).map_err(|_| "Couldn't read that file. Try picking it again.".to_string())?;
+    String::from_utf8(bytes).map_err(|_| "That file isn't a text export AetherVault can read. Pick the export file from your other app.".to_string())
 }
 
 /// A filter: display name and extensions without dots.

@@ -14,13 +14,13 @@ pub fn entry_errors(e: &VaultEntry) -> Vec<(&'static str, &'static str)> {
         Category::Login => {
             let url = e.url.trim();
             if !url.is_empty() && url.chars().any(char::is_whitespace) {
-                errors.push(("url", "Website URL cannot contain spaces."));
+                errors.push(("url", "Website addresses can't contain spaces."));
             }
             let totp = e.totp().trim();
             if !totp.is_empty() && !totp_input::is_valid(totp) {
                 errors.push((
                     "totpSecret",
-                    "Enter a valid Base32 secret (A-Z, 2-7), a Steam secret (steam:// or base64), or an otpauth:// authenticator URI.",
+                    "That doesn't look like a valid 2FA setup key. Paste the key or otpauth:// link exactly as the site gave it to you.",
                 ));
             }
         }

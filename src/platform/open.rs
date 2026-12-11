@@ -4,7 +4,7 @@
 pub fn url(url: &str) -> Result<(), String> {
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-        return Err("Only web links can be opened.".to_string());
+        return Err("That link can't be opened. Only normal web links work.".to_string());
     }
     open_impl(url)
 }
@@ -30,7 +30,7 @@ fn open_impl(url: &str) -> Result<(), String> {
     if code as isize > 32 {
         Ok(())
     } else {
-        Err("Could not open the link.".to_string())
+        Err("Couldn't open that link.".to_string())
     }
 }
 
@@ -40,5 +40,5 @@ fn open_impl(url: &str) -> Result<(), String> {
         .arg(url)
         .spawn()
         .map(|_| ())
-        .map_err(|_| "Could not open the link.".to_string())
+        .map_err(|_| "Couldn't open that link.".to_string())
 }

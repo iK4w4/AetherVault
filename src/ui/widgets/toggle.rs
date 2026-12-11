@@ -5,6 +5,7 @@ use eframe::egui::{self, CursorIcon, Pos2, Rect, Response, Sense, Ui, Vec2};
 
 use super::super::fonts::{sans, Weight};
 use super::super::icons::{self, Icon};
+use super::super::layout::{space, PANE_PAD_X, RADIUS_CTRL, RADIUS_S, TEXT_ROW_H};
 use super::super::neu::{self, Depth};
 use super::super::style::{over, Theme};
 
@@ -16,17 +17,20 @@ pub fn switch_row(
     description: Option<&str>,
     enabled: bool,
 ) -> Response {
-    let width = ui.available_width();
-    let label_g = super::galley(ui, label, sans(14.0, Weight::Medium), th.text);
+    let width = ui.available_width().max(0.0);
+    // Groove: 48x28 pill, knob 20 with an XXS inset each side.
+    let groove_w = 3.0 * space::M;
+    // Text gets the row minus padding and the groove; a long
+    // label wraps instead of running under the switch.
+    let text_w = (width - 2.0 * PANE_PAD_X - space::M - groove_w).max(40.0);
+    let label_g = super::wrap_galley(ui, label, sans(14.0, Weight::Medium), th.text, text_w);
     let desc_g = description.map(|d| {
-        ui.painter().layout(
-            d.to_string(),
-            sans(12.0, Weight::Regular),
-            th.muted,
-            width - 32.0 - 64.0,
-        )
+        ui.painter()
+            .layout(d.to_string(), sans(12.0, Weight::Regular), th.muted, text_w)
     });
-    let h = 24.0 + label_g.size().y + desc_g.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+    let h = 2.0 * space::S
+        + label_g.size().y
+        + desc_g.as_ref().map_or(0.0, |g| g.size().y + space::XXS);
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(width, h.max(48.0)),
         if enabled {
@@ -39,24 +43,24 @@ pub fn switch_row(
     if !enabled {
         painter.multiply_opacity(0.5);
     }
-    neu::surface(&painter, th, rect, 14.0, Depth::InsetSm, th.bg);
-    let text_h = label_g.size().y + desc_g.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+    neu::surface(&painter, th, rect, RADIUS_CTRL, Depth::InsetSm, th.bg);
+    let text_h = label_g.size().y + desc_g.as_ref().map_or(0.0, |g| g.size().y + space::XXS);
     let mut y = rect.center().y - text_h / 2.0;
     let lh = label_g.size().y;
-    painter.galley(Pos2::new(rect.left() + 16.0, y), label_g, th.text);
-    y += lh + 2.0;
+    painter.galley(Pos2::new(rect.left() + PANE_PAD_X, y), label_g, th.text);
+    y += lh + space::XXS;
     if let Some(g) = desc_g {
-        painter.galley(Pos2::new(rect.left() + 16.0, y), g, th.muted);
+        painter.galley(Pos2::new(rect.left() + PANE_PAD_X, y), g, th.muted);
     }
     let groove = Rect::from_center_size(
-        Pos2::new(rect.right() - 16.0 - 24.0, rect.center().y),
-        Vec2::new(48.0, 28.0),
+        Pos2::new(rect.right() - PANE_PAD_X - groove_w / 2.0, rect.center().y),
+        Vec2::new(groove_w, 28.0),
     );
     neu::surface(
         &painter,
         th,
         groove,
-        14.0,
+        RADIUS_CTRL,
         Depth::InsetSm,
         if *on {
             over(th.accent_soft, th.bg)
@@ -65,9 +69,9 @@ pub fn switch_row(
         },
     );
     let knob_x = if *on {
-        groove.left() + 4.0 + 20.0 + 10.0
+        groove.right() - space::XXS - 10.0
     } else {
-        groove.left() + 4.0 + 10.0
+        groove.left() + space::XXS + 10.0
     };
     let knob = Rect::from_center_size(Pos2::new(knob_x, groove.center().y), Vec2::splat(20.0));
     if *on {
@@ -77,7 +81,7 @@ pub fn switch_row(
         neu::surface(&painter, th, knob, 10.0, Depth::RaisedXs, th.bg);
     }
     if enabled && resp.has_focus() {
-        super::focus_ring(ui, th, rect, 14.0);
+        super::focus_ring(ui, th, rect, RADIUS_CTRL);
     }
     super::name_toggle(&resp, egui::Role::Switch, enabled, *on, label);
     if enabled && resp.clicked() {
@@ -91,16 +95,26 @@ pub fn switch_row(
 }
 
 pub fn checkbox(ui: &mut Ui, th: &Theme, on: &mut bool, label: &str) -> Response {
-    let width = ui.available_width();
+    let width = ui.available_width().max(0.0);
+    // Box column plus the standard small gap, then the label.
+    let box_size = 20.0;
+    let text_x = box_size + space::S;
     let g = ui.painter().layout(
         label.to_string(),
         sans(12.0, Weight::Regular),
         th.muted,
-        width - 30.0,
+        (width - text_x).max(40.0),
     );
     let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(width, g.size().y.max(20.0)), Sense::click());
-    let boxr = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + 1.0), Vec2::splat(20.0));
+        ui.allocate_exact_size(Vec2::new(width, g.size().y.max(TEXT_ROW_H)), Sense::click());
+    // Box centred on the first text line, label centred in the
+    // row when it is a single line.
+    let line_h = g.size().y / g.rows.len().max(1) as f32;
+    let first_line_cy = rect.top() + (rect.height() - g.size().y).max(0.0) / 2.0 + line_h / 2.0;
+    let boxr = Rect::from_center_size(
+        Pos2::new(rect.left() + box_size / 2.0, first_line_cy),
+        Vec2::splat(box_size),
+    );
     neu::surface(
         ui.painter(),
         th,
@@ -123,10 +137,11 @@ pub fn checkbox(ui: &mut Ui, th: &Theme, on: &mut bool, label: &str) -> Response
             th.bg,
         );
     }
+    let text_y = rect.top() + (rect.height() - g.size().y).max(0.0) / 2.0;
     ui.painter()
-        .galley(Pos2::new(rect.left() + 30.0, rect.top()), g, th.muted);
+        .galley(Pos2::new(rect.left() + text_x, text_y), g, th.muted);
     if resp.has_focus() {
-        super::focus_ring(ui, th, rect, 8.0);
+        super::focus_ring(ui, th, rect, RADIUS_S);
     }
     super::name_toggle(&resp, egui::Role::CheckBox, true, *on, label);
     if resp.clicked() {

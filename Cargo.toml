@@ -1,6 +1,6 @@
 [package]
 name = "aethervault"
-version = "2.0.0"
+version = "2.0.1"
 description = "AetherVault — local-first, offline password manager"
 authors = ["iK4w4"]
 edition = "2021"

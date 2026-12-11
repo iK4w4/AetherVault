@@ -7,24 +7,27 @@ use eframe::egui::{self, Area, CursorIcon, Id, Key, Order, Pos2, Rect, Sense, Ui
 
 use super::super::fonts::{sans, Weight};
 use super::super::icons::{self, Icon};
+use super::super::layout::{
+    space, FIELD_PAD_ICON, FIELD_PAD_X, ICON_BTN_GLYPH, MENU_ROW_H, RADIUS_CTRL, RADIUS_S, SELECT_H,
+};
 use super::super::neu::{self, Depth};
 use super::super::style::Theme;
 
 /// Returns the newly chosen index, if any.
 pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize) -> Option<usize> {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
+    let width = ui.available_width().max(0.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, SELECT_H), Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     let open_id = id.with("open");
     let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     if resp.clicked() {
         open = !open;
     }
-    neu::surface(ui.painter(), th, rect, 14.0, Depth::Inset, th.bg);
+    neu::surface(ui.painter(), th, rect, RADIUS_CTRL, Depth::Inset, th.bg);
     if open || resp.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            14.0,
+            RADIUS_CTRL,
             egui::Stroke::new(2.0, th.accent.gamma_multiply(0.55)),
             egui::StrokeKind::Outside,
         );
@@ -34,16 +37,21 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
     super::text_in(
         ui,
         Rect::from_min_max(
-            rect.min + Vec2::new(16.0, 0.0),
-            rect.max - Vec2::new(40.0, 0.0),
+            rect.min + Vec2::new(FIELD_PAD_X, 0.0),
+            rect.max - Vec2::new(FIELD_PAD_ICON, 0.0),
         ),
         label,
         sans(14.0, Weight::Regular),
         th.text,
     );
+    // Chevron mirrors the field's leading icon column: glyph
+    // inset FIELD_PAD_X from the right edge, XS gap to the text.
     let chevron = Rect::from_center_size(
-        Pos2::new(rect.right() - 22.0, rect.center().y),
-        Vec2::splat(16.0),
+        Pos2::new(
+            rect.right() - FIELD_PAD_X - ICON_BTN_GLYPH / 2.0,
+            rect.center().y,
+        ),
+        Vec2::splat(ICON_BTN_GLYPH),
     );
     icons::paint(
         ui.painter(),
@@ -60,32 +68,49 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
 
     let mut chosen = None;
     if open {
-        let row_h = 36.0;
-        let list_h = options.len() as f32 * row_h + 12.0;
+        let row_h = MENU_ROW_H;
+        let list_pad = space::XS;
+        let list_h = options.len() as f32 * row_h + 2.0 * list_pad;
         let room_below = ui.ctx().content_rect().bottom() - rect.bottom();
-        let up = room_below < list_h + 16.0;
+        let up = room_below < list_h + space::M;
         let pos = if up {
-            Pos2::new(rect.left(), rect.top() - 6.0 - list_h)
+            Pos2::new(rect.left(), rect.top() - space::XS - list_h)
         } else {
-            Pos2::new(rect.left(), rect.bottom() + 6.0)
+            Pos2::new(rect.left(), rect.bottom() + space::XS)
         };
+        // Keep the whole list on screen even when the field sits
+        // near an edge (right-hand column, short window).
+        let screen = ui.ctx().content_rect();
+        let pos = Pos2::new(
+            pos.x.clamp(
+                screen.left() + space::XS,
+                (screen.right() - width - space::XS).max(screen.left() + space::XS),
+            ),
+            pos.y.clamp(
+                screen.top() + space::XS,
+                (screen.bottom() - list_h - space::XS).max(screen.top() + space::XS),
+            ),
+        );
         let area = Area::new(id.with("list"))
             .order(Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
                 let (list, _) = ui.allocate_exact_size(Vec2::new(width, list_h), Sense::hover());
-                neu::surface(ui.painter(), th, list, 14.0, Depth::Raised, th.bg);
+                neu::surface(ui.painter(), th, list, RADIUS_CTRL, Depth::Raised, th.bg);
                 for (i, opt) in options.iter().enumerate() {
                     let r = Rect::from_min_size(
-                        Pos2::new(list.left() + 6.0, list.top() + 6.0 + i as f32 * row_h),
-                        Vec2::new(width - 12.0, row_h),
+                        Pos2::new(
+                            list.left() + list_pad,
+                            list.top() + list_pad + i as f32 * row_h,
+                        ),
+                        Vec2::new(width - 2.0 * list_pad, row_h),
                     );
                     let row = ui
                         .interact(r, id.with(("opt", i)), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
                     let is_sel = i == selected;
                     if is_sel || row.hovered() {
-                        ui.painter().rect_filled(r, 10.0, th.accent_soft);
+                        ui.painter().rect_filled(r, RADIUS_S, th.accent_soft);
                     }
                     let (font, color) = if is_sel {
                         (sans(14.0, Weight::SemiBold), th.accent)
@@ -95,8 +120,8 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
                     super::text_in(
                         ui,
                         Rect::from_min_max(
-                            r.min + Vec2::new(12.0, 0.0),
-                            r.max - Vec2::new(30.0, 0.0),
+                            r.min + Vec2::new(space::S, 0.0),
+                            r.max - Vec2::new(space::S + ICON_BTN_GLYPH + space::XS, 0.0),
                         ),
                         opt,
                         font,
@@ -106,8 +131,11 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
                         icons::paint(
                             ui.painter(),
                             Rect::from_center_size(
-                                Pos2::new(r.right() - 18.0, r.center().y),
-                                Vec2::splat(16.0),
+                                Pos2::new(
+                                    r.right() - space::S - ICON_BTN_GLYPH / 2.0,
+                                    r.center().y,
+                                ),
+                                Vec2::splat(ICON_BTN_GLYPH),
                             ),
                             Icon::Check,
                             th.accent,
@@ -116,7 +144,7 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
                         );
                     }
                     if row.has_focus() {
-                        super::focus_ring(ui, th, r, 10.0);
+                        super::focus_ring(ui, th, r, RADIUS_S);
                     }
                     super::name_toggle(&row, egui::Role::ListBoxOption, true, is_sel, opt);
                     if row.clicked() {

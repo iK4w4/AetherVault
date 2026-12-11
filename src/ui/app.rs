@@ -14,6 +14,16 @@ use super::vault::{Vault, VaultEvent};
 use crate::platform::tray::{Tray, TrayEvents};
 use crate::service::Service;
 
+/// Window geometry, on the 4 pt grid. The shell itself adds no
+/// inset: titlebar on top, body flush below it, and the panes
+/// inside the body own the shared pane padding/gaps (vault
+/// layout), with the compact credit strip aligned to those pane
+/// edges. Notices inset by the same pane margin (see notices).
+const WINDOW_W: f32 = 1180.0;
+const WINDOW_H: f32 = 780.0;
+const WINDOW_MIN_W: f32 = 920.0;
+const WINDOW_MIN_H: f32 = 620.0;
+
 enum Screen {
     Lock(Box<LockScreen>),
     Vault(Box<Vault>),
@@ -163,7 +173,7 @@ impl AetherApp {
                     std::time::Duration::from_secs(ttl),
                 ) {
                     Ok(()) => self.notices.copied("Selection", ttl),
-                    Err(_) => self.notices.toast("Could not copy to the clipboard."),
+                    Err(_) => self.notices.toast("Couldn't copy that. Try again."),
                 }
             }
         }
@@ -270,7 +280,7 @@ impl eframe::App for AetherApp {
                     .inner
                 }));
                 let event = shown.unwrap_or_else(|_| {
-                    self.notices.toast("Something went wrong on this screen. Your vault and open edits are unchanged.");
+                    self.notices.toast("Something went wrong on this screen. Your vault and anything you were editing are unchanged.");
                     None
                 });
                 match event {
@@ -278,7 +288,8 @@ impl eframe::App for AetherApp {
                     Some(VaultEvent::HideToTray) => self.hide_to_tray(&ctx),
                     Some(VaultEvent::Erased) => {
                         self.show_lock_screen(&ctx);
-                        self.notices.toast("The local vault was erased.");
+                        self.notices
+                            .toast("Your vault on this computer was erased.");
                     }
                     None => {}
                 }
@@ -318,8 +329,8 @@ pub fn run(started: Instant) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(super::WINDOW_TITLE)
-            .with_inner_size([1180.0, 780.0])
-            .with_min_inner_size([920.0, 620.0])
+            .with_inner_size([WINDOW_W, WINDOW_H])
+            .with_min_inner_size([WINDOW_MIN_W, WINDOW_MIN_H])
             .with_decorations(false)
             .with_icon(egui::IconData {
                 rgba,

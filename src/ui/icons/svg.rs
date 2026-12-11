@@ -8,7 +8,18 @@ pub struct Subpath {
     pub closed: bool,
 }
 
-const CURVE_STEPS: usize = 10;
+/// Flattening density: roughly one segment per icon unit of
+/// curve, so big curves (brand-mark circles, the globe) stay
+/// round when zoomed without drowning small details in points
+/// that tessellate every frame. A fixed 10 left visible facets
+/// on the big curves; a fixed 18 doubled the point count.
+fn curve_steps(control_len: f32) -> usize {
+    (control_len.ceil() as usize).clamp(6, 28)
+}
+
+fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
 
 fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let key = format!(" {name}=\"");
@@ -68,7 +79,7 @@ pub fn parse(markup: &str) -> Vec<Subpath> {
 }
 
 fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Subpath {
-    let n = 32;
+    let n = curve_steps(std::f32::consts::TAU * rx.max(ry)).clamp(16, 64);
     Subpath {
         points: (0..n)
             .map(|i| {
@@ -105,9 +116,10 @@ fn rect(tag: &str) -> Subpath {
         (x + r, y + h - r, 90.0),
         (x + r, y + r, 180.0),
     ];
+    let corner_steps = curve_steps(r * std::f32::consts::FRAC_PI_2).clamp(3, 10);
     for (cx, cy, start) in corners {
-        for i in 0..=6 {
-            let a = (start + 90.0 * i as f32 / 6.0).to_radians();
+        for i in 0..=corner_steps {
+            let a = (start + 90.0 * i as f32 / corner_steps as f32).to_radians();
             pts.push([cx + r * a.cos(), cy + r * a.sin()]);
         }
     }
@@ -305,8 +317,9 @@ fn path(d: &str) -> Vec<Subpath> {
                         (c1, [bx + c[0], by + c[1]], [bx + c[2], by + c[3]])
                     };
                     let p0 = [x, y];
-                    for s in 1..=CURVE_STEPS {
-                        let t = s as f32 / CURVE_STEPS as f32;
+                    let steps = curve_steps(dist(p0, c1) + dist(c1, c2) + dist(c2, p));
+                    for s in 1..=steps {
+                        let t = s as f32 / steps as f32;
                         let mt = 1.0 - t;
                         let a = mt * mt * mt;
                         let b = 3.0 * mt * mt * t;
@@ -337,8 +350,9 @@ fn path(d: &str) -> Vec<Subpath> {
                         (q, [bx + c[0], by + c[1]])
                     };
                     let p0 = [x, y];
-                    for s in 1..=CURVE_STEPS {
-                        let t = s as f32 / CURVE_STEPS as f32;
+                    let steps = curve_steps(dist(p0, q) + dist(q, p));
+                    for s in 1..=steps {
+                        let t = s as f32 / steps as f32;
                         let mt = 1.0 - t;
                         cur.push([
                             mt * mt * p0[0] + 2.0 * mt * t * q[0] + t * t * p[0],
@@ -437,9 +451,7 @@ fn arc(
     } else if sweep && delta < 0.0 {
         delta += std::f32::consts::TAU;
     }
-    let steps = ((delta.abs() / std::f32::consts::TAU) * 32.0)
-        .ceil()
-        .max(2.0) as usize;
+    let steps = curve_steps(delta.abs() * rx.max(ry)).clamp(2, 64);
     for s in 1..=steps {
         let t = theta1 + delta * s as f32 / steps as f32;
         let (ct, st) = (t.cos(), t.sin());

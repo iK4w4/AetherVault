@@ -26,6 +26,7 @@ use crate::service::Service;
 use crate::ui::dialogs::{self, ConfirmOutcome, ConfirmSpec, ConfirmState};
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
+use crate::ui::layout::{self, space};
 use crate::ui::jobs::Job;
 use crate::ui::neu::{self, Depth};
 use crate::ui::notices::{Notices, ToastAction};
@@ -225,7 +226,7 @@ impl Vault {
         match svc.save(&self.payload.to_json()) {
             Ok(()) => true,
             Err(_) => {
-                notices.sticky("Could not save changes to the vault file. Your change is only on this screen — lock and unlock to re-sync before trusting it.", Some(("Lock", ToastAction::Relock)));
+                notices.sticky("Your last change couldn't be saved to this computer. Lock your vault and unlock it again before making more changes, so nothing gets out of step.", Some(("Lock", ToastAction::Relock)));
                 false
             }
         }
@@ -235,7 +236,7 @@ impl Vault {
         let ttl = self.clipboard_secs();
         match svc.copy_entry_field(id, spec, ttl) {
             Ok(()) => notices.copied(label, ttl),
-            Err(_) => notices.toast("Could not copy to the clipboard."),
+            Err(_) => notices.toast("Couldn't copy that. Try again."),
         }
     }
 
@@ -243,7 +244,7 @@ impl Vault {
         let ttl = self.clipboard_secs();
         match svc.copy_secret(value, ttl) {
             Ok(()) => notices.copied(label, ttl),
-            Err(_) => notices.toast("Could not copy to the clipboard."),
+            Err(_) => notices.toast("Couldn't copy that. Try again."),
         }
     }
 
@@ -444,26 +445,79 @@ impl Vault {
         let area = ui.max_rect();
         let compact = area.width() < 1024.0;
         let single = area.width() < 820.0;
-        let pad = if compact { 12.0 } else { 20.0 };
-        let footer_h = if compact { 30.0 } else { 0.0 };
+        // Window-edge inset and pane-to-pane gap; the panes
+        // themselves inset their content by PANE_PAD_X/Y below.
+        let pad = space::M;
+        let footer_h = if compact {
+            layout::TEXT_ROW_H + space::XXS
+        } else {
+            0.0
+        };
         let mut top = area.top() + pad;
         if self.via_recovery {
+            // The banner spans the body edge to edge, so its
+            // sides line up with the sidebar and main pane below.
+            let banner_w = area.width() - 2.0 * pad;
+            let btn_w = crate::ui::widgets::galley(
+                ui,
+                "Set New Password",
+                sans(12.0, Weight::SemiBold),
+                th.text,
+            )
+            .size()
+            .x
+                + 2.0 * space::M
+                + space::XXS;
+            // Text wraps beside the button; the banner grows a
+            // second line on narrow windows instead of hard-
+            // clipping the sentence mid-word.
+            let text_w = (banner_w
+                - layout::CARD_PAD
+                - layout::ICON_COL
+                - space::M
+                - btn_w
+                - layout::CARD_PAD)
+                .max(120.0);
+            let msg = crate::ui::widgets::wrap_galley(
+                ui,
+                "You unlocked with your recovery key. Set a master password so you can unlock the normal way again.",
+                sans(12.0, Weight::Medium),
+                th.text,
+                text_w,
+            );
+            let banner_h = (msg.size().y + 2.0 * space::S).max(layout::BTN_H_XS + 2.0 * space::S);
             let banner = Rect::from_min_size(
                 Pos2::new(area.left() + pad, top),
-                Vec2::new(area.width() - 2.0 * pad, 48.0),
+                Vec2::new(banner_w, banner_h),
             );
             ui.scope_builder(UiBuilder::new().max_rect(banner), |ui| {
-                neu::surface(ui.painter(), th, banner, 16.0, Depth::RaisedSm, th.bg);
-                icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(banner.left() + 26.0, banner.center().y), Vec2::splat(16.0)), Icon::KeyRound, th.warning, false, th.bg);
-                crate::ui::widgets::text_in(ui, Rect::from_min_max(Pos2::new(banner.left() + 46.0, banner.top()), Pos2::new(banner.right() - 170.0, banner.bottom())), "Unlocked with your recovery key. Set a master password so you can unlock normally again.", sans(12.0, Weight::Medium), th.text);
-                let br = Rect::from_min_max(Pos2::new(banner.right() - 156.0, banner.center().y - 16.0), Pos2::new(banner.right() - 14.0, banner.center().y + 16.0));
-                if Button::new("Set New Password").primary().size(32.0, 0.0, 12.0).show_at(ui, th, br, Id::unique("recovery-banner")).clicked() {
+                neu::surface(ui.painter(), th, banner, layout::RADIUS_CARD, Depth::RaisedSm, th.bg);
+                icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(banner.left() + layout::CARD_PAD + layout::ICON_COL / 2.0, banner.center().y), Vec2::splat(layout::ICON)), Icon::KeyRound, th.warning, false, th.bg);
+                ui.painter().galley(
+                    Pos2::new(
+                        banner.left() + layout::CARD_PAD + layout::ICON_COL + space::M,
+                        banner.center().y - msg.size().y / 2.0,
+                    ),
+                    msg,
+                    th.text,
+                );
+                let br = Rect::from_min_max(
+                    Pos2::new(
+                        banner.right() - layout::CARD_PAD - btn_w,
+                        banner.center().y - layout::BTN_H_XS / 2.0,
+                    ),
+                    Pos2::new(
+                        banner.right() - layout::CARD_PAD,
+                        banner.center().y + layout::BTN_H_XS / 2.0,
+                    ),
+                );
+                if Button::new("Set New Password").primary().size(layout::BTN_H_XS, 0.0, layout::RADIUS_S).show_at(ui, th, br, Id::unique("recovery-banner")).clicked() {
                     self.select_section(Section::Settings);
                     prefs.settings_tab = 0;
                     prefs.save();
                 }
             });
-            top += 48.0 + pad;
+            top += banner_h + space::M;
         }
         let body = Rect::from_min_max(
             Pos2::new(area.left() + pad, top),
@@ -481,7 +535,10 @@ impl Vault {
         let side_action = ui
             .scope_builder(
                 UiBuilder::new()
-                    .max_rect(side.shrink2(Vec2::new(if compact { 6.0 } else { 16.0 }, 12.0))),
+                    .max_rect(side.shrink2(Vec2::new(
+                        if compact { space::XS } else { layout::PANE_PAD_X },
+                        layout::PANE_PAD_Y,
+                    ))),
                 |ui| sidebar::show(ui, th, compact, self.section, &counts, notices),
             )
             .inner;
@@ -533,7 +590,7 @@ impl Vault {
         if compact {
             let foot = Rect::from_min_max(
                 Pos2::new(area.left(), area.bottom() - pad - footer_h),
-                Pos2::new(area.right(), area.bottom() - 4.0),
+                Pos2::new(area.right(), area.bottom() - space::XXS),
             );
             ui.scope_builder(UiBuilder::new().max_rect(foot), |ui| {
                 crate::ui::creator::credit_inline(ui, th, notices)
@@ -570,7 +627,7 @@ impl Vault {
         } else {
             340.0
         };
-        let gap = 20.0;
+        let gap = space::L;
         let list_rect = Rect::from_min_size(main.min, Vec2::new(list_w, main.height()));
         let detail_rect = if single {
             main
@@ -581,7 +638,7 @@ impl Vault {
         let show_detail = !single || self.show_detail_only;
 
         if show_list {
-            neu::surface(ui.painter(), th, list_rect, 22.0, Depth::Raised, th.bg);
+            neu::surface(ui.painter(), th, list_rect, layout::RADIUS_CARD, Depth::Raised, th.bg);
             let all_tags = self.all_tags();
             let total = self.counts().all;
             let view = list::ListView {
@@ -606,9 +663,12 @@ impl Vault {
                 (search.len(), h.finish())
             };
             let action = ui
-                .scope_builder(UiBuilder::new().max_rect(list_rect.shrink(16.0)), |ui| {
-                    list::show(ui, th, &view, &mut search)
-                })
+                .scope_builder(
+                    UiBuilder::new().max_rect(
+                        list_rect.shrink2(Vec2::new(layout::PANE_PAD_X, layout::PANE_PAD_Y)),
+                    ),
+                    |ui| list::show(ui, th, &view, &mut search),
+                )
                 .inner;
             let after = {
                 use std::hash::{Hash, Hasher};
@@ -638,8 +698,10 @@ impl Vault {
             }
         }
         if show_detail {
-            neu::surface(ui.painter(), th, detail_rect, 22.0, Depth::Raised, th.bg);
-            let inner = detail_rect.shrink(32.0);
+            neu::surface(ui.painter(), th, detail_rect, layout::RADIUS_CARD, Depth::Raised, th.bg);
+            // Same pane inset as the list pane (was 32, so the
+            // two panes' content columns never lined up).
+            let inner = detail_rect.shrink2(Vec2::new(layout::PANE_PAD_X, layout::PANE_PAD_Y));
             // Borrow the selected entry; cloning it (secrets and
             // history included) every frame was pure churn.
             let entry_idx = self.selected.as_ref().and_then(|id| {
@@ -787,7 +849,7 @@ impl Vault {
             }
             A::OpenUrl(url) => {
                 if crate::platform::open::url(&url).is_err() {
-                    notices.toast("Could not open the link.");
+                    notices.toast("Couldn't open that link.");
                 }
             }
             A::Back => self.show_detail_only = false,
@@ -806,7 +868,7 @@ impl Vault {
             audit::AuditAction::Mute(id) => {
                 entry_ops::set_muted(&mut self.payload.entries, &id, true);
                 if self.commit(svc, notices) {
-                    notices.toast("Finding muted. It no longer counts toward the score.");
+                    notices.toast("Ignored. This problem won't count toward your score anymore.");
                 }
             }
             audit::AuditAction::Unmute(id) => {
@@ -863,7 +925,7 @@ impl Vault {
             }
             S::PasswordChanged => {
                 self.via_recovery = false;
-                notices.toast("Master password updated and vault key re-encrypted.");
+                notices.toast("Your master password has been changed.");
             }
             S::RecoveryRotated(key) => self.rotated_key = Some((key, None)),
             S::Import { entries, notice } => {
@@ -871,7 +933,7 @@ impl Vault {
                     entry_ops::import_merge(&mut self.payload.entries, entries, now_ms());
                     if !self.commit(svc, notices) {
                         self.settings.import_failed(
-                            "The entries could not be saved to the vault file. Try again.",
+                            "Those entries couldn't be saved. Try again.",
                         );
                         return None;
                     }
@@ -881,7 +943,7 @@ impl Vault {
             S::BackupSaved => {
                 self.payload.settings.last_backup_at = Some(now_ms());
                 self.commit(svc, notices);
-                notices.toast("Encrypted backup saved.");
+                notices.toast("Backup saved. Keep it somewhere safe.");
             }
             S::ExportCsv => self.export_csv(notices),
             S::Erased => return Some(VaultEvent::Erased),
@@ -897,7 +959,7 @@ impl Vault {
             &crate::vault::backup::iso8601_utc(crate::vault::now_unix())[..10]
         );
         let Some(path) = files::save(
-            "Export unencrypted CSV",
+            "Export as plain CSV",
             &files::Filter {
                 name: "CSV file",
                 extensions: &["csv"],
@@ -910,9 +972,9 @@ impl Vault {
         match std::fs::write(&path, csv.as_bytes()) {
             Ok(()) => {
                 crate::log::line("plaintext CSV export written");
-                notices.toast("CSV exported. It is not encrypted — delete it once you're done.");
+                notices.toast("CSV saved. Anyone can read that file, so delete it as soon as you're done.");
             }
-            Err(_) => notices.toast("Could not write the CSV file."),
+            Err(_) => notices.toast("Couldn't save the CSV file. Check the folder isn't read-only, then try again."),
         }
     }
 
@@ -987,7 +1049,7 @@ impl Vault {
                         }
                         notices.toast = None;
                         if let Some(ed) = self.editor.as_mut() {
-                            ed.save_failed("The vault file could not be written — nothing was saved. Check the file is not locked by another program, then try again.");
+                            ed.save_failed("Nothing was saved. AetherVault couldn't write to its file. Make sure no other program is using it, then try again.");
                         }
                     }
                 }
@@ -1050,35 +1112,46 @@ impl Vault {
                     "New Recovery Key — save it now",
                     false,
                 );
-                crate::ui::widgets::para(ui, "Your previous recovery key no longer works. This is the only copy of the new one, and this card stays here until you confirm you've saved it.", 12.0, th.muted);
-                ui.add_space(14.0);
-                let (r, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
-                neu::surface(ui.painter(), th, r, 16.0, Depth::Inset, th.bg);
-                let g = crate::ui::widgets::galley(ui, key, mono(14.0, Weight::SemiBold), th.text);
+                crate::ui::widgets::para(ui, "Your old recovery key no longer works. This is the only copy of the new one, and this stays on screen until you confirm you've saved it.", 12.0, th.muted);
+                ui.add_space(space::S);
+                let g = crate::ui::widgets::wrap_galley_anywhere(
+                    ui,
+                    key,
+                    mono(14.0, Weight::SemiBold),
+                    th.text,
+                    (ui.available_width() - 2.0 * layout::CARD_PAD).max(80.0),
+                );
+                let (r, _) = ui.allocate_exact_size(
+                    Vec2::new(
+                        ui.available_width(),
+                        (g.size().y + 2.0 * space::M).max(layout::LIST_ROW_H + space::XXS),
+                    ),
+                    Sense::hover(),
+                );
+                neu::surface(ui.painter(), th, r, layout::RADIUS_CARD, Depth::Inset, th.bg);
                 ui.painter().galley(r.center() - g.size() / 2.0, g, th.text);
-                ui.add_space(10.0);
-                crate::ui::widgets::para(ui, "Copying keeps the key in the Windows clipboard history (Win+V) until you copy something else — deliberate, so it can't be lost to an auto-clear before you've saved it.", 11.0, th.muted);
-                ui.add_space(16.0);
+                ui.add_space(space::S);
+                crate::ui::widgets::para(ui, "The copied key stays in your Windows clipboard history (Win+V) until you copy something else, so it can't disappear before you've saved it.", 11.0, th.muted);
+                ui.add_space(space::M);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         done = Button::new("I've saved it")
                             .primary()
-                            .size(40.0, 18.0, 14.0)
+                            .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
                             .show(ui, th)
                             .clicked();
-                        ui.add_space(10.0);
+                        ui.add_space(space::S);
                         let is_copied =
                             copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1800));
                         copy = Button::new(if is_copied { "Copied" } else { "Copy" })
                             .icon(Icon::Copy)
-                            .size(40.0, 16.0, 14.0)
+                            .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
                             .show(ui, th)
                             .clicked();
-                        ui.add_space(10.0);
+                        ui.add_space(space::S);
                         save = Button::new("Save .txt")
                             .icon(Icon::Download)
-                            .size(40.0, 16.0, 14.0)
+                            .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
                             .show(ui, th)
                             .clicked();
                     });
@@ -1091,7 +1164,7 @@ impl Vault {
                 }
             }
             if save {
-                crate::ui::lock::save_recovery_file(key, "Rotated", notices);
+                crate::ui::lock::save_recovery_file(key, "New key made", notices);
             }
             if done {
                 self.rotated_key = None;
@@ -1099,3 +1172,4 @@ impl Vault {
         }
     }
 }
+

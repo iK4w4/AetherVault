@@ -8,6 +8,7 @@ pub mod dialogs;
 pub mod fonts;
 pub mod icons;
 pub mod jobs;
+pub mod layout;
 pub mod lock;
 pub mod menu;
 pub mod neu;

@@ -18,6 +18,9 @@ use crate::ui::dialogs::{self, CredentialOutcome, CredentialSpec, CredentialStat
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
 use crate::ui::jobs::Job;
+use crate::ui::layout::{
+    space, BTN_H, BTN_H_S, FIELD_H, ICON, ICON_BTN_GLYPH, ICON_S, RADIUS_CTRL, RADIUS_S,
+};
 use crate::ui::neu::{self, Depth};
 use crate::ui::style::Theme;
 use crate::ui::widgets::button::{Button, Kind};
@@ -67,6 +70,13 @@ pub enum EditorOutcome {
 
 fn err<'a>(errors: &'a [(&'static str, &'static str)], key: &str) -> Option<&'a str> {
     errors.iter().find(|(k, _)| *k == key).map(|(_, m)| *m)
+}
+
+/// Inline text in a horizontal row: allocate only its measured
+/// width, so it never claims the row or pushes the trailing
+/// control off the shared right edge.
+fn inline_text(ui: &mut Ui, text: &str, font: egui::FontId, color: egui::Color32) {
+    crate::ui::widgets::text(ui, text, font, color);
 }
 
 impl Editor {
@@ -196,7 +206,7 @@ impl Editor {
                 self.reveal_pw = true;
                 self.gen_error.clear();
             }
-            Err(e) => self.gen_error = e.to_string(),
+            Err(e) => self.gen_error = crate::service::plain_error(&e),
         }
     }
 
@@ -298,9 +308,9 @@ impl Editor {
                     if let Some(p) = self.prompt.as_mut() {
                         p.busy = false;
                         p.error = if p.use_recovery {
-                            "Incorrect recovery key.".into()
+                            "That recovery key isn't right. Check it and try again.".into()
                         } else {
-                            "Incorrect master password.".into()
+                            "That master password isn't right. Check it and try again.".into()
                         };
                         wipe(&mut p.secret);
                     }
@@ -318,22 +328,22 @@ impl Editor {
         let (inner, close) = dialogs::modal(ctx, th, Id::unique("entry-editor"), 640.0, |ui| {
             let mut out = EditorOutcome::None;
             ui.horizontal(|ui| {
-                crate::ui::widgets::text(ui, title, sans(18.0, Weight::Bold), th.text);
+                inline_text(ui, title, sans(18.0, Weight::Bold), th.text);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if Button::icon_only(Icon::X, 36.0)
-                        .icon_size(16.0)
-                        .size(36.0, 0.0, 12.0)
+                    if Button::icon_only(Icon::X, BTN_H_S)
+                        .icon_size(ICON_BTN_GLYPH)
+                        .size(BTN_H_S, 0.0, RADIUS_S)
                         .tooltip("Close editor")
                         .show(ui, th)
                         .clicked()
                     {
                         out = EditorOutcome::Close;
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(space::XS);
                     let fav = self.draft.favorite;
-                    if Button::icon_only(Icon::Star, 36.0)
-                        .icon_size(16.0)
-                        .size(36.0, 0.0, 12.0)
+                    if Button::icon_only(Icon::Star, BTN_H_S)
+                        .icon_size(ICON_BTN_GLYPH)
+                        .size(BTN_H_S, 0.0, RADIUS_S)
                         .icon_filled(fav)
                         .icon_color(if fav { th.star } else { th.muted })
                         .pressed(fav)
@@ -349,7 +359,7 @@ impl Editor {
                     }
                 });
             });
-            ui.add_space(16.0);
+            ui.add_space(space::M);
             if let Some(i) = segmented(
                 ui,
                 th,
@@ -360,26 +370,28 @@ impl Editor {
                         icon: None,
                     },
                     Seg {
-                        label: "Tags, Fields & Notes",
+                        label: "Tags, Extra Fields & Notes",
                         icon: None,
                     },
                 ],
                 self.tab,
-                44.0,
+                FIELD_H,
                 true,
             ) {
                 self.tab = i;
             }
-            ui.add_space(18.0);
-            let body_h = (ctx.content_rect().height() - 300.0).clamp(240.0, 470.0);
+            ui.add_space(space::L);
+            let body_h = (ctx.content_rect().height() - 300.0).clamp(130.0, 470.0);
             ScrollArea::vertical()
                 .id_salt(("editor-body", self.tab))
                 .max_height(body_h)
                 .min_scrolled_height(body_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.set_width(ui.available_width() - 10.0);
+                    ui.add_space(space::XXS);
+                    // Reserve the scrollbar column so fields keep
+                    // one right edge whether it shows or not.
+                    ui.set_width(ui.available_width() - space::S);
                     if self.tab == 0 {
                         if let Some(code) = self.details(ui, th, svc) {
                             out = EditorOutcome::CopyPassword(code);
@@ -387,28 +399,30 @@ impl Editor {
                     } else {
                         self.extras(ui, th);
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(space::XS);
                 });
-            ui.add_space(18.0);
+            ui.add_space(space::L);
             ui.horizontal(|ui| {
-                crate::ui::widgets::text(
-                    ui,
-                    "Ctrl+S to save · Esc to close",
-                    sans(12.0, Weight::Regular),
-                    th.subtle,
-                );
+                if ui.available_width() >= 520.0 {
+                    inline_text(
+                        ui,
+                        "Ctrl+S to save · Esc to close",
+                        sans(12.0, Weight::Regular),
+                        th.subtle,
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Button::new("Save Entry")
                         .primary()
-                        .size(40.0, 20.0, 14.0)
+                        .size(BTN_H, space::L, RADIUS_CTRL)
                         .show(ui, th)
                         .clicked()
                     {
                         self.request_save();
                     }
-                    ui.add_space(12.0);
+                    ui.add_space(space::S);
                     if Button::new("Cancel")
-                        .size(40.0, 20.0, 14.0)
+                        .size(BTN_H, space::L, RADIUS_CTRL)
                         .show(ui, th)
                         .clicked()
                     {
@@ -507,11 +521,12 @@ impl Editor {
                     icon: Some(Icon::UserCheck),
                 },
             ];
-            if let Some(i) = segmented(ui, th, Id::unique("editor-cat"), &segs, sel, 46.0, true) {
+            if let Some(i) = segmented(ui, th, Id::unique("editor-cat"), &segs, sel, FIELD_H, true)
+            {
                 self.draft.category = cats[i];
                 self.errors.clear();
             }
-            ui.add_space(18.0);
+            ui.add_space(space::L);
         }
         field::label(ui, th, "Title");
         let focus = std::mem::take(&mut self.focus_title);
@@ -526,7 +541,7 @@ impl Editor {
         if let Some(m) = err(&self.errors, "title") {
             field::message(ui, th.danger, m);
         }
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         match self.draft.category {
             Category::Login => copy = self.login_fields(ui, th, svc),
             Category::Card => self.card_fields(ui, th),
@@ -548,29 +563,29 @@ impl Editor {
         Field::new("entry-username", &mut self.draft.username)
             .hint("name@example.com")
             .show(ui, th);
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         ui.horizontal(|ui| {
-            crate::ui::widgets::text(ui, "Password", sans(12.0, Weight::Medium), th.muted);
+            inline_text(ui, "Password", sans(12.0, Weight::Medium), th.muted);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if Button::new("Options")
                     .icon(Icon::SlidersHorizontal)
                     .kind(Kind::Ghost)
-                    .size(22.0, 2.0, 4.0)
+                    .size(crate::ui::layout::TEXT_ROW_H, space::XXS, space::XXS)
                     .font(sans(12.0, Weight::SemiBold))
-                    .icon_size(12.0)
+                    .icon_size(ICON_S)
                     .pressed(self.gen_open)
                     .show(ui, th)
                     .clicked()
                 {
                     self.gen_open = !self.gen_open;
                 }
-                ui.add_space(12.0);
+                ui.add_space(space::S);
                 if Button::new("Generate Strong Password")
                     .icon(Icon::RefreshCw)
                     .kind(Kind::Link)
-                    .size(22.0, 2.0, 4.0)
+                    .size(crate::ui::layout::TEXT_ROW_H, space::XXS, space::XXS)
                     .font(sans(12.0, Weight::SemiBold))
-                    .icon_size(12.0)
+                    .icon_size(ICON_S)
                     .show(ui, th)
                     .clicked()
                 {
@@ -578,10 +593,10 @@ impl Editor {
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(space::XS);
         let mut pw = self.draft.password.take().unwrap_or_default();
         ui.horizontal(|ui| {
-            let w = ui.available_width() - 46.0 - 10.0;
+            let w = ui.available_width() - FIELD_H - space::XS;
             let mut reveal = self.reveal_pw;
             Field::new("entry-password", &mut pw)
                 .hint("Enter or generate a password")
@@ -590,12 +605,12 @@ impl Editor {
                 .width(w)
                 .show(ui, th);
             self.reveal_pw = reveal;
-            ui.add_space(10.0);
+            ui.add_space(space::XS);
             let copied = self
                 .copied_pw
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-            if Button::icon_only(if copied { Icon::Check } else { Icon::Copy }, 46.0)
-                .icon_size(16.0)
+            if Button::icon_only(if copied { Icon::Check } else { Icon::Copy }, FIELD_H)
+                .icon_size(ICON_BTN_GLYPH)
                 .icon_color(if copied { th.success } else { th.muted })
                 .enabled(!pw.is_empty())
                 .tooltip("Copy password")
@@ -611,10 +626,10 @@ impl Editor {
             field::message(ui, th.danger, &self.gen_error);
         }
         if self.gen_open {
-            ui.add_space(10.0);
+            ui.add_space(space::S);
             let bg = ui.painter().add(egui::Shape::Noop);
             let r = egui::Frame::NONE
-                .inner_margin(egui::Margin::same(14))
+                .inner_margin(egui::Margin::same(space::M as i8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -633,7 +648,7 @@ impl Editor {
                                 },
                             ],
                             usize::from(self.gen_words),
-                            36.0,
+                            BTN_H_S,
                             false,
                         ) {
                             self.gen_words = i == 1;
@@ -644,15 +659,10 @@ impl Editor {
                             } else {
                                 format!("{} characters", self.gen_length)
                             };
-                            crate::ui::widgets::text(
-                                ui,
-                                &t,
-                                mono(12.0, Weight::SemiBold),
-                                th.accent,
-                            );
+                            inline_text(ui, &t, mono(12.0, Weight::SemiBold), th.accent);
                         });
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(space::S);
                     if self.gen_words {
                         slider(
                             ui,
@@ -668,12 +678,12 @@ impl Editor {
                 });
             ui.painter().set(
                 bg,
-                neu::surface_shape(th, r.response.rect, 14.0, Depth::InsetSm, th.bg),
+                neu::surface_shape(th, r.response.rect, RADIUS_CTRL, Depth::InsetSm, th.bg),
             );
         }
         let pw = self.draft.password();
         if !pw.is_empty() {
-            ui.add_space(10.0);
+            ui.add_space(space::S);
             meter(
                 ui,
                 th,
@@ -684,7 +694,7 @@ impl Editor {
                 false,
             );
         }
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         field::label(ui, th, "Website URL");
         let out = Field::new("entry-url", &mut self.draft.url)
             .hint("https://example.com")
@@ -696,8 +706,12 @@ impl Editor {
         if let Some(m) = err(&self.errors, "url") {
             field::message(ui, th.danger, m);
         }
-        ui.add_space(16.0);
-        field::label(ui, th, "Authenticator Secret (Base32 or otpauth:// URI)");
+        ui.add_space(space::M);
+        field::label(
+            ui,
+            th,
+            "2FA Setup Key (from the site's authenticator setup)",
+        );
         let mut secret = self.draft.totp_secret.take().unwrap_or_default();
         let out = Field::new("entry-totp", &mut secret)
             .hint("e.g. JBSWY3DPEHPK3PXP or otpauth://totp/...")
@@ -713,7 +727,7 @@ impl Editor {
         let trimmed = secret.trim().to_string();
         self.draft.totp_secret = Some(secret);
         if !trimmed.is_empty() && totp_input::is_valid(&trimmed) {
-            ui.add_space(10.0);
+            ui.add_space(space::S);
             if let Some(code) = self.totp.show_for_secret(ui, th, svc, &trimmed) {
                 copy = Some(code);
             }
@@ -727,17 +741,17 @@ impl Editor {
         Field::new("card-holder", &mut self.draft.cardholder_name)
             .hint("ELENA VANCE")
             .show(ui, th);
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         let brand = card::detect_brand(&self.draft.card_number);
         ui.horizontal(|ui| {
-            crate::ui::widgets::text(ui, "Card Number", sans(12.0, Weight::Medium), th.muted);
+            inline_text(ui, "Card Number", sans(12.0, Weight::Medium), th.muted);
             if let Some(b) = brand {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    crate::ui::widgets::text(ui, b, sans(12.0, Weight::SemiBold), th.accent)
+                    inline_text(ui, b, sans(12.0, Weight::SemiBold), th.accent)
                 });
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(space::XS);
         let mut show = reveal;
         let out = Field::new("card-number", &mut self.draft.card_number)
             .hint("4532 0000 0000 0000")
@@ -758,12 +772,12 @@ impl Editor {
             field::message(
                 ui,
                 th.warning,
-                "This number fails the card checksum — check it for typos.",
+                "This card number doesn't look right. Check it for typos.",
             );
         }
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 24.0) / 3.0;
+            let w = (ui.available_width() - 2.0 * space::S) / 3.0;
             let mut col = |ui: &mut Ui,
                            label: &str,
                            id: &str,
@@ -798,7 +812,7 @@ impl Editor {
                 false,
                 true,
             );
-            ui.add_space(12.0);
+            ui.add_space(space::S);
             col(
                 ui,
                 "CVV",
@@ -808,7 +822,7 @@ impl Editor {
                 true,
                 false,
             );
-            ui.add_space(12.0);
+            ui.add_space(space::S);
             col(
                 ui,
                 "PIN",
@@ -829,7 +843,7 @@ impl Editor {
         Field::new("id-name", &mut self.draft.full_name)
             .hint("ELENA VANCE")
             .show(ui, th);
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         field::label(ui, th, "Email");
         let out = Field::new("id-email", &mut self.draft.email)
             .hint("name@example.com")
@@ -841,18 +855,18 @@ impl Editor {
         if let Some(m) = err(&self.errors, "email") {
             field::message(ui, th.danger, m);
         }
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         field::label(ui, th, "Phone");
         Field::new("id-phone", &mut self.draft.phone)
             .hint("+1 555 0100")
             .mono()
             .show(ui, th);
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         field::label(ui, th, "Address");
         Field::new("id-address", &mut self.draft.address)
             .hint("Street, city, postal code")
             .show(ui, th);
-        ui.add_space(16.0);
+        ui.add_space(space::M);
         field::label(ui, th, "ID / Passport Number");
         Field::new("id-number", &mut self.draft.id_number)
             .hint("Passport or national ID")
@@ -868,45 +882,58 @@ impl Editor {
                 for (i, t) in self.draft.tags.iter().enumerate() {
                     let g =
                         crate::ui::widgets::galley(ui, t, sans(12.0, Weight::Medium), th.accent);
-                    let (r, _) =
-                        ui.allocate_exact_size(Vec2::new(g.size().x + 46.0, 30.0), Sense::hover());
-                    neu::surface(ui.painter(), th, r, 10.0, Depth::RaisedXs, th.bg);
+                    // Icon column + label + remove column, on the grid.
+                    let chip_w = (g.size().x + crate::ui::layout::ICON_COL + space::M + space::XS)
+                        .min(ui.available_width().max(70.0));
+                    let (r, _) = ui.allocate_exact_size(
+                        Vec2::new(chip_w, crate::ui::layout::BTN_H_XS),
+                        Sense::hover(),
+                    );
+                    neu::surface(ui.painter(), th, r, RADIUS_S, Depth::RaisedXs, th.bg);
                     icons::paint(
                         ui.painter(),
                         Rect::from_center_size(
-                            Pos2::new(r.left() + 14.0, r.center().y),
-                            Vec2::splat(12.0),
+                            Pos2::new(r.left() + space::S, r.center().y),
+                            Vec2::splat(ICON_S),
                         ),
                         Icon::Tag,
                         th.accent,
                         false,
                         th.bg,
                     );
-                    ui.painter().galley(
-                        Pos2::new(r.left() + 24.0, r.center().y - g.size().y / 2.0),
-                        g,
-                        th.accent,
-                    );
+                    ui.painter()
+                        .with_clip_rect(Rect::from_min_max(
+                            Pos2::new(r.left() + crate::ui::layout::ICON_COL, r.top()),
+                            Pos2::new(r.right() - crate::ui::layout::ICON_COL, r.bottom()),
+                        ))
+                        .galley(
+                            Pos2::new(
+                                r.left() + crate::ui::layout::ICON_COL,
+                                r.center().y - g.size().y / 2.0,
+                            ),
+                            g,
+                            th.accent,
+                        );
                     let x = Rect::from_center_size(
-                        Pos2::new(r.right() - 12.0, r.center().y),
-                        Vec2::splat(18.0),
+                        Pos2::new(r.right() - space::S, r.center().y),
+                        Vec2::splat(ICON),
                     );
-                    if Button::icon_only(Icon::X, 18.0)
+                    if Button::icon_only(Icon::X, ICON)
                         .kind(Kind::Ghost)
-                        .icon_size(11.0)
+                        .icon_size(ICON_S - space::XXS)
                         .tooltip("Remove tag")
                         .show_at(ui, th, x, Id::unique(("tag-x", i)))
                         .clicked()
                     {
                         remove = Some(i);
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(space::XS);
                 }
                 if let Some(i) = remove {
                     self.draft.tags.remove(i);
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(space::S);
         }
         let out = Field::new("entry-tags", &mut self.tag_input)
             .hint("Add tag & press Enter...")
@@ -935,16 +962,16 @@ impl Editor {
         {
             self.draft.tags.pop();
         }
-        ui.add_space(20.0);
+        ui.add_space(space::L);
         ui.horizontal(|ui| {
-            crate::ui::widgets::text(ui, "Custom Fields", sans(12.0, Weight::Medium), th.muted);
+            inline_text(ui, "Extra Fields", sans(12.0, Weight::Medium), th.muted);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if Button::new("Add Field")
                     .icon(Icon::Plus)
                     .kind(Kind::Link)
-                    .size(22.0, 2.0, 4.0)
+                    .size(crate::ui::layout::TEXT_ROW_H, space::XXS, space::XXS)
                     .font(sans(12.0, Weight::SemiBold))
-                    .icon_size(12.0)
+                    .icon_size(ICON_S)
                     .show(ui, th)
                     .clicked()
                 {
@@ -958,34 +985,36 @@ impl Editor {
                 }
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(space::XS);
         let mut remove = None;
         for (i, f) in self.draft.custom_fields.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 let w = ui.available_width();
                 let lw = (w * 0.34).floor();
-                let vw = w - lw - 10.0 - 10.0 - 42.0 - 8.0 - 42.0;
+                // Label + value + two square buttons, XS gaps:
+                // every control in the row shares FIELD_H edges.
+                let vw = w - lw - 3.0 * space::XS - 2.0 * FIELD_H;
                 Field::new(("cf-label", &f.id), &mut f.label)
                     .hint("Label")
                     .width(lw)
-                    .size(42.0, 13.0)
+                    .size(FIELD_H, 13.0)
                     .show(ui, th);
-                ui.add_space(10.0);
+                ui.add_space(space::XS);
                 Field::new(("cf-value", &f.id), &mut f.value)
                     .hint("Value")
                     .masked(f.hidden)
                     .mono()
                     .width(vw)
-                    .size(42.0, 13.0)
+                    .size(FIELD_H, 13.0)
                     .show(ui, th);
-                ui.add_space(10.0);
+                ui.add_space(space::XS);
                 let (icon, tip) = if f.hidden {
                     (Icon::EyeOff, "Hidden field — click to show as plain text")
                 } else {
                     (Icon::Eye, "Plain field — click to hide its value")
                 };
-                if Button::icon_only(icon, 42.0)
-                    .icon_size(15.0)
+                if Button::icon_only(icon, FIELD_H)
+                    .icon_size(ICON_BTN_GLYPH)
                     .icon_color(if f.hidden { th.accent } else { th.muted })
                     .pressed(f.hidden)
                     .tooltip(tip)
@@ -994,9 +1023,9 @@ impl Editor {
                 {
                     f.hidden = !f.hidden;
                 }
-                ui.add_space(8.0);
-                if Button::icon_only(Icon::Trash, 42.0)
-                    .icon_size(15.0)
+                ui.add_space(space::XS);
+                if Button::icon_only(Icon::Trash, FIELD_H)
+                    .icon_size(ICON_BTN_GLYPH)
                     .color(th.muted)
                     .tooltip("Remove field")
                     .show(ui, th)
@@ -1005,13 +1034,13 @@ impl Editor {
                     remove = Some(i);
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(space::XS);
         }
         if let Some(i) = remove {
             self.draft.custom_fields.remove(i);
         }
         if self.draft.category != Category::Note {
-            ui.add_space(10.0);
+            ui.add_space(space::S);
             field::label(ui, th, "Notes");
             Field::new("entry-notes", &mut self.draft.notes)
                 .hint("Recovery instructions, security questions, or private notes...")

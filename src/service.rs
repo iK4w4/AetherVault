@@ -53,6 +53,73 @@ pub struct TotpReading {
 
 pub type Outcome<T> = std::result::Result<T, String>;
 
+/// Engine errors in plain words for the screen. The technical
+/// wording stays in the log; the user gets what happened and
+/// what to do next. `Validation` messages are written for the
+/// user already, except the technical ones mapped below.
+pub fn plain_error(e: &crate::errors::VaultError) -> String {
+    use crate::errors::VaultError as E;
+    match e {
+        E::Io { .. } => "AetherVault couldn't read or save its file on this computer. Make sure the app's folder isn't read-only and no other program is using the file, then try again.".to_string(),
+        E::VaultNotFound(_) => "Your vault couldn't be found on this computer. If you moved the app, put it back next to its vault file, or restore from a backup.".to_string(),
+        // Keeps the word "damaged": the lock screen watches for
+        // it to show the restore-from-backup guidance.
+        E::CorruptVault(_) => "Your vault looks damaged and can't be opened. If you have a backup, restore from it.".to_string(),
+        E::InvalidCredentials => "That master password or recovery key isn't right. Check it and try again.".to_string(),
+        E::EncryptionFailed => "Something went wrong while locking your data. Nothing was changed, so try again.".to_string(),
+        E::DecryptionFailed => "That couldn't be opened. The password may be wrong, or the file may be damaged. Check the password and try again.".to_string(),
+        E::KdfFailed(_) => "Something went wrong while checking that password. Try again.".to_string(),
+        E::Serialization(_) => "Something went wrong while saving. Nothing was changed, so try again.".to_string(),
+        E::InvalidTotpSecret(_) => "That 2FA setup key doesn't work. Check it for typos and try again.".to_string(),
+        E::Clipboard(_) => "Couldn't copy that. Try again.".to_string(),
+        E::Validation(msg) => plain_validation(msg),
+    }
+}
+
+fn plain_validation(msg: &str) -> String {
+    let damaged_export = "That export file looks damaged, or it isn't the file AetherVault expected. Export it again and try once more.";
+    if msg.contains("commonly breached passwords") {
+        "That password has appeared in known data leaks, so it isn't safe to use. Pick a different one.".to_string()
+    } else if msg.starts_with("Malformed encrypted export")
+        || msg.starts_with("Unsupported encrypted export")
+        || msg.starts_with("Export is missing")
+        || msg.starts_with("Decrypted export")
+        || msg == "The export is not valid JSON."
+    {
+        damaged_export.to_string()
+    } else if msg.starts_with("Unsupported export KDF")
+        || msg.starts_with("Export asks for")
+    {
+        "That export uses settings AetherVault can't open. Export it again with the standard settings and try once more.".to_string()
+    } else if msg.starts_with("Export is ") && msg.contains("byte limit") {
+        "That export file is too large to open.".to_string()
+    } else if msg == "This Bitwarden export is not password-protected." {
+        "That Bitwarden export isn't password-protected, so it can be imported directly. No password is needed.".to_string()
+    } else if msg == "Incorrect backup password or corrupted backup file." {
+        "That backup password isn't right, or the backup file is damaged. Check the password and try again.".to_string()
+    } else if msg == "Wrong export password, or the export file is damaged." {
+        "That export password isn't right, or the file is damaged. Check the password and try again.".to_string()
+    } else if msg == "This vault has no recovery slot." {
+        "This vault has no recovery key. Unlock with your master password instead.".to_string()
+    } else if msg == "Enable at least one character class." {
+        "Turn on at least one kind of character: letters, numbers, or symbols.".to_string()
+    } else if msg == "Password length must be between 1 and 256." {
+        "Choose a length between 1 and 256 characters.".to_string()
+    } else if msg.starts_with("Password length is shorter") {
+        "That length is too short for the kinds of characters you picked. Make it longer, or turn some kinds off.".to_string()
+    } else if msg == "Passphrase must have between 1 and 20 words." {
+        "Choose between 1 and 20 words.".to_string()
+    } else if msg.starts_with("That recovery key looks incomplete") {
+        "That recovery key looks incomplete. Check you copied the whole key, including the AEV at the start.".to_string()
+    } else if msg.starts_with("Recovery key must be 24 characters") {
+        "That recovery key isn't the right length. Check you copied the whole key.".to_string()
+    } else if msg.starts_with("Recovery key contains characters outside") {
+        "That recovery key contains characters that never appear in one. Check for typos: there is no letter I or O, and no 0 or 1.".to_string()
+    } else {
+        msg.to_string()
+    }
+}
+
 pub struct Service {
     store: VaultStore,
     session: Mutex<Option<Session>>,
@@ -89,7 +156,7 @@ impl Service {
         let mut guard = self.guard();
         if self.epoch.load(Ordering::SeqCst) != epoch_at_start {
             return Err(
-                "Unlock cancelled: the vault was locked or erased while unlocking.".to_string(),
+                "Unlocking was cancelled because the vault was locked or erased. Try again.".to_string(),
             );
         }
         *guard = Some(session);
@@ -120,7 +187,7 @@ impl Service {
             return Err(problem);
         }
         let epoch_at_start = self.epoch.load(Ordering::SeqCst);
-        let (session, recovery_key) = self.store.create(password).map_err(|e| e.to_string())?;
+        let (session, recovery_key) = self.store.create(password).map_err(|e| plain_error(&e))?;
         crate::log::line("vault created");
         if let Err(e) = self.install(session, epoch_at_start) {
             // A lock/erase landed mid-create: the vault file is
@@ -145,14 +212,14 @@ impl Service {
 
     fn payload_of(session: &Session) -> Outcome<Value> {
         serde_json::from_str(&session.last_payload)
-            .map_err(|e| format!("Stored payload is not valid JSON: {e}"))
+            .map_err(|_| "Your vault opened, but what is inside looks damaged. Restore from a backup if you have one.".to_string())
     }
 
     pub fn unlock_password(&self, password: &str) -> Outcome<Unlocked> {
         let epoch_at_start = self.epoch.load(Ordering::SeqCst);
         let mut session = self.store.unlock_password(password).map_err(|e| {
             crate::log::line(&format!("unlock failed: {e}"));
-            e.to_string()
+            plain_error(&e)
         })?;
         crate::log::line("vault unlocked (password)");
         crate::autolock::note_activity();
@@ -166,7 +233,7 @@ impl Service {
         let epoch_at_start = self.epoch.load(Ordering::SeqCst);
         let mut session = self.store.unlock_recovery(key).map_err(|e| {
             crate::log::line(&format!("recovery unlock failed: {e}"));
-            e.to_string()
+            plain_error(&e)
         })?;
         crate::log::line("vault unlocked (recovery key)");
         crate::autolock::note_activity();
@@ -208,7 +275,7 @@ impl Service {
     /// Persist the payload. Same shape and size gates as 1.1.0.
     pub fn save(&self, payload: &Value) -> Outcome<()> {
         if !payload.is_object() || !payload.get("entries").is_some_and(Value::is_array) {
-            return Err("Payload must be an object with an entries array.".to_string());
+            return Err("Those changes couldn't be saved. Try again.".to_string());
         }
         struct CountingWriter(usize);
         impl std::io::Write for CountingWriter {
@@ -221,11 +288,11 @@ impl Service {
             }
         }
         let mut counter = CountingWriter(0);
-        if let Err(e) = serde_json::to_writer(&mut counter, payload) {
-            return Err(format!("Payload could not be processed: {e}"));
+        if serde_json::to_writer(&mut counter, payload).is_err() {
+            return Err("Those changes couldn't be saved. Try again.".to_string());
         }
         if counter.0 > MAX_PAYLOAD_BYTES {
-            return Err("Payload is too large.".to_string());
+            return Err("Your vault has grown too large to save. Remove some entries and try again.".to_string());
         }
         let mut guard = self.guard();
         let Some(session) = guard.as_mut() else {
@@ -233,7 +300,7 @@ impl Service {
         };
         self.store.save(session, payload).map_err(|e| {
             crate::log::line(&format!("vault save failed: {e}"));
-            e.to_string()
+            plain_error(&e)
         })
     }
 
@@ -272,7 +339,7 @@ impl Service {
         let via_recovery = session.unlocked_via_recovery;
         self.store
             .change_password(session, current, new_password, via_recovery)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| plain_error(&e))?;
         crate::log::line("master password changed");
         Ok(())
     }
@@ -285,7 +352,7 @@ impl Service {
         let key = self
             .store
             .rotate_recovery_key(session)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| plain_error(&e))?;
         crate::log::line("recovery key rotated");
         Ok(Zeroizing::new(key))
     }
@@ -302,24 +369,24 @@ impl Service {
                 return Err("Vault is locked.".to_string());
             };
             if session.save_failed {
-                return Err("The last save failed, so the vault on disk is out of date. Lock and unlock the vault to re-sync before exporting.".to_string());
+                return Err("Your last change didn't save, so a backup now would miss it. Lock and unlock your vault, then try the backup again.".to_string());
             }
             Zeroizing::new(session.last_payload.to_string())
         };
-        backup::export_backup(&payload, password).map_err(|e| e.to_string())
+        backup::export_backup(&payload, password).map_err(|e| plain_error(&e))
     }
 
     pub fn import_backup(&self, backup_json: &str, password: &str) -> Outcome<Value> {
         if backup_json.len() > MAX_BACKUP_BYTES {
-            return Err("That backup file is too large.".to_string());
+            return Err("That backup file is too large to open.".to_string());
         }
         let payload_str = self
             .store
             .import_backup_throttled(backup_json, password)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| plain_error(&e))?;
         let payload_str = Zeroizing::new(payload_str);
         serde_json::from_str(&payload_str).map_err(|_| {
-            "That backup decrypted, but its contents are damaged and cannot be imported."
+            "That backup opened, but what is inside is damaged, so it can't be restored."
                 .to_string()
         })
     }
@@ -344,7 +411,7 @@ impl Service {
         if !checks.iter().any(|check| check()) {
             crate::log::line("erase refused: credential check failed");
             return Err(
-                "That password or recovery key doesn't match this vault — erase cancelled."
+                "That password or recovery key doesn't match this vault, so nothing was erased."
                     .to_string(),
             );
         }
@@ -368,7 +435,7 @@ impl Service {
             return Err("Vault is locked.".to_string());
         }
         let (code, remaining_secs, step) =
-            totp::code_with_params(secret, period, digits, algorithm).map_err(|e| e.to_string())?;
+            totp::code_with_params(secret, period, digits, algorithm).map_err(|e| plain_error(&e))?;
         Ok(TotpReading {
             code: Zeroizing::new(code),
             remaining_secs,
@@ -386,10 +453,10 @@ impl Service {
             };
             session
                 .entry_field(entry_id, "totpSecret")
-                .ok_or_else(|| "This entry has no 2FA secret.".to_string())?
+                .ok_or_else(|| "This entry has no 2FA setup key saved.".to_string())?
         };
         let (code, remaining_secs, step) =
-            totp::code_with_params(&secret, 30, 6, "SHA1").map_err(|e| e.to_string())?;
+            totp::code_with_params(&secret, 30, 6, "SHA1").map_err(|e| plain_error(&e))?;
         Ok(TotpReading {
             code: Zeroizing::new(code),
             remaining_secs,
@@ -408,10 +475,10 @@ impl Service {
             };
             session
                 .entry_field(entry_id, field)
-                .ok_or_else(|| "That field is empty or no longer exists.".to_string())?
+                .ok_or_else(|| "That field is empty, so there is nothing to copy.".to_string())?
         };
         clipboard::copy_secret(&value, Duration::from_secs(clamp_ttl(ttl_secs)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| plain_error(&e))
     }
 
     /// Auto-clearing copy of arbitrary text (selection, generated
@@ -421,18 +488,18 @@ impl Service {
             return Err("Vault is locked.".to_string());
         }
         clipboard::copy_secret(text, Duration::from_secs(clamp_ttl(ttl_secs)))
-            .map_err(|e| e.to_string())
+            .map_err(|e| plain_error(&e))
     }
 
     /// Persistent copy: recovery keys ONLY, enforced here.
     pub fn copy_persistent(&self, text: &str) -> Outcome<()> {
         if generator::try_normalize_recovery_key(text).is_err() {
             return Err(
-                "Persistent copy is only for the recovery key. Use the regular copy for entry data."
+                "Only the recovery key can be copied that way."
                     .to_string(),
             );
         }
-        clipboard::copy_persistent(text).map_err(|e| e.to_string())
+        clipboard::copy_persistent(text).map_err(|e| plain_error(&e))
     }
 
     /// The clipboard pill's Clear: works only while unlocked.
@@ -448,9 +515,9 @@ impl Service {
 
     pub fn decrypt_bitwarden_export(&self, json_text: &str, password: &str) -> Outcome<String> {
         if json_text.len() > MAX_BW_EXPORT_BYTES {
-            return Err("That export file is too large.".to_string());
+            return Err("That export file is too large to open.".to_string());
         }
-        bwimport::decrypt_bitwarden_export(json_text, password).map_err(|e| e.to_string())
+        bwimport::decrypt_bitwarden_export(json_text, password).map_err(|e| plain_error(&e))
     }
 }
 
@@ -489,7 +556,7 @@ mod tests {
     fn create_refuses_weak_master_password_before_touching_disk() {
         let (svc, dir) = temp_service("weak");
         let err = svc.create("password", &empty_payload()).unwrap_err();
-        assert!(err.contains("too weak"), "{err}");
+        assert!(err.contains("too easy to guess"), "{err}");
         assert!(!svc.vault_exists());
         let err = svc.create("Ab1!xyz", &empty_payload()).unwrap_err();
         assert!(err.contains("at least 8 characters"), "{err}");

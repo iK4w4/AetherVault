@@ -41,9 +41,9 @@ pub fn evaluate(password: &str, user_inputs: &[&str]) -> Strength {
     }
     let feedback = if parts.is_empty() {
         if score >= 3 {
-            "Solid protection against guessing attacks.".to_string()
+            "Hard for anyone to guess.".to_string()
         } else {
-            "Use a longer password or a generated passphrase.".to_string()
+            "Try a longer password, or a few random words together.".to_string()
         }
     } else {
         parts.join(" ")
@@ -67,7 +67,7 @@ pub fn master_password_problem(password: &str, label: &str) -> Option<String> {
     if strength.score >= MASTER_PASSWORD_MIN_SCORE {
         None
     } else {
-        Some(format!("That password is too weak. {}", strength.feedback))
+        Some(format!("That password is too easy to guess. {}", strength.feedback))
     }
 }
 
@@ -137,13 +137,13 @@ mod tests {
     fn rejects_a_common_password_the_meter_rates_at_the_bottom() {
         assert_eq!(evaluate("password", &[]).score, 0);
         let problem = master_password_problem("password", "Master password").unwrap();
-        assert!(problem.contains("too weak"));
+        assert!(problem.contains("too easy to guess"));
     }
 
     #[test]
     fn rejects_a_repeated_character_password() {
         let problem = master_password_problem("aaaaaaaa", "Master password").unwrap();
-        assert!(problem.contains("too weak"));
+        assert!(problem.contains("too easy to guess"));
     }
 
     #[test]

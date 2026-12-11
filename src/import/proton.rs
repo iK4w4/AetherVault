@@ -26,15 +26,15 @@ pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("The Proton export is empty.".into());
+        return Err("That Proton Pass export is empty. Export it again and pick the new file.".into());
     }
     let data: Value = serde_json::from_str(trimmed).map_err(|_| {
         ImportError::from(
-            "Invalid JSON syntax in Proton export. Check that the full file was pasted.",
+            "That doesn't look like a complete Proton Pass export. Make sure you picked or pasted the whole file.",
         )
     })?;
     if data.get("encrypted") == Some(&Value::Bool(true)) {
-        return Err("This Proton export is encrypted (PGP). In Proton Pass, export as unencrypted JSON instead.".into());
+        return Err("That Proton Pass export is locked with PGP, which AetherVault can't open. In Proton Pass, export again without encryption (plain JSON) and import that file.".into());
     }
     let mut items: Vec<Value> = data
         .get("items")
@@ -49,7 +49,7 @@ pub fn import(raw: &str) -> Imported {
         }
     }
     if items.is_empty() {
-        return Err("No items found in this Proton export.".into());
+        return Err("No items were found in that Proton Pass export.".into());
     }
     let now = now_ms();
     let mut entries = Vec::new();
@@ -57,7 +57,7 @@ pub fn import(raw: &str) -> Imported {
     let empty = Value::Object(Default::default());
     for item in &items {
         if !item.is_object() {
-            skipped.push("Skipped an unreadable item in the export.".to_string());
+            skipped.push("Skipped one item that couldn't be read.".to_string());
             continue;
         }
         let d = item.get("data").filter(|v| v.is_object()).unwrap_or(&empty);

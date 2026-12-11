@@ -8,6 +8,7 @@ use super::Section;
 use crate::model::{Category, VaultEntry};
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
+use crate::ui::layout::{self, space};
 use crate::ui::neu::{self, Depth};
 use crate::ui::style::Theme;
 use crate::ui::widgets::button::{Button, Kind};
@@ -45,14 +46,14 @@ fn subtitle(e: &VaultEntry) -> String {
         Category::Login => [&e.username, &e.url]
             .iter()
             .find(|s| !s.is_empty())
-            .map_or_else(|| "Login credential".to_string(), |s| s.to_string()),
+            .map_or_else(|| "Login".to_string(), |s| s.to_string()),
         Category::Card => crate::logic::card::last_four(&e.card_number)
             .or_else(|| (!e.cardholder_name.is_empty()).then(|| e.cardholder_name.clone()))
             .unwrap_or_else(|| "Payment card".into()),
         Category::Identity => [&e.email, &e.full_name]
             .iter()
             .find(|s| !s.is_empty())
-            .map_or_else(|| "Identity profile".to_string(), |s| s.to_string()),
+            .map_or_else(|| "Identity".to_string(), |s| s.to_string()),
         Category::Note => {
             let first: String = e
                 .notes
@@ -75,12 +76,12 @@ pub fn section_title(s: Section) -> &'static str {
     match s {
         Section::All => "All Items",
         Section::Favorites => "Favorites",
-        Section::Totp => "2FA Authenticator",
+        Section::Totp => "2FA Codes",
         Section::Login => "Logins",
         Section::Note => "Secure Notes",
         Section::Card => "Payment Cards",
         Section::Identity => "Identities",
-        Section::Audit => "Health Audit",
+        Section::Audit => "Health Check",
         Section::Generator => "Password Generator",
         Section::Settings => "Settings",
         Section::Trash => "Trash",
@@ -94,16 +95,16 @@ fn empty_copy(s: Section) -> Option<(&'static str, &'static str)> {
             "Star your most-used logins or cards to keep them at the top of every list.",
         ),
         Section::Totp => (
-            "No 2FA secrets stored yet",
-            "Add an authenticator secret to any login for live verification codes.",
+            "No 2FA codes yet",
+            "When a site gives you a 2FA setup key, save it on that login and its changing sign-in codes will show here.",
         ),
         Section::Note => (
             "No secure notes yet",
-            "Store recovery codes, SSH keys, software licenses, or private instructions offline.",
+            "Save recovery codes, license keys, or anything private you want kept safe.",
         ),
         Section::Card => (
             "No payment cards yet",
-            "Save card numbers, expiry dates, CVVs, and PINs behind master password protection.",
+            "Save card numbers, expiry dates, CVVs, and PINs, locked behind your master password.",
         ),
         Section::Identity => (
             "No identities saved yet",
@@ -114,7 +115,7 @@ fn empty_copy(s: Section) -> Option<(&'static str, &'static str)> {
 }
 
 fn avatar(ui: &Ui, th: &Theme, rect: Rect, e: &VaultEntry) {
-    neu::surface(ui.painter(), th, rect, 14.0, Depth::RaisedXs, th.bg);
+    neu::surface(ui.painter(), th, rect, layout::RADIUS_CTRL, Depth::RaisedXs, th.bg);
     let icon = match e.category {
         Category::Login => {
             if let Some(c) = e.title.trim().chars().next() {
@@ -133,7 +134,7 @@ fn avatar(ui: &Ui, th: &Theme, rect: Rect, e: &VaultEntry) {
     };
     icons::paint(
         ui.painter(),
-        Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+        Rect::from_center_size(rect.center(), Vec2::splat(layout::ICON_BTN_GLYPH)),
         icon,
         th.accent,
         false,
@@ -144,31 +145,58 @@ fn avatar(ui: &Ui, th: &Theme, rect: Rect, e: &VaultEntry) {
 pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Option<ListAction> {
     let mut action = None;
     let w = ui.available_width();
-    // Header.
+    // Header: title/meta on the pane's left edge, the action on
+    // its right edge — the same edges search and rows use below.
+    // Reserve the action button's measured width (icon + gap +
+    // label + padding) so a long section title truncates instead
+    // of sliding under it.
+    let action_label = if view.section == Section::Trash {
+        "Empty Trash"
+    } else {
+        "New Entry"
+    };
+    let action_w = crate::ui::widgets::galley(ui, action_label, sans(12.0, Weight::SemiBold), th.text)
+        .size()
+        .x
+        + layout::ICON_S
+        + space::XS
+        + 2.0 * space::M
+        + space::XXS;
     ui.horizontal(|ui| {
-        ui.add_space(4.0);
         ui.vertical(|ui| {
+            ui.set_max_width((w - action_w - space::M).max(110.0));
             crate::ui::widgets::text(
                 ui,
                 section_title(view.section),
                 sans(16.0, Weight::SemiBold),
                 th.text,
             );
-            ui.add_space(2.0);
+            ui.add_space(space::XXS);
             ui.horizontal(|ui| {
+                // Inline text gets its measured width only, so the
+                // sort button sits right after it on the same row
+                // (a truncating label would claim the full width).
                 let n = view.visible.len();
-                crate::ui::widgets::text(
-                    ui,
-                    &format!("{n} {}", if n == 1 { "item" } else { "items" }),
-                    mono(12.0, Weight::Regular),
-                    th.muted,
-                );
-                crate::ui::widgets::text(ui, "  ·  ", sans(12.0, Weight::Regular), th.muted);
+                for (label, font) in [
+                    (
+                        format!("{n} {}", if n == 1 { "item" } else { "items" }),
+                        mono(12.0, Weight::Regular),
+                    ),
+                    ("  ·  ".to_string(), sans(12.0, Weight::Regular)),
+                ] {
+                    let g = crate::ui::widgets::galley(ui, &label, font, th.muted);
+                    let (r, _) = ui.allocate_exact_size(
+                        Vec2::new(g.size().x, layout::TEXT_ROW_H),
+                        Sense::hover(),
+                    );
+                    ui.painter()
+                        .galley(Pos2::new(r.left(), r.center().y - g.size().y / 2.0), g, th.muted);
+                }
                 if Button::new(if view.sort_recent { "Recent" } else { "A–Z" })
                     .icon(Icon::ArrowUpDown)
-                    .icon_size(12.0)
+                    .icon_size(layout::ICON_S)
                     .kind(Kind::Ghost)
-                    .size(18.0, 0.0, 4.0)
+                    .size(layout::TEXT_ROW_H, space::XXS, layout::RADIUS_S)
                     .font(sans(12.0, Weight::Regular))
                     .tooltip("Change sort order")
                     .show(ui, th)
@@ -183,7 +211,7 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                 let any = !view.visible.is_empty();
                 if Button::new("Empty Trash")
                     .icon(Icon::Trash)
-                    .size(36.0, 14.0, 14.0)
+                    .size(layout::BTN_H_S, space::M, layout::RADIUS_CTRL)
                     .color(if any { th.danger } else { th.muted })
                     .enabled(any)
                     .show(ui, th)
@@ -194,7 +222,7 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
             } else if Button::new("New Entry")
                 .icon(Icon::Plus)
                 .primary()
-                .size(36.0, 14.0, 14.0)
+                .size(layout::BTN_H_S, space::M, layout::RADIUS_CTRL)
                 .tooltip("New Entry (Ctrl+N)")
                 .show(ui, th)
                 .clicked()
@@ -203,17 +231,18 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
             }
         });
     });
-    ui.add_space(14.0);
+    ui.add_space(space::M);
     Field::new(SEARCH_ID, search)
         .hint("Search vault (Ctrl+K)")
         .leading(Icon::Search)
         .clearable()
-        .size(42.0, 14.0)
+        .size(layout::FIELD_H, 14.0)
+        .radius(layout::RADIUS_CTRL)
         .focus(view.focus_search)
         .show(ui, th);
 
     if !view.tags.is_empty() && view.section != Section::Trash {
-        ui.add_space(12.0);
+        ui.add_space(space::S);
         ScrollArea::horizontal()
             .id_salt("tag-chips")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -226,12 +255,16 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                             sans(12.0, Weight::Medium),
                             th.text,
                         );
-                        let width = g.size().x + 20.0 + if icon { 16.0 } else { 0.0 };
-                        let (r, resp) =
-                            ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+                        let width = g.size().x
+                            + 2.0 * space::S
+                            + if icon { layout::ICON_S + space::XS } else { 0.0 };
+                        let (r, resp) = ui.allocate_exact_size(
+                            Vec2::new(width, layout::BTN_H_XS),
+                            Sense::click(),
+                        );
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                         if active {
-                            neu::surface(ui.painter(), th, r, 10.0, Depth::InsetSm, th.bg);
+                            neu::surface(ui.painter(), th, r, layout::RADIUS_S, Depth::InsetSm, th.bg);
                         }
                         let c = if active {
                             th.accent
@@ -240,27 +273,27 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                         } else {
                             th.muted
                         };
-                        let mut x = r.left() + 10.0;
+                        let mut x = r.left() + space::S;
                         if icon {
                             icons::paint(
                                 ui.painter(),
                                 Rect::from_center_size(
-                                    Pos2::new(x + 6.0, r.center().y),
-                                    Vec2::splat(12.0),
+                                    Pos2::new(x + layout::ICON_S / 2.0, r.center().y),
+                                    Vec2::splat(layout::ICON_S),
                                 ),
                                 Icon::Tag,
                                 c,
                                 false,
                                 th.bg,
                             );
-                            x += 16.0;
+                            x += layout::ICON_S + space::XS;
                         }
                         let g =
                             crate::ui::widgets::galley(ui, label, sans(12.0, Weight::Medium), c);
                         ui.painter()
                             .galley(Pos2::new(x, r.center().y - g.size().y / 2.0), g, c);
                         if resp.has_focus() {
-                            crate::ui::widgets::focus_ring(ui, th, r, 10.0);
+                            crate::ui::widgets::focus_ring(ui, th, r, layout::RADIUS_S);
                         }
                         crate::ui::widgets::name_toggle(
                             &resp,
@@ -269,7 +302,7 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                             active,
                             label,
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(space::XS);
                         resp.clicked()
                     };
                     if chip(ui, "All Tags", view.tag.is_none(), false) {
@@ -290,24 +323,29 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
         && matches!(view.section, Section::All | Section::Login)
         && search.is_empty()
     {
-        ui.add_space(12.0);
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+        ui.add_space(space::S);
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, layout::BTN_H), Sense::click());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-        neu::surface(ui.painter(), th, r, 14.0, Depth::InsetSm, th.bg);
+        neu::surface(ui.painter(), th, r, layout::RADIUS_CTRL, Depth::InsetSm, th.bg);
         icons::paint(
             ui.painter(),
-            Rect::from_center_size(Pos2::new(r.left() + 22.0, r.center().y), Vec2::splat(14.0)),
+            Rect::from_center_size(
+                Pos2::new(r.left() + layout::FIELD_PAD_X + layout::ICON_S / 2.0, r.center().y),
+                Vec2::splat(layout::ICON_S),
+            ),
             Icon::GitMerge,
             th.warning,
             false,
             th.bg,
         );
         let n = view.duplicates;
+        let m = crate::ui::widgets::galley(ui, "Merge", sans(12.0, Weight::SemiBold), th.accent);
+        let merge_x = r.right() - layout::FIELD_PAD_X - m.size().x;
         crate::ui::widgets::text_in(
             ui,
             Rect::from_min_max(
-                Pos2::new(r.left() + 38.0, r.top()),
-                Pos2::new(r.right() - 64.0, r.bottom()),
+                Pos2::new(r.left() + layout::FIELD_PAD_X + layout::ICON_COL, r.top()),
+                Pos2::new(merge_x - space::S, r.bottom()),
             ),
             &format!(
                 "{n} duplicate {} detected",
@@ -316,17 +354,13 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
             sans(12.0, Weight::Regular),
             th.text,
         );
-        let m = crate::ui::widgets::galley(ui, "Merge", sans(12.0, Weight::SemiBold), th.accent);
         ui.painter().galley(
-            Pos2::new(
-                r.right() - 14.0 - m.size().x,
-                r.center().y - m.size().y / 2.0,
-            ),
+            Pos2::new(merge_x, r.center().y - m.size().y / 2.0),
             m,
             th.accent,
         );
         if resp.has_focus() {
-            crate::ui::widgets::focus_ring(ui, th, r, 14.0);
+            crate::ui::widgets::focus_ring(ui, th, r, layout::RADIUS_CTRL);
         }
         crate::ui::widgets::name_widget(
             &resp,
@@ -338,35 +372,47 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
             action = Some(ListAction::GoToAudit);
         }
     }
-    ui.add_space(12.0);
+    ui.add_space(space::S);
 
     if view.visible.is_empty() {
         let rest = ui.available_rect_before_wrap();
         ui.scope_builder(egui::UiBuilder::new().max_rect(rest).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
-            ui.add_space((rest.height() / 2.0 - 90.0).max(20.0));
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-            neu::surface(ui.painter(), th, r, 18.0, Depth::Inset, th.bg);
-            icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(24.0)), Icon::Sparkles, th.accent, false, th.bg);
-            ui.add_space(16.0);
+            ui.set_max_width((rest.width() - 2.0 * layout::PANE_PAD_X).max(120.0));
+            ui.add_space(
+                (rest.height() / 2.0 - (layout::LIST_ROW_H + space::XXL + space::XS))
+                    .max(space::L),
+            );
+            let (r, _) =
+                ui.allocate_exact_size(Vec2::splat(layout::LIST_ROW_H), Sense::hover());
+            neu::surface(ui.painter(), th, r, layout::RADIUS_CARD, Depth::Inset, th.bg);
+            icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(layout::ICON_COL)), Icon::Sparkles, th.accent, false, th.bg);
+            ui.add_space(space::M);
             let (title, body) = if view.total == 0 && view.section != Section::Trash {
-                ("Your vault is empty", "Everything is encrypted locally with XChaCha20-Poly1305. Use New Entry to save logins, 2FA codes, cards, or secure notes.")
+                ("Your vault is empty", "Your passwords stay locked and encrypted on this computer, and only you can open them. Use New Entry to save a login, 2FA code, card, or private note.")
             } else if let (true, true, Some(c)) = (search.is_empty(), view.tag.is_none(), empty_copy(view.section)) {
                 c
             } else if view.section == Section::Trash {
-                ("Trash is empty", "Deleted items appear here until you restore or empty them.")
+                ("Trash is empty", "Deleted items stay here until you bring them back or delete them for good.")
             } else {
                 ("No matching items", "Try clearing your search or selecting another category.")
             };
-            crate::ui::widgets::text(ui, title, sans(14.0, Weight::SemiBold), th.text);
-            ui.add_space(6.0);
-            ui.set_max_width(rest.width() - 32.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(title)
+                        .font(sans(14.0, Weight::SemiBold))
+                        .color(th.text),
+                )
+                .wrap()
+                .halign(egui::Align::Center),
+            );
+            ui.add_space(space::XS);
             ui.add(egui::Label::new(egui::RichText::new(body).font(sans(12.0, Weight::Regular)).color(th.muted)).wrap().halign(egui::Align::Center));
         });
         return action;
     }
 
-    let row_h = 64.0;
-    let gap = 8.0;
+    let row_h = layout::LIST_ROW_H;
+    let gap = space::XS;
     let sel_index = view.selected.and_then(|id| {
         view.visible
             .iter()
@@ -404,54 +450,65 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                 .on_hover_cursor(CursorIcon::PointingHand);
             let selected = view.selected == Some(e.id.as_str());
             if selected {
-                neu::surface(ui.painter(), th, r, 16.0, Depth::RaisedSm, th.bg);
+                neu::surface(ui.painter(), th, r, layout::RADIUS_CTRL, Depth::RaisedSm, th.bg);
             } else if resp.hovered() {
-                ui.painter().rect_filled(r, 16.0, th.hover_wash());
+                ui.painter().rect_filled(r, layout::RADIUS_CTRL, th.hover_wash());
             }
+            // Fixed row structure on every row: avatar column,
+            // title/subtitle at one x, and a two-slot badge column
+            // (star, then 2FA) reserved whether or not the badges
+            // are present, so text width never shifts row to row.
+            let avatar_size = layout::LIST_ROW_H - space::M;
             avatar(
                 ui,
                 th,
                 Rect::from_min_size(
-                    Pos2::new(r.left() + 14.0, r.center().y - 20.0),
-                    Vec2::splat(40.0),
+                    Pos2::new(r.left() + space::M, r.center().y - avatar_size / 2.0),
+                    Vec2::splat(avatar_size),
                 ),
                 e,
             );
-            let text_left = r.left() + 14.0 + 40.0 + 12.0;
-            let mut right = r.right() - 14.0;
+            let text_left = r.left() + space::M + avatar_size + space::S;
+            let badge_col_left = r.right() - space::M - 2.0 * layout::ICON_COL;
+            let title_h = layout::TEXT_ROW_H;
+            let sub_h = layout::TEXT_ROW_H - space::XXS;
+            let text_top = r.center().y - (title_h + sub_h) / 2.0;
+            let badge_y = text_top + title_h / 2.0;
             if e.favorite {
                 icons::paint(
                     ui.painter(),
                     Rect::from_center_size(
-                        Pos2::new(right - 7.0, r.top() + 22.0),
-                        Vec2::splat(14.0),
+                        Pos2::new(badge_col_left + layout::ICON_COL / 2.0, badge_y),
+                        Vec2::splat(layout::ICON_S),
                     ),
                     Icon::Star,
                     th.star,
                     true,
                     th.bg,
                 );
-                right -= 20.0;
             }
             if e.has_totp() {
                 icons::paint(
                     ui.painter(),
                     Rect::from_center_size(
-                        Pos2::new(right - 7.0, r.top() + 22.0),
-                        Vec2::splat(14.0),
+                        Pos2::new(
+                            badge_col_left + layout::ICON_COL + layout::ICON_COL / 2.0,
+                            badge_y,
+                        ),
+                        Vec2::splat(layout::ICON_S),
                     ),
                     Icon::ShieldCheck,
                     th.accent,
                     false,
                     th.bg,
                 );
-                right -= 20.0;
             }
+            let text_right = badge_col_left - space::XS;
             crate::ui::widgets::text_in(
                 ui,
                 Rect::from_min_max(
-                    Pos2::new(text_left, r.top() + 12.0),
-                    Pos2::new(right - 6.0, r.top() + 32.0),
+                    Pos2::new(text_left, text_top),
+                    Pos2::new(text_right, text_top + title_h),
                 ),
                 &e.title,
                 sans(14.0, Weight::SemiBold),
@@ -460,15 +517,15 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
             crate::ui::widgets::text_in(
                 ui,
                 Rect::from_min_max(
-                    Pos2::new(text_left, r.top() + 34.0),
-                    Pos2::new(r.right() - 14.0, r.top() + 52.0),
+                    Pos2::new(text_left, text_top + title_h),
+                    Pos2::new(text_right, text_top + title_h + sub_h),
                 ),
                 &subtitle(e),
                 sans(12.0, Weight::Regular),
                 th.muted,
             );
             if resp.has_focus() {
-                crate::ui::widgets::focus_ring(ui, th, r, 16.0);
+                crate::ui::widgets::focus_ring(ui, th, r, layout::RADIUS_CTRL);
             }
             crate::ui::widgets::name_toggle(
                 &resp,

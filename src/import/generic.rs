@@ -88,15 +88,15 @@ fn hostname(url: &str) -> Option<String> {
 pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
     if raw.trim().is_empty() {
-        return Err("The CSV file is empty.".into());
+        return Err("That CSV file is empty. Export it again and pick the new file.".into());
     }
     let rows = parse_rows(raw, false);
     if rows.len() < 2 {
-        return Err("Unrecognized CSV format.".into());
+        return Err("AetherVault doesn't recognize that CSV file. Check the format you picked above matches the file.".into());
     }
     let cols = Columns::new(&rows[0]);
     let Some(map) = detect(&cols) else {
-        return Err("CSV headers do not match LastPass, KeePassXC, Chrome, Firefox, Dashlane or Safari exports. Bitwarden and 1Password have their own formats in the list.".into());
+        return Err("That CSV file doesn't match a LastPass, KeePassXC, Chrome, Firefox, Dashlane, or Safari export. Bitwarden and 1Password have their own options in the list above.".into());
     };
     let now = now_ms();
     let (mut entries, mut skipped) = (Vec::new(), Vec::new());
@@ -111,7 +111,7 @@ pub fn import(raw: &str) -> Imported {
         let (username, password, url) = (g("username"), g("password"), g("url"));
         if username.is_empty() && password.is_empty() && url.is_empty() {
             skipped.push(format!(
-                "Row {} — empty (no username, password or URL).",
+                "Row {} was skipped. It had no username, password, or website.",
                 i + 1
             ));
             continue;

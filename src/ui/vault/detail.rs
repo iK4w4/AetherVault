@@ -14,6 +14,7 @@ use crate::logic::strength::StrengthCache;
 use crate::model::{Category, VaultEntry};
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
+use crate::ui::layout::{self, space};
 use crate::ui::neu::{self, Depth};
 use crate::ui::style::Theme;
 use crate::ui::widgets::button::{Button, Kind};
@@ -132,6 +133,20 @@ fn dots(value: &str) -> String {
     "•".repeat(value.chars().count().clamp(8, 18))
 }
 
+/// One Copy-button width for every card in this pane (field rows,
+/// history, and — measured the same way — the 2FA card): sized for
+/// the wider "Copied" label so the button never changes width or
+/// right edge when it flips state.
+pub(crate) fn copy_width(ui: &Ui) -> f32 {
+    crate::ui::widgets::galley(ui, "Copied", sans(12.0, Weight::Medium), egui::Color32::WHITE)
+        .size()
+        .x
+        + layout::ICON_S
+        + space::XS
+        + 2.0 * space::S
+        + space::XXS
+}
+
 fn row(ui: &mut Ui, th: &Theme, st: &mut DetailState, r: Row) -> Option<DetailAction> {
     if r.value.is_empty() {
         return None;
@@ -148,32 +163,45 @@ fn row(ui: &mut Ui, th: &Theme, st: &mut DetailState, r: Row) -> Option<DetailAc
     } else {
         sans(14.0, Weight::Medium)
     };
-    let buttons_w = 86.0
-        + if r.masked.is_some() { 44.0 } else { 0.0 }
-        + if r.url.is_some() { 44.0 } else { 0.0 };
-    let text_w = (w - 32.0 - buttons_w - 12.0).max(60.0);
-    let g = ui.painter().layout(display, font, th.text, text_w);
-    let h = (g.size().y + 40.0).max(64.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    neu::surface(ui.painter(), th, rect, 16.0, Depth::Inset, th.bg);
+    // Card grid: label/value at CARD_PAD on the left, the button
+    // column ending at CARD_PAD on the right, every button
+    // BTN_H_XS tall (eye/open are ICON_BTN_M squares).
+    let copy_w = copy_width(ui);
+    let icon_btns = usize::from(r.masked.is_some()) + usize::from(r.url.is_some());
+    let buttons_w = copy_w + icon_btns as f32 * (layout::ICON_BTN_M + space::XS);
+    let text_w = (w - 2.0 * layout::CARD_PAD - buttons_w - space::M).max(60.0);
+    let g = crate::ui::widgets::wrap_galley_anywhere(ui, &display, font, th.text, text_w);
     let lg = crate::ui::widgets::galley(ui, &r.label, sans(12.0, Weight::Medium), th.muted);
-    let top = rect.center().y - (lg.size().y + 2.0 + g.size().y) / 2.0;
+    let h = (lg.size().y + space::XXS + g.size().y + 2.0 * space::S)
+        .max(layout::LIST_ROW_H + space::XS);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    neu::surface(ui.painter(), th, rect, layout::RADIUS_CARD, Depth::Inset, th.bg);
+    let top = rect.center().y - (lg.size().y + space::XXS + g.size().y) / 2.0;
     let lgh = lg.size().y;
+    // A long custom-field label clips before the buttons.
     ui.painter()
-        .galley(Pos2::new(rect.left() + 16.0, top), lg, th.muted);
-    ui.painter()
-        .galley(Pos2::new(rect.left() + 16.0, top + lgh + 2.0), g, th.text);
+        .with_clip_rect(Rect::from_min_max(
+            Pos2::new(rect.left() + layout::CARD_PAD, rect.top()),
+            Pos2::new(rect.left() + layout::CARD_PAD + text_w, rect.bottom()),
+        ))
+        .galley(Pos2::new(rect.left() + layout::CARD_PAD, top), lg, th.muted);
+    ui.painter().galley(
+        Pos2::new(rect.left() + layout::CARD_PAD, top + lgh + space::XXS),
+        g,
+        th.text,
+    );
 
-    let mut x = rect.right() - 12.0;
+    let mut x = rect.right() - layout::CARD_PAD;
     let copied = st.copied(&r.key);
     let copy_rect = Rect::from_min_max(
-        Pos2::new(x - 80.0, rect.center().y - 18.0),
-        Pos2::new(x, rect.center().y + 18.0),
+        Pos2::new(x - copy_w, rect.center().y - layout::BTN_H_XS / 2.0),
+        Pos2::new(x, rect.center().y + layout::BTN_H_XS / 2.0),
     );
     let label = if copied { "Copied" } else { "Copy" };
     let mut b = Button::new(label)
         .icon(if copied { Icon::Check } else { Icon::Copy })
-        .size(36.0, 0.0, 14.0)
+        .icon_size(layout::ICON_S)
+        .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
         .font(sans(12.0, Weight::Medium));
     b = if copied {
         b.color(th.success)
@@ -190,11 +218,15 @@ fn row(ui: &mut Ui, th: &Theme, st: &mut DetailState, r: Row) -> Option<DetailAc
             label: r.label.clone(),
         });
     }
-    x -= 88.0;
+    x -= copy_w + space::XS;
     if let Some(url) = &r.url {
-        let br = Rect::from_center_size(Pos2::new(x - 18.0, rect.center().y), Vec2::splat(36.0));
-        if Button::icon_only(Icon::ExternalLink, 36.0)
-            .icon_size(16.0)
+        let br = Rect::from_center_size(
+            Pos2::new(x - layout::ICON_BTN_M / 2.0, rect.center().y),
+            Vec2::splat(layout::ICON_BTN_M),
+        );
+        if Button::icon_only(Icon::ExternalLink, layout::ICON_BTN_M)
+            .icon_size(layout::ICON_BTN_GLYPH)
+            .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
             .color(th.muted)
             .tooltip("Open in browser")
             .show_at(ui, th, br, egui::Id::unique(("open", &r.key)))
@@ -202,17 +234,21 @@ fn row(ui: &mut Ui, th: &Theme, st: &mut DetailState, r: Row) -> Option<DetailAc
         {
             action = Some(DetailAction::OpenUrl(url.clone()));
         }
-        x -= 44.0;
+        x -= layout::ICON_BTN_M + space::XS;
     }
     if r.masked.is_some() {
-        let br = Rect::from_center_size(Pos2::new(x - 18.0, rect.center().y), Vec2::splat(36.0));
+        let br = Rect::from_center_size(
+            Pos2::new(x - layout::ICON_BTN_M / 2.0, rect.center().y),
+            Vec2::splat(layout::ICON_BTN_M),
+        );
         let (icon, tip) = if revealed {
             (Icon::EyeOff, "Hide")
         } else {
             (Icon::Eye, "Show")
         };
-        if Button::icon_only(icon, 36.0)
-            .icon_size(16.0)
+        if Button::icon_only(icon, layout::ICON_BTN_M)
+            .icon_size(layout::ICON_BTN_GLYPH)
+            .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
             .color(th.muted)
             .tooltip(tip)
             .show_at(ui, th, br, egui::Id::unique(("reveal", &r.key)))
@@ -226,31 +262,39 @@ fn row(ui: &mut Ui, th: &Theme, st: &mut DetailState, r: Row) -> Option<DetailAc
             }
         }
     }
-    ui.add_space(14.0);
+    ui.add_space(space::S);
     action
 }
 
 fn heading(ui: &mut Ui, th: &Theme, text: &str) {
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.add_space(4.0);
-        crate::ui::widgets::text(ui, text, sans(12.0, Weight::SemiBold), th.muted);
-    });
-    ui.add_space(10.0);
+    // Headings sit on the pane edge, aligned with the cards'
+    // outer edge below them.
+    ui.add_space(space::XS);
+    let g = crate::ui::widgets::galley(ui, text, sans(12.0, Weight::SemiBold), th.muted);
+    let (r, _) = ui.allocate_exact_size(
+        Vec2::new(g.size().x, layout::TEXT_ROW_H),
+        Sense::hover(),
+    );
+    ui.painter()
+        .galley(Pos2::new(r.left(), r.center().y - g.size().y / 2.0), g, th.muted);
+    ui.add_space(space::XS);
 }
 
 pub fn empty(ui: &mut Ui, th: &Theme) {
     let rect = ui.max_rect();
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
-        ui.add_space(rect.height() / 2.0 - 80.0);
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-        neu::surface(ui.painter(), th, r, 20.0, Depth::Inset, th.bg);
-        icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(28.0)), Icon::Globe, th.subtle, false, th.bg);
-        ui.add_space(16.0);
-        crate::ui::widgets::text(ui, "Select an item to inspect", sans(16.0, Weight::SemiBold), th.text);
-        ui.add_space(6.0);
-        ui.set_max_width(300.0);
-        ui.add(egui::Label::new(egui::RichText::new("Use Up and Down arrows to browse, or press Ctrl+K to jump directly to any credential.").font(sans(12.0, Weight::Regular)).color(th.muted)).wrap().halign(egui::Align::Center));
+        ui.add_space(
+            (rect.height() / 2.0 - (layout::LIST_ROW_H + space::XL)).max(space::S),
+        );
+        let (r, _) =
+            ui.allocate_exact_size(Vec2::splat(layout::LIST_ROW_H + space::XS), Sense::hover());
+        neu::surface(ui.painter(), th, r, layout::RADIUS_CARD, Depth::Inset, th.bg);
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(layout::ICON_COL + space::XXS)), Icon::Globe, th.subtle, false, th.bg);
+        ui.add_space(space::M);
+        crate::ui::widgets::text(ui, "Pick an entry to see it here", sans(16.0, Weight::SemiBold), th.text);
+        ui.add_space(space::XS);
+        ui.set_max_width((rect.width() - 2.0 * layout::PANE_PAD_X).min(320.0));
+        ui.add(egui::Label::new(egui::RichText::new("Use the Up and Down arrows to browse, or press Ctrl+K to jump straight to any entry.").font(sans(12.0, Weight::Regular)).color(th.muted)).wrap().halign(egui::Align::Center));
     });
 }
 
@@ -276,19 +320,20 @@ pub fn show(
             if back {
                 if Button::new("Back to list")
                     .icon(Icon::ArrowLeft)
-                    .size(34.0, 14.0, 14.0)
+                    .size(layout::BTN_H_S, space::M, layout::RADIUS_CTRL)
                     .show(ui, th)
                     .clicked()
                 {
                     action = Some(DetailAction::Back);
                 }
-                ui.add_space(16.0);
+                ui.add_space(space::M);
             }
             // Header: mark, title and meta; the actions sit under it.
             let w = ui.available_width();
             ui.horizontal(|ui| {
-                let (av, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
-                neu::surface(ui.painter(), th, av, 18.0, Depth::RaisedSm, th.bg);
+                let (av, _) =
+                    ui.allocate_exact_size(Vec2::splat(layout::LIST_ROW_H), Sense::hover());
+                neu::surface(ui.painter(), th, av, layout::RADIUS_CARD, Depth::RaisedSm, th.bg);
                 let icon = match e.category {
                     Category::Login => Icon::Globe,
                     Category::Card => Icon::CreditCard,
@@ -297,23 +342,23 @@ pub fn show(
                 };
                 icons::paint(
                     ui.painter(),
-                    Rect::from_center_size(av.center(), Vec2::splat(24.0)),
+                    Rect::from_center_size(av.center(), Vec2::splat(layout::ICON_COL)),
                     icon,
                     th.accent,
                     false,
                     th.bg,
                 );
-                ui.add_space(16.0);
+                ui.add_space(space::M);
                 ui.vertical(|ui| {
-                    ui.set_width((w - 72.0).max(120.0));
-                    ui.add_space(2.0);
+                    ui.set_width((w - layout::LIST_ROW_H - space::M).max(80.0));
+                    ui.add_space(space::XXS);
                     crate::ui::widgets::truncated(
                         ui,
                         &e.title,
                         sans(22.0, Weight::SemiBold),
                         th.text,
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(space::XXS);
                     let kind = if e.category == Category::Card {
                         card::detect_brand(&e.card_number)
                             .unwrap_or("Card")
@@ -333,22 +378,23 @@ pub fn show(
                     crate::ui::widgets::truncated(ui, &meta, sans(13.0, Weight::Regular), th.muted);
                 });
             });
-            ui.add_space(16.0);
+            ui.add_space(space::M);
+            // One action row: every control BTN_H tall.
             ui.horizontal(|ui| {
                 if e.is_trashed() {
                     if Button::new("Restore")
                         .icon(Icon::RotateCcw)
-                        .size(40.0, 16.0, 14.0)
+                        .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
                         .icon_color(th.accent)
                         .show(ui, th)
                         .clicked()
                     {
                         action = Some(DetailAction::Restore);
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(space::S);
                     if Button::new("Delete Forever")
                         .icon(Icon::Trash)
-                        .size(40.0, 16.0, 14.0)
+                        .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
                         .color(th.danger)
                         .show(ui, th)
                         .clicked()
@@ -357,8 +403,9 @@ pub fn show(
                     }
                 } else {
                     let fav = e.favorite;
-                    if Button::icon_only(Icon::Star, 40.0)
-                        .icon_size(16.0)
+                    if Button::icon_only(Icon::Star, layout::BTN_H)
+                        .icon_size(layout::ICON_BTN_GLYPH)
+                        .size(layout::BTN_H, 0.0, layout::RADIUS_CTRL)
                         .icon_filled(fav)
                         .icon_color(if fav { th.star } else { th.muted })
                         .pressed(fav)
@@ -372,10 +419,10 @@ pub fn show(
                     {
                         action = Some(DetailAction::ToggleFavorite);
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(space::S);
                     if Button::new("Edit")
                         .icon(Icon::PenLine)
-                        .size(40.0, 16.0, 14.0)
+                        .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
                         .icon_color(th.accent)
                         .tooltip("Edit entry")
                         .show(ui, th)
@@ -383,9 +430,10 @@ pub fn show(
                     {
                         action = Some(DetailAction::Edit);
                     }
-                    ui.add_space(10.0);
-                    if Button::icon_only(Icon::Trash, 40.0)
-                        .icon_size(16.0)
+                    ui.add_space(space::S);
+                    if Button::icon_only(Icon::Trash, layout::BTN_H)
+                        .icon_size(layout::ICON_BTN_GLYPH)
+                        .size(layout::BTN_H, 0.0, layout::RADIUS_CTRL)
                         .color(th.text)
                         .tooltip("Move to Trash")
                         .show(ui, th)
@@ -395,9 +443,9 @@ pub fn show(
                     }
                 }
             });
-            ui.add_space(20.0);
+            ui.add_space(space::L);
             crate::ui::widgets::divider(ui, th.divider);
-            ui.add_space(24.0);
+            ui.add_space(space::XL);
 
             let mut push = |a: Option<DetailAction>| {
                 if a.is_some() {
@@ -420,16 +468,18 @@ pub fn show(
                             Row::plain("Password", e.password(), "password")
                                 .secret(dots(e.password())),
                         ));
-                        ui.add_space(-4.0);
+                        ui.add_space(-space::XS);
                         let s = cache.get(e.password(), &[&e.title, &e.username]);
+                        // Meter spans the card's text column
+                        // (CARD_PAD to CARD_PAD), under the label.
                         ui.horizontal(|ui| {
-                            ui.add_space(4.0);
+                            ui.add_space(layout::CARD_PAD);
                             ui.vertical(|ui| {
-                                ui.set_width(w - 8.0);
+                                ui.set_width((w - 2.0 * layout::CARD_PAD).max(0.0));
                                 meter(ui, th, Some(&s), false);
                             });
                         });
-                        ui.add_space(14.0);
+                        ui.add_space(space::S);
                     }
                     if e.has_totp() {
                         if let Some(code) = st.totp.show_for_entry(ui, th, svc, &e.id) {
@@ -438,7 +488,7 @@ pub fn show(
                                 label: "2FA Code".into(),
                             }));
                         }
-                        ui.add_space(14.0);
+                        ui.add_space(space::S);
                     }
                     let mut url_row = Row::plain("Website URL", &e.url, "url");
                     url_row.url = crate::logic::validate::safe_href(&e.url);
@@ -518,7 +568,7 @@ pub fn show(
                 Category::Note => {}
             }
             if !e.custom_fields.is_empty() {
-                heading(ui, th, "Custom Fields");
+                heading(ui, th, "Extra Fields");
                 for f in &e.custom_fields {
                     let spec = format!("custom:{}", f.id);
                     let mut r = Row::plain(&f.label, &f.value, &spec);
@@ -529,15 +579,28 @@ pub fn show(
                 }
             }
             if !e.notes.is_empty() {
-                ui.add_space(6.0);
+                ui.add_space(space::XS);
                 ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    crate::ui::widgets::text(ui, "Notes", sans(12.0, Weight::SemiBold), th.muted);
+                    let g = crate::ui::widgets::galley(
+                        ui,
+                        "Notes",
+                        sans(12.0, Weight::SemiBold),
+                        th.muted,
+                    );
+                    let (r, _) = ui.allocate_exact_size(
+                        Vec2::new(g.size().x, layout::TEXT_ROW_H),
+                        Sense::hover(),
+                    );
+                    ui.painter().galley(
+                        Pos2::new(r.left(), r.center().y - g.size().y / 2.0),
+                        g,
+                        th.muted,
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let copied = st.copied("notes");
                         if Button::new(if copied { "Copied" } else { "Copy notes" })
                             .kind(Kind::Link)
-                            .size(20.0, 4.0, 4.0)
+                            .size(layout::TEXT_ROW_H, space::XXS, layout::RADIUS_S)
                             .font(sans(12.0, Weight::Medium))
                             .show(ui, th)
                             .clicked()
@@ -550,20 +613,22 @@ pub fn show(
                         }
                     });
                 });
-                ui.add_space(8.0);
-                let g = ui.painter().layout(
-                    e.notes.clone(),
+                ui.add_space(space::XS);
+                let g = crate::ui::widgets::wrap_galley(
+                    ui,
+                    &e.notes,
                     sans(14.0, Weight::Regular),
                     th.text,
-                    ui.available_width() - 32.0,
+                    (ui.available_width() - 2.0 * layout::CARD_PAD).max(40.0),
                 );
                 let (r, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), g.size().y + 32.0),
+                    Vec2::new(ui.available_width(), g.size().y + 2.0 * space::M),
                     Sense::hover(),
                 );
-                neu::surface(ui.painter(), th, r, 16.0, Depth::Inset, th.bg);
-                ui.painter().galley(r.min + Vec2::splat(16.0), g, th.text);
-                ui.add_space(14.0);
+                neu::surface(ui.painter(), th, r, layout::RADIUS_CARD, Depth::Inset, th.bg);
+                ui.painter()
+                    .galley(r.min + Vec2::new(layout::CARD_PAD, space::M), g, th.text);
+                ui.add_space(space::S);
             }
             let empty = e.username.is_empty()
                 && e.password().is_empty()
@@ -582,9 +647,11 @@ pub fn show(
                 && e.custom_fields.is_empty()
                 && e.notes.is_empty();
             if empty {
-                let (r, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
-                neu::surface(ui.painter(), th, r, 16.0, Depth::InsetSm, th.bg);
+                let (r, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), layout::LIST_ROW_H + space::XS),
+                    Sense::hover(),
+                );
+                neu::surface(ui.painter(), th, r, layout::RADIUS_CARD, Depth::InsetSm, th.bg);
                 let g = crate::ui::widgets::galley(
                     ui,
                     "No details saved for this entry yet.",
@@ -592,16 +659,18 @@ pub fn show(
                     th.muted,
                 );
                 ui.painter()
+                    .with_clip_rect(r.shrink2(Vec2::new(layout::CARD_PAD, space::S)))
                     .galley(r.center() - g.size() / 2.0, g, th.muted);
             }
             if !e.password_history.is_empty() {
-                ui.add_space(6.0);
+                ui.add_space(space::XS);
                 let n = e.password_history.len();
                 let label = format!("Password History ({n})");
                 if Button::new(&label)
                     .icon(Icon::History)
+                    .icon_size(layout::ICON_S)
                     .kind(Kind::Ghost)
-                    .size(28.0, 4.0, 8.0)
+                    .size(layout::BTN_H_XS, space::XXS, layout::RADIUS_S)
                     .font(sans(12.0, Weight::SemiBold))
                     .show(ui, th)
                     .clicked()
@@ -609,23 +678,46 @@ pub fn show(
                     st.show_history = !st.show_history;
                 }
                 if st.show_history {
-                    ui.add_space(8.0);
+                    ui.add_space(space::XS);
                     for (i, h) in e.password_history.iter().enumerate() {
                         let key = format!("history:{i}");
                         let revealed = st.is_revealed(&key);
                         let w = ui.available_width();
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::hover());
-                        neu::surface(ui.painter(), th, r, 14.0, Depth::InsetSm, th.bg);
+                        // Same card grid as the field rows: text
+                        // at CARD_PAD, BTN_H_XS buttons ending at
+                        // CARD_PAD, Copy the shared width.
+                        let copy_w = copy_width(ui);
+                        let restore_w = crate::ui::widgets::galley(
+                            ui,
+                            "Restore",
+                            sans(12.0, Weight::SemiBold),
+                            th.text,
+                        )
+                        .size()
+                        .x
+                            + 2.0 * space::S
+                            + space::XXS;
+                        let buttons_w = restore_w
+                            + copy_w
+                            + layout::ICON_BTN_M
+                            + 2.0 * space::XS;
+                        let text_right = w - layout::CARD_PAD - buttons_w - space::M;
+                        let (r, _) = ui
+                            .allocate_exact_size(Vec2::new(w, layout::LIST_ROW_H), Sense::hover());
+                        neu::surface(ui.painter(), th, r, layout::RADIUS_CTRL, Depth::InsetSm, th.bg);
                         let shown = if revealed {
                             h.password.clone()
                         } else {
                             dots(&h.password)
                         };
+                        let line_h = layout::TEXT_ROW_H - space::XXS;
+                        let date_h = layout::TEXT_ROW_H - space::XS;
+                        let text_top = r.center().y - (line_h + date_h) / 2.0;
                         crate::ui::widgets::text_in(
                             ui,
                             Rect::from_min_max(
-                                Pos2::new(r.left() + 14.0, r.top() + 8.0),
-                                Pos2::new(r.right() - 220.0, r.top() + 30.0),
+                                Pos2::new(r.left() + layout::CARD_PAD, text_top),
+                                Pos2::new(r.left() + text_right, text_top + line_h),
                             ),
                             &shown,
                             mono(13.0, Weight::Regular),
@@ -634,34 +726,37 @@ pub fn show(
                         crate::ui::widgets::text_in(
                             ui,
                             Rect::from_min_max(
-                                Pos2::new(r.left() + 14.0, r.top() + 30.0),
-                                Pos2::new(r.right() - 220.0, r.bottom() - 6.0),
+                                Pos2::new(r.left() + layout::CARD_PAD, text_top + line_h),
+                                Pos2::new(
+                                    r.left() + text_right,
+                                    text_top + line_h + date_h,
+                                ),
                             ),
                             &format!("Changed {}", crate::platform::time::date_time(h.changed_at)),
                             sans(11.0, Weight::Regular),
                             th.muted,
                         );
-                        let mut x = r.right() - 10.0;
+                        let mut x = r.right() - layout::CARD_PAD;
                         let restore = Rect::from_min_max(
-                            Pos2::new(x - 74.0, r.center().y - 15.0),
-                            Pos2::new(x, r.center().y + 15.0),
+                            Pos2::new(x - restore_w, r.center().y - layout::BTN_H_XS / 2.0),
+                            Pos2::new(x, r.center().y + layout::BTN_H_XS / 2.0),
                         );
                         if Button::new("Restore")
-                            .size(30.0, 0.0, 10.0)
+                            .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
                             .color(th.accent)
                             .show_at(ui, th, restore, egui::Id::unique(("hist-restore", i)))
                             .clicked()
                         {
                             action = Some(DetailAction::RestoreHistory(h.password.clone()));
                         }
-                        x -= 82.0;
+                        x -= restore_w + space::XS;
                         let copy = Rect::from_min_max(
-                            Pos2::new(x - 64.0, r.center().y - 15.0),
-                            Pos2::new(x, r.center().y + 15.0),
+                            Pos2::new(x - copy_w, r.center().y - layout::BTN_H_XS / 2.0),
+                            Pos2::new(x, r.center().y + layout::BTN_H_XS / 2.0),
                         );
                         let copied = st.copied(&key);
                         if Button::new(if copied { "Copied" } else { "Copy" })
-                            .size(30.0, 0.0, 10.0)
+                            .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
                             .show_at(ui, th, copy, egui::Id::unique(("hist-copy", i)))
                             .clicked()
                         {
@@ -671,14 +766,18 @@ pub fn show(
                                 label: "Old password".into(),
                             });
                         }
-                        x -= 72.0;
+                        x -= copy_w + space::XS;
                         let eye = Rect::from_center_size(
-                            Pos2::new(x - 15.0, r.center().y),
-                            Vec2::splat(30.0),
+                            Pos2::new(x - layout::ICON_BTN_M / 2.0, r.center().y),
+                            Vec2::splat(layout::ICON_BTN_M),
                         );
-                        if Button::icon_only(if revealed { Icon::EyeOff } else { Icon::Eye }, 30.0)
-                            .icon_size(14.0)
-                            .color(th.muted)
+                        if Button::icon_only(
+                            if revealed { Icon::EyeOff } else { Icon::Eye },
+                            layout::ICON_BTN_M,
+                        )
+                        .icon_size(layout::ICON_S)
+                        .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
+                        .color(th.muted)
                             .show_at(ui, th, eye, egui::Id::unique(("hist-eye", i)))
                             .clicked()
                         {
@@ -689,11 +788,11 @@ pub fn show(
                                 ui.ctx().request_repaint_after(REVEAL_TIMEOUT);
                             }
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(space::XS);
                     }
                 }
             }
-            ui.add_space(8.0);
+            ui.add_space(space::M);
         });
     action
 }

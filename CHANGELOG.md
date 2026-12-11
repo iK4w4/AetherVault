@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.0.1
+
+- **Cleaner interface.** The sidebar footer is remade with a clear
+  layout: Lock Vault, Hide to Tray, the credit line with Telegram
+  and GitHub buttons, and the support line, all aligned with room
+  to breathe. The same tidy credit rows appear on the lock screen
+  and in the narrow sidebar.
+- **Sharper icons and logo.** Every icon now draws with smooth
+  edges at any size, and the app mark is drawn fresh instead of
+  shrinking a picture, so it stays clean in light and dark themes
+  and at every zoom level.
+- **No more overlapping controls.** Settings dropdowns and several
+  other rows that touched or covered each other now keep a proper
+  gap, stack neatly in narrow windows, and long names shorten
+  instead of painting over their neighbours. Dialogs always fit
+  the window.
+- **Everything lined up.** Every screen now shares one spacing
+  and alignment system: edges, labels, icons and buttons line up
+  in clean columns, the support line sits on one line with the
+  credit row, and the lock screen card and credit bar sit
+  centred as one block at any window size. The logo tile is the
+  same deep navy in light and dark themes.
+- **Plain words everywhere.** Screens, errors, and messages now
+  say things simply — what happened and what to do — with no
+  technical jargon. Your passwords stay locked and encrypted on
+  this computer, and only you can open them.
+
 ## 2.0.0
 
 The whole app is now one native Rust program. There is no WebView, no

@@ -9,6 +9,10 @@ use eframe::egui::{
 
 use super::super::fonts::{mono, sans, Weight};
 use super::super::icons::{self, Icon};
+use super::super::layout::{
+    space, FIELD_H, FIELD_PAD_ICON, FIELD_PAD_X, ICON_BTN, ICON_BTN_GLYPH, ICON_BTN_M, ICON_S,
+    RADIUS_CTRL, RADIUS_S,
+};
 use super::super::neu::{self, Depth};
 use super::super::style::Theme;
 
@@ -46,8 +50,8 @@ impl<'a> Field<'a> {
             password: false,
             mono: false,
             error: false,
-            height: 46.0,
-            radius: 14.0,
+            height: FIELD_H,
+            radius: RADIUS_CTRL,
             font_size: 14.0,
             leading: None,
             reveal: None,
@@ -117,23 +121,39 @@ impl<'a> Field<'a> {
     }
 
     pub fn show(self, ui: &mut Ui, th: &Theme) -> FieldOutput {
-        let width = self.width.unwrap_or_else(|| ui.available_width());
+        let width = self.width.unwrap_or_else(|| ui.available_width()).max(0.0);
         let line_h = self.font_size * 1.45;
         let height = if self.rows > 1 {
-            self.rows as f32 * line_h + 24.0
+            self.rows as f32 * line_h + 2.0 * space::S
         } else {
             self.height
         };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
         neu::surface(ui.painter(), th, rect, self.radius, Depth::Inset, th.bg);
 
-        let left_pad = if self.leading.is_some() { 40.0 } else { 16.0 };
+        // Leading icon: FIELD_PAD_X inset, glyph column, XS gap,
+        // then the text at FIELD_PAD_ICON — the same column the
+        // select's chevron mirrors on the right.
+        let left_pad: f32 = if self.leading.is_some() {
+            FIELD_PAD_ICON
+        } else {
+            FIELD_PAD_X
+        };
         let has_trailing = self.reveal.is_some() || (self.clear_button && !self.buf.is_empty());
-        let right_pad = if has_trailing { 44.0 } else { 16.0 };
+        // Trailing button column: XS inset + ICON_BTN_M button +
+        // XXS gap before the text.
+        let right_pad = if has_trailing {
+            space::XS + ICON_BTN_M + space::XXS
+        } else {
+            FIELD_PAD_X
+        };
         if let Some(icon) = self.leading {
             let r = Rect::from_center_size(
-                egui::pos2(rect.left() + 22.0, rect.center().y),
-                Vec2::splat(16.0),
+                egui::pos2(
+                    rect.left() + FIELD_PAD_X + ICON_BTN_GLYPH / 2.0,
+                    rect.center().y,
+                ),
+                Vec2::splat(ICON_BTN_GLYPH),
             );
             icons::paint(ui.painter(), r, icon, th.subtle, false, th.bg);
         }
@@ -144,8 +164,11 @@ impl<'a> Field<'a> {
             sans(self.font_size, Weight::Regular)
         };
         let inner = Rect::from_min_max(
-            egui::pos2(rect.left() + left_pad, rect.top()),
-            egui::pos2(rect.right() - right_pad, rect.bottom()),
+            egui::pos2(rect.left() + left_pad.min(width), rect.top()),
+            egui::pos2(
+                (rect.right() - right_pad).max(rect.left() + left_pad.min(width)),
+                rect.bottom(),
+            ),
         );
         let mut edit = if self.rows > 1 {
             TextEdit::multiline(&mut *self.buf).desired_rows(self.rows)
@@ -157,7 +180,10 @@ impl<'a> Field<'a> {
         edit = edit
             .id(self.id)
             .frame(egui::Frame::NONE)
-            .margin(Margin::symmetric(0, if self.rows > 1 { 12 } else { 0 }))
+            .margin(Margin::symmetric(
+                0,
+                if self.rows > 1 { space::S as i8 } else { 0 },
+            ))
             .font(font.clone())
             .text_color(th.text)
             .password(self.password && !revealed)
@@ -190,7 +216,14 @@ impl<'a> Field<'a> {
             }
         }
         if let Some(action) = crate::ui::menu::take_action(ui.ctx(), self.id) {
-            crate::ui::menu::apply(ui.ctx(), self.id, self.buf, action, masked_now, self.rows > 1);
+            crate::ui::menu::apply(
+                ui.ctx(),
+                self.id,
+                self.buf,
+                action,
+                masked_now,
+                self.rows > 1,
+            );
         }
         if self.focus {
             response.request_focus();
@@ -199,8 +232,8 @@ impl<'a> Field<'a> {
 
         if let Some(reveal) = self.reveal {
             let r = Rect::from_center_size(
-                egui::pos2(rect.right() - 26.0, rect.center().y),
-                Vec2::splat(32.0),
+                egui::pos2(rect.right() - space::XS - ICON_BTN_M / 2.0, rect.center().y),
+                Vec2::splat(ICON_BTN_M),
             );
             let b = ui
                 .interact(r, self.id.with("eye"), Sense::click())
@@ -208,14 +241,14 @@ impl<'a> Field<'a> {
             let color = if b.hovered() { th.text } else { th.muted };
             icons::paint(
                 ui.painter(),
-                Rect::from_center_size(r.center(), Vec2::splat(16.0)),
+                Rect::from_center_size(r.center(), Vec2::splat(ICON_BTN_GLYPH)),
                 if *reveal { Icon::EyeOff } else { Icon::Eye },
                 color,
                 false,
                 th.bg,
             );
             if b.has_focus() {
-                super::focus_ring(ui, th, r, 10.0);
+                super::focus_ring(ui, th, r, RADIUS_S);
             }
             super::name_widget(
                 &b,
@@ -228,8 +261,8 @@ impl<'a> Field<'a> {
             }
         } else if self.clear_button && !self.buf.is_empty() {
             let r = Rect::from_center_size(
-                egui::pos2(rect.right() - 22.0, rect.center().y),
-                Vec2::splat(24.0),
+                egui::pos2(rect.right() - space::XS - ICON_BTN / 2.0, rect.center().y),
+                Vec2::splat(ICON_BTN),
             );
             let b = ui
                 .interact(r, self.id.with("clear"), Sense::click())
@@ -237,14 +270,14 @@ impl<'a> Field<'a> {
             let color = if b.hovered() { th.text } else { th.muted };
             icons::paint(
                 ui.painter(),
-                Rect::from_center_size(r.center(), Vec2::splat(14.0)),
+                Rect::from_center_size(r.center(), Vec2::splat(ICON_S)),
                 Icon::X,
                 color,
                 false,
                 th.bg,
             );
             if b.has_focus() {
-                super::focus_ring(ui, th, r, 8.0);
+                super::focus_ring(ui, th, r, RADIUS_S);
             }
             super::name_widget(&b, egui::Role::Button, true, "Clear");
             if b.clicked() {
@@ -278,12 +311,12 @@ impl<'a> Field<'a> {
 /// A form row: small muted label above the field.
 pub fn label(ui: &mut Ui, th: &Theme, text: &str) {
     super::text(ui, text, sans(12.0, Weight::Medium), th.muted);
-    ui.add_space(6.0);
+    ui.add_space(space::XS);
 }
 
 /// An error / warning line under a field.
 pub fn message(ui: &mut Ui, color: Color32, text: &str) {
-    ui.add_space(6.0);
+    ui.add_space(space::XS);
     ui.add(
         egui::Label::new(
             RichText::new(text)
