@@ -7,74 +7,78 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-test:
+  windows:
+    name: Windows (test, clippy, audit)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.100.0
+        uses: dtolnay/rust-toolchain@master
         with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@1.100.0
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - name: Install frontend dependencies
-        run: npm ci
-      - name: Type-check frontend
-        run: npx tsc --noEmit
-      - name: Frontend tests
-        run: npm test
-      - name: Build frontend
-        run: npm run build
-      - name: npm audit
-        run: npm audit --audit-level=high
-      # NOTE: no `cargo fmt --check` step — the codebase is not
-      # rustfmt-clean today (56 pre-existing diffs), so the check
-      # would fail on unrelated code until a dedicated formatting
-      # pass lands.
-      - name: Rust clippy
-        working-directory: src-tauri
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Rust tests (release profile, as shipped)
-        working-directory: src-tauri
-        run: cargo test --locked --release
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
-      - name: Rust audit
-        working-directory: src-tauri
-        run: cargo audit
-      # All 6 version spots must agree: package.json, package-lock.json,
-      # src-tauri/Cargo.toml, src-tauri/Cargo.lock, src-tauri/tauri.conf.json,
-      # and the doc-header lines in src-tauri/src/lib.rs + src-tauri/src/tray.rs.
-      - name: Version pins agree (all 6 spots)
+          toolchain: "1.100.0"
+          components: clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # Every place that names the release version must agree with
+      # Cargo.toml: the CHANGELOG heading, the SECURITY.md
+      # fingerprint entry, and the exe version info in assets/app.rc.
+      # The README release badge is dynamic (it reads the latest
+      # GitHub release), so there is no version number to pin there;
+      # instead this checks its CI badge points at this workflow.
+      # The pinned toolchain must also match Cargo.toml rust-version.
+      - name: Check version pins agree
         shell: pwsh
         run: |
-          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $lockJson = Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable
-          $lock = $lockJson.packages[""].version
-          $conf = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          $cargoLockRaw = Get-Content src-tauri/Cargo.lock -Raw
-          $cargoLock = [regex]::Match($cargoLockRaw, '(?ms)name = "aethervault"\s+version = "(.+?)"').Groups[1].Value
-          $libHeader = Get-Content src-tauri/src/lib.rs -TotalCount 1
-          $trayHeader = Get-Content src-tauri/src/tray.rs -TotalCount 1
-          $bad = @()
-          if ($lock -ne $pkg) { $bad += "package-lock.json=$lock" }
-          if ($conf -ne $pkg) { $bad += "tauri.conf.json=$conf" }
-          if ($cargo -ne $pkg) { $bad += "Cargo.toml=$cargo" }
-          if ($cargoLock -ne $pkg) { $bad += "Cargo.lock=$cargoLock" }
-          if ($libHeader -notmatch [regex]::Escape("AetherVault $pkg")) { $bad += "lib.rs header: $libHeader" }
-          if ($trayHeader -notmatch [regex]::Escape("AetherVault $pkg")) { $bad += "tray.rs header: $trayHeader" }
-          if ($bad.Count -gt 0) {
-            Write-Error "Version mismatch vs package.json=$pkg -> $($bad -join '; ')"
-            exit 1
+          $ErrorActionPreference = 'Stop'
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -notmatch '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+            throw 'Could not find the package version in Cargo.toml'
           }
-          Write-Host "Versions agree in all 6 spots: $pkg"
+          $version = $Matches[1]
+          $esc = [regex]::Escape($version)
+          $checks = @(
+            @{ File = 'CHANGELOG.md';  Pattern = "(?m)^##\s+$esc(\s|$)";                    What = "CHANGELOG.md heading for $version" }
+            @{ File = 'SECURITY.md';   Pattern = "(?m)^Release\s+$esc\s*:";                  What = "SECURITY.md fingerprint entry for $version" }
+            @{ File = 'assets/app.rc'; Pattern = '"FileVersion",\s*"' + $esc + '"';          What = "assets/app.rc FileVersion $version" }
+            @{ File = 'assets/app.rc'; Pattern = '"ProductVersion",\s*"' + $esc + '"';       What = "assets/app.rc ProductVersion $version" }
+          )
+          foreach ($check in $checks) {
+            $text = Get-Content -Raw $check.File
+            if ($text -notmatch $check.Pattern) {
+              throw "Version pin mismatch: $($check.What) not found in $($check.File) (Cargo.toml says $version)"
+            }
+          }
+          $readme = Get-Content -Raw README.md
+          if ($readme -notmatch 'actions/workflows/ci\.yml/badge\.svg') {
+            throw 'README.md CI badge does not point at .github/workflows/ci.yml'
+          }
+          if ($cargo -notmatch '(?m)^rust-version\s*=\s*"([^"]+)"') {
+            throw 'Could not find rust-version in Cargo.toml'
+          }
+          $rustVersion = $Matches[1]
+          $toolchain = Get-Content -Raw rust-toolchain.toml
+          if ($toolchain -notmatch ('(?m)^channel\s*=\s*"' + [regex]::Escape($rustVersion) + '"')) {
+            throw "rust-toolchain.toml channel does not match Cargo.toml rust-version $rustVersion"
+          }
+          Write-Host "Version pins OK: AetherVault $version, Rust $rustVersion"
+
+      - name: Run tests
+        run: cargo test --locked --release
+
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit dependencies
+        run: cargo audit
