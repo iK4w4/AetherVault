@@ -43,9 +43,15 @@ fn parse_enc_string(s: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         )));
     }
     let mut parts = rest.split('|');
-    let iv = STANDARD.decode(parts.next().ok_or_else(bad)?).map_err(|_| bad())?;
-    let ct = STANDARD.decode(parts.next().ok_or_else(bad)?).map_err(|_| bad())?;
-    let mac = STANDARD.decode(parts.next().ok_or_else(bad)?).map_err(|_| bad())?;
+    let iv = STANDARD
+        .decode(parts.next().ok_or_else(bad)?)
+        .map_err(|_| bad())?;
+    let ct = STANDARD
+        .decode(parts.next().ok_or_else(bad)?)
+        .map_err(|_| bad())?;
+    let mac = STANDARD
+        .decode(parts.next().ok_or_else(bad)?)
+        .map_err(|_| bad())?;
     if iv.len() != 16 || mac.len() != 32 || ct.is_empty() || ct.len() % 16 != 0 {
         return Err(bad());
     }
@@ -66,32 +72,56 @@ fn stretch(kdf_key: &[u8; 32]) -> Result<StretchedKeys> {
     Ok((enc, mac))
 }
 
+/// Why a Bitwarden decrypt failed — INTERNAL classification,
+/// same stance as backup import: only the MAC/padding verdict
+/// judged the password and may feed the unlock throttle;
+/// structural failures (bad JSON, hostile KDF parameters,
+/// malformed EncString) must not lock the owner out.
+pub(crate) enum BwFailure {
+    Credential(VaultError),
+    Structural(VaultError),
+}
+
+impl From<VaultError> for BwFailure {
+    /// Every engine error that is not the MAC/padding verdict
+    /// is structural by construction.
+    fn from(e: VaultError) -> Self {
+        BwFailure::Structural(e)
+    }
+}
+
+impl BwFailure {
+    fn into_error(self) -> VaultError {
+        match self {
+            BwFailure::Credential(e) | BwFailure::Structural(e) => e,
+        }
+    }
+}
+
+fn wrong_password() -> VaultError {
+    VaultError::Validation("Wrong export password, or the export file is damaged.".to_string())
+}
+
 fn decrypt_enc_string(
     enc_key: &[u8; 32],
     mac_key: &[u8; 32],
     s: &str,
-) -> Result<Zeroizing<Vec<u8>>> {
-    let (iv, ct, mac) = parse_enc_string(s)?;
+) -> std::result::Result<Zeroizing<Vec<u8>>, BwFailure> {
+    let (iv, ct, mac) = parse_enc_string(s).map_err(BwFailure::Structural)?;
     let mut h = HmacSha256::new_from_slice(mac_key)
-        .map_err(|_| VaultError::DecryptionFailed)?;
+        .map_err(|_| BwFailure::Structural(VaultError::DecryptionFailed))?;
     h.update(&iv);
     h.update(&ct);
     let computed = h.finalize().into_bytes();
     // Wrong password and tampered file are indistinguishable —
     // same deliberate no-oracle stance as the vault itself.
     if !bool::from(computed.as_slice().ct_eq(&mac)) {
-        return Err(VaultError::Validation(
-            "Wrong export password, or the export file is damaged.".to_string(),
-        ));
+        return Err(BwFailure::Credential(wrong_password()));
     }
     let mut buf = ct;
     let pt = Aes256CbcDec::new(enc_key.into(), iv.as_slice().into())
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
-        .map_err(|_| {
-            VaultError::Validation(
-                "Wrong export password, or the export file is damaged.".to_string(),
-            )
-        })?;
+        .map_err(|_| BwFailure::Credential(wrong_password()))?;
     let len = pt.len();
     buf.truncate(len);
     Ok(Zeroizing::new(buf))
@@ -105,24 +135,43 @@ fn decrypt_enc_string(
 pub const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn decrypt_bitwarden_export(json_text: &str, password: &str) -> Result<String> {
+    decrypt_bitwarden_export_classified(json_text, password).map_err(BwFailure::into_error)
+}
+
+pub(crate) fn decrypt_bitwarden_export_classified(
+    json_text: &str,
+    password: &str,
+) -> std::result::Result<String, BwFailure> {
+    decrypt_bitwarden_inner(json_text, password)
+}
+
+fn decrypt_bitwarden_inner(
+    json_text: &str,
+    password: &str,
+) -> std::result::Result<String, BwFailure> {
     if json_text.len() > MAX_EXPORT_BYTES {
-        return Err(VaultError::Validation(format!(
+        return Err(BwFailure::Structural(VaultError::Validation(format!(
             "Export is {} bytes, over the {} byte limit.",
             json_text.len(),
             MAX_EXPORT_BYTES
-        )));
+        ))));
     }
     let v: serde_json::Value = serde_json::from_str(json_text)
         .map_err(|_| VaultError::Validation("The export is not valid JSON.".to_string()))?;
     if v.get("encrypted").and_then(|e| e.as_bool()) != Some(true) {
-        return Err(VaultError::Validation(
+        return Err(BwFailure::Structural(VaultError::Validation(
             "This Bitwarden export is not password-protected.".to_string(),
-        ));
+        )));
     }
     let salt = v
         .get("salt")
         .and_then(|s| s.as_str())
         .ok_or_else(|| VaultError::Validation("Export is missing its salt.".to_string()))?;
+    if salt.is_empty() {
+        return Err(BwFailure::Structural(VaultError::Validation(
+            "Export is missing its salt.".to_string(),
+        )));
+    }
     let data = v
         .get("data")
         .and_then(|s| s.as_str())
@@ -184,13 +233,26 @@ pub fn decrypt_bitwarden_export(json_text: &str, password: &str) -> Result<Strin
                 t: iterations,
                 p: parallelism,
             };
-            params.check_bounds()?;
+            // Map the bounds verdict to export wording (L6):
+            // check_bounds reports CorruptVault (right for a
+            // vault header), which plain_error renders as "your
+            // vault looks damaged" — wrong file, wrong guidance.
+            params.check_bounds().map_err(|_| {
+                VaultError::Validation(
+                    "Export asks for key-derivation settings outside the supported range."
+                        .to_string(),
+                )
+            })?;
             // derive_kek takes the vault's fixed 32-byte salt;
             // the export salt is an arbitrary string, so derive
             // here with the same Argon2id construction.
-            let argon_params =
-                argon2::Params::new(params.m_kib, params.t, params.p, Some(32))
-                    .map_err(|e| VaultError::KdfFailed(e.to_string()))?;
+            let argon_params = argon2::Params::new(params.m_kib, params.t, params.p, Some(32))
+                .map_err(|_| {
+                    VaultError::Validation(
+                        "Export asks for key-derivation settings outside the supported range."
+                            .to_string(),
+                    )
+                })?;
             let argon = argon2::Argon2::new(
                 argon2::Algorithm::Argon2id,
                 argon2::Version::V0x13,
@@ -199,13 +261,18 @@ pub fn decrypt_bitwarden_export(json_text: &str, password: &str) -> Result<Strin
             let mut key = Zeroizing::new([0u8; 32]);
             argon
                 .hash_password_into(password.as_bytes(), salt.as_bytes(), &mut *key)
-                .map_err(|e| VaultError::KdfFailed(e.to_string()))?;
+                .map_err(|_| {
+                    // E.g. a salt too short for Argon2id: the
+                    // file is malformed, the password was never
+                    // judged.
+                    VaultError::Validation("Malformed encrypted export data.".to_string())
+                })?;
             key
         }
         other => {
-            return Err(VaultError::Validation(format!(
+            return Err(BwFailure::Structural(VaultError::Validation(format!(
                 "Unsupported export KDF type {other}."
-            )));
+            ))));
         }
     };
 
@@ -217,13 +284,12 @@ pub fn decrypt_bitwarden_export(json_text: &str, password: &str) -> Result<Strin
     let text = String::from_utf8(std::mem::take(&mut *plain))
         .map_err(|_| VaultError::Validation("Decrypted export is not valid text.".to_string()))?;
     // Sanity: the plaintext must be the export JSON object.
-    let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
-        VaultError::Validation("Decrypted export is not valid JSON.".to_string())
-    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| VaultError::Validation("Decrypted export is not valid JSON.".to_string()))?;
     if !parsed.is_object() {
-        return Err(VaultError::Validation(
+        return Err(BwFailure::Structural(VaultError::Validation(
             "Decrypted export has an unexpected shape.".to_string(),
-        ));
+        )));
     }
     Ok(text)
 }
@@ -296,14 +362,20 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&export).unwrap();
         v["kdfIterations"] = serde_json::json!(u32::MAX);
         let err = decrypt_bitwarden_export(&v.to_string(), "export-pw").unwrap_err();
-        assert!(err.to_string().contains("outside the supported range"), "{err}");
+        assert!(
+            err.to_string().contains("outside the supported range"),
+            "{err}"
+        );
     }
 
     fn make_argon_export(password: &str, plaintext: &str, include_iterations: bool) -> String {
         let salt = "test@example.com";
-        let params = KdfParams { m_kib: 64 * 1024, t: 3, p: 4 };
-        let argon_params =
-            argon2::Params::new(params.m_kib, params.t, params.p, Some(32)).unwrap();
+        let params = KdfParams {
+            m_kib: 64 * 1024,
+            t: 3,
+            p: 4,
+        };
+        let argon_params = argon2::Params::new(params.m_kib, params.t, params.p, Some(32)).unwrap();
         let argon = argon2::Argon2::new(
             argon2::Algorithm::Argon2id,
             argon2::Version::V0x13,
@@ -370,13 +442,19 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&export).unwrap();
         v["kdfIterations"] = serde_json::json!(4_294_967_297u64);
         let err = decrypt_bitwarden_export(&v.to_string(), "export-pw").unwrap_err();
-        assert!(err.to_string().contains("outside the supported range"), "{err}");
+        assert!(
+            err.to_string().contains("outside the supported range"),
+            "{err}"
+        );
         // Same for Argon2 memory: 2^32 + 64 MiB truncated to 64.
         let export = make_argon_export("export-pw", "{}", true);
         let mut v: serde_json::Value = serde_json::from_str(&export).unwrap();
         v["kdfMemory"] = serde_json::json!(4_294_967_360u64);
         let err = decrypt_bitwarden_export(&v.to_string(), "export-pw").unwrap_err();
-        assert!(err.to_string().contains("outside the supported range"), "{err}");
+        assert!(
+            err.to_string().contains("outside the supported range"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -390,5 +468,32 @@ mod tests {
     fn unencrypted_input_is_refused() {
         let err = decrypt_bitwarden_export("{\"encrypted\":false}", "x").unwrap_err();
         assert!(err.to_string().contains("not password-protected"), "{err}");
+    }
+    #[test]
+    fn failure_classification_and_bounds_wording() {
+        let export = make_export("export-pw", "{}", 100_000);
+        // Wrong password: credential verdict (feeds throttle).
+        assert!(matches!(
+            decrypt_bitwarden_export_classified(&export, "nope"),
+            Err(BwFailure::Credential(_))
+        ));
+        // Malformed file: structural (never feeds throttle).
+        assert!(matches!(
+            decrypt_bitwarden_export_classified("{\"encrypted\":false}", "x"),
+            Err(BwFailure::Structural(_))
+        ));
+        // Argon2 params inside the per-field ranges but over
+        // the combined bounds (256 MiB x 10 passes): export
+        // settings wording, never vault-corruption wording.
+        let export = make_argon_export("export-pw", "{}", true);
+        let mut v: serde_json::Value = serde_json::from_str(&export).unwrap();
+        v["kdfMemory"] = serde_json::json!(256);
+        v["kdfIterations"] = serde_json::json!(10);
+        let err = decrypt_bitwarden_export(&v.to_string(), "export-pw").unwrap_err();
+        assert!(
+            err.to_string().contains("outside the supported range"),
+            "{err}"
+        );
+        assert!(!matches!(err, VaultError::CorruptVault(_)), "{err}");
     }
 }

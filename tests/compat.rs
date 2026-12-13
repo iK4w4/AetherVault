@@ -62,6 +62,34 @@ fn v2_vault_opens_migrates_and_keeps_its_recovery_key() {
 }
 
 #[test]
+fn v2_vault_opens_with_recovery_key_before_migration() {
+    let (svc, dir) = service_with("v2-vault.dat", "v2-recovery-first");
+    let before = std::fs::read(dir.join("vault.dat")).unwrap();
+    assert_eq!(before[4], 2, "fixture is still format v2 on disk");
+    // The recovery key is the first credential this vault ever
+    // sees in current code: no password unlock migrates it first.
+    let unlocked = svc
+        .unlock_recovery(V2_RECOVERY)
+        .expect("v2 vault unlocks with its 1.1.0 recovery key");
+    assert!(svc.unlocked_via_recovery());
+    assert!(
+        unlocked.notice.is_some(),
+        "the one-time migration notice is shown"
+    );
+    let payload = VaultPayload::from_json(&unlocked.payload);
+    assert_eq!(payload.entries[0].title, "GitHub");
+    assert_eq!(payload.entries[1].card_number, "4111111111111111");
+    svc.lock();
+    let bytes = std::fs::read(dir.join("vault.dat")).unwrap();
+    assert_eq!(bytes[4], 3, "migrated to format v3 on disk");
+    // Both 1.1.0 credentials survive the recovery-first migration.
+    assert!(svc.unlock_password(V2_PASSWORD).unwrap().notice.is_none());
+    svc.lock();
+    assert!(svc.unlock_recovery(V2_RECOVERY).is_ok());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn v3_vault_from_1_1_0_opens_with_password_and_recovery_key() {
     let (svc, dir) = service_with("v3-vault.dat", "v3");
     let unlocked = svc.unlock_password(V3_PASSWORD).expect("v3 vault unlocks");
@@ -105,6 +133,9 @@ fn backups_v1_and_v2_from_1_1_0_import() {
     assert_eq!(VaultPayload::from_json(&v2).to_json(), expected);
     assert!(svc
         .import_backup(&read("v2.aevbackup"), "wrong password")
+        .is_err());
+    assert!(svc
+        .import_backup(&read("v1.aevbackup"), "wrong password")
         .is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -162,6 +193,7 @@ fn tampered_header_reads_as_damaged_never_wrong_password() {
 // ---------------------------------------------------------------------------
 
 const WRITE_MASTER: &str = "Tr7!mango#Quiz9-roundtrip";
+const WRITE_MASTER_NEW: &str = "Quiz9!mango#Tr7-rotated";
 const WRITE_BACKUP: &str = "dragon-shadow-monkey-ninja-castle-river-7";
 
 fn frozen_kdf_params(m_kib: u32, t: u32, p: u32) -> aethervault::crypto::KdfParams {
@@ -178,7 +210,13 @@ fn frozen_kdf_params(m_kib: u32, t: u32, p: u32) -> aethervault::crypto::KdfPara
 }
 
 /// (params, salt, wrap nonce, wrapped MK, offset just past it)
-type FrozenSlot = (aethervault::crypto::KdfParams, [u8; 32], [u8; 24], [u8; 48], usize);
+type FrozenSlot = (
+    aethervault::crypto::KdfParams,
+    [u8; 32],
+    [u8; 24],
+    [u8; 48],
+    usize,
+);
 
 /// One v3 key slot at `offset`: KDF id | m/t/p u32 LE | salt 32 |
 /// wrap nonce 24 | wrapped master key 48.
@@ -192,15 +230,59 @@ fn frozen_slot(bytes: &[u8], offset: usize) -> FrozenSlot {
     (params, salt, nonce, wrapped, offset + 117)
 }
 
-fn frozen_unwrap(
-    secret: &str,
-    slot: &FrozenSlot,
-    aad: &[u8],
-) -> aethervault::crypto::MasterKey {
+fn frozen_unwrap(secret: &str, slot: &FrozenSlot, aad: &[u8]) -> aethervault::crypto::MasterKey {
     let kek = aethervault::crypto::derive_kek(secret, &slot.1, &slot.0)
         .expect("1.1.0 derive from stored params");
-    aethervault::crypto::unwrap_master_key(&kek, &slot.2, &slot.3, aad)
-        .expect("1.1.0 slot unwrap")
+    aethervault::crypto::unwrap_master_key(&kek, &slot.2, &slot.3, aad).expect("1.1.0 slot unwrap")
+}
+
+/// Vault envelope, parsed by offsets as 1.1.0 parses it. Both
+/// slots must unwrap (with the given credentials) to one master
+/// key, the header hash and MAC must verify, and the payload
+/// must decrypt under the 1.1.0 AAD and canary. Returns the
+/// payload value.
+fn frozen_parse_vault(bytes: &[u8], password: &str, recovery_key: &str) -> serde_json::Value {
+    assert_eq!(&bytes[0..4], b"AVLT", "magic");
+    assert_eq!(bytes[4], 3, "format version 3");
+    let payload_nonce: [u8; 24] = bytes[5..29].try_into().unwrap();
+    assert_eq!(bytes[29], 0b11, "password + recovery slots present");
+    let generation = &bytes[30..46];
+    let password_slot = frozen_slot(bytes, 46);
+    let recovery_slot = frozen_slot(bytes, password_slot.4);
+    let header_end = recovery_slot.4;
+    let header_prefix = &bytes[..header_end];
+    let header_hash: [u8; 32] = bytes[header_end..header_end + 32].try_into().unwrap();
+    let header_mac: [u8; 32] = bytes[header_end + 32..header_end + 64].try_into().unwrap();
+    let ciphertext = &bytes[header_end + 64..];
+    assert!(ciphertext.len() > 16, "ciphertext carries a Poly1305 tag");
+    assert_eq!(
+        aethervault::crypto::header_hash(header_prefix),
+        header_hash,
+        "unkeyed header hash over every header byte before it"
+    );
+
+    let mk = frozen_unwrap(password, &password_slot, b"aethervault-slot-password-v2");
+    let mk_recovery = frozen_unwrap(
+        recovery_key,
+        &recovery_slot,
+        b"aethervault-slot-recovery-v2",
+    );
+    assert_eq!(mk.expose(), mk_recovery.expose(), "both slots wrap one MK");
+
+    let mut mac_input = header_prefix.to_vec();
+    mac_input.extend_from_slice(&header_hash);
+    assert!(
+        aethervault::crypto::header_mac_verify(mk.expose(), &mac_input, &header_mac),
+        "header MAC over prefix || header hash"
+    );
+
+    let mut aad = b"aethervault-payload-v3".to_vec();
+    aad.extend_from_slice(generation);
+    let plain = aethervault::crypto::decrypt(mk.expose(), &payload_nonce, ciphertext, &aad)
+        .expect("1.1.0 payload decrypt");
+    let wrapped: serde_json::Value = serde_json::from_slice(&plain).expect("payload JSON");
+    assert_eq!(wrapped["canary"], "aethervault-canary-v2");
+    wrapped["payload"].clone()
 }
 
 #[test]
@@ -222,51 +304,11 @@ fn vault_and_backup_written_now_parse_under_frozen_1_1_0_expectations() {
 
     // --- Vault envelope, parsed by offsets as 1.1.0 parses it. ---
     let bytes = std::fs::read(dir.join("vault.dat")).unwrap();
-    assert_eq!(&bytes[0..4], b"AVLT", "magic");
-    assert_eq!(bytes[4], 3, "format version 3");
-    let payload_nonce: [u8; 24] = bytes[5..29].try_into().unwrap();
-    assert_eq!(bytes[29], 0b11, "password + recovery slots present");
-    let generation = &bytes[30..46];
-    let password_slot = frozen_slot(&bytes, 46);
-    let recovery_slot = frozen_slot(&bytes, password_slot.4);
-    let header_end = recovery_slot.4;
-    let header_prefix = &bytes[..header_end];
-    let header_hash: [u8; 32] = bytes[header_end..header_end + 32].try_into().unwrap();
-    let header_mac: [u8; 32] = bytes[header_end + 32..header_end + 64].try_into().unwrap();
-    let ciphertext = &bytes[header_end + 64..];
-    assert!(ciphertext.len() > 16, "ciphertext carries a Poly1305 tag");
     assert_eq!(
-        aethervault::crypto::header_hash(header_prefix),
-        header_hash,
-        "unkeyed header hash over every header byte before it"
+        frozen_parse_vault(&bytes, WRITE_MASTER, &recovery_key),
+        expected,
+        "payload is the 1.1.0 shape"
     );
-
-    let mk = frozen_unwrap(
-        WRITE_MASTER,
-        &password_slot,
-        b"aethervault-slot-password-v2",
-    );
-    let mk_recovery = frozen_unwrap(
-        &recovery_key,
-        &recovery_slot,
-        b"aethervault-slot-recovery-v2",
-    );
-    assert_eq!(mk.expose(), mk_recovery.expose(), "both slots wrap one MK");
-
-    let mut mac_input = header_prefix.to_vec();
-    mac_input.extend_from_slice(&header_hash);
-    assert!(
-        aethervault::crypto::header_mac_verify(mk.expose(), &mac_input, &header_mac),
-        "header MAC over prefix || header hash"
-    );
-
-    let mut aad = b"aethervault-payload-v3".to_vec();
-    aad.extend_from_slice(generation);
-    let plain = aethervault::crypto::decrypt(mk.expose(), &payload_nonce, ciphertext, &aad)
-        .expect("1.1.0 payload decrypt");
-    let wrapped: serde_json::Value = serde_json::from_slice(&plain).expect("payload JSON");
-    assert_eq!(wrapped["canary"], "aethervault-canary-v2");
-    assert_eq!(wrapped["payload"], expected, "payload is the 1.1.0 shape");
 
     // --- Backup document, shape-checked as 1.1.0 checks it. ---
     let doc: serde_json::Value = serde_json::from_str(&backup_doc).expect("backup JSON");
@@ -279,7 +321,15 @@ fn vault_and_backup_written_now_parse_under_frozen_1_1_0_expectations() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["app", "ciphertext", "exportedAt", "format", "iv", "kdf", "salt"],
+        [
+            "app",
+            "ciphertext",
+            "exportedAt",
+            "format",
+            "iv",
+            "kdf",
+            "salt"
+        ],
         "backup document keys are exactly the 1.1.0 set"
     );
     assert_eq!(doc["app"], "AetherVault");
@@ -315,10 +365,44 @@ fn vault_and_backup_written_now_parse_under_frozen_1_1_0_expectations() {
         .expect("1.1.0 backup derive");
     let mut aad = b"aethervault-export-v2".to_vec();
     aad.extend_from_slice(&salt);
-    let plain = aethervault::crypto::decrypt(&kek, &iv_arr, &ct, &aad)
-        .expect("1.1.0 backup decrypt");
+    let plain =
+        aethervault::crypto::decrypt(&kek, &iv_arr, &ct, &aad).expect("1.1.0 backup decrypt");
     let restored: serde_json::Value = serde_json::from_slice(&plain).expect("backup payload");
     assert_eq!(restored, expected, "backup payload is the 1.1.0 shape");
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn vault_after_password_change_and_recovery_rotation_parses_under_frozen_1_1_0_expectations() {
+    let dir = std::env::temp_dir().join(format!("av2-compat-rotate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = Service::new(dir.join("vault.dat"));
+
+    let expected: serde_json::Value = serde_json::from_str(&read("payload.json")).unwrap();
+    let payload = VaultPayload::from_json(&expected).to_json();
+    let old_recovery_key = svc.create(WRITE_MASTER, &payload).expect("create");
+    svc.change_password(WRITE_MASTER, WRITE_MASTER_NEW)
+        .expect("change password");
+    let new_recovery_key = svc.regenerate_recovery_key().expect("rotate recovery key");
+    svc.lock();
+
+    // The re-wrapped envelope still parses under the frozen
+    // 1.1.0 expectations, with the new credentials in both slots
+    // and the payload untouched.
+    let bytes = std::fs::read(dir.join("vault.dat")).unwrap();
+    assert_eq!(
+        frozen_parse_vault(&bytes, WRITE_MASTER_NEW, &new_recovery_key),
+        expected,
+        "payload is the 1.1.0 shape after change + rotate"
+    );
+
+    // The old credentials no longer open it; the new password does.
+    assert!(svc.unlock_password(WRITE_MASTER).is_err());
+    assert!(svc.unlock_recovery(&old_recovery_key).is_err());
+    assert!(svc.unlock_password(WRITE_MASTER_NEW).is_ok());
+    svc.lock();
+    assert!(svc.unlock_recovery(&new_recovery_key).is_ok());
     let _ = std::fs::remove_dir_all(dir);
 }

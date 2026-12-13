@@ -42,6 +42,11 @@ fn now_unix() -> u64 {
 
 impl TotpView {
     /// Drop the cached code (on lock / entry change).
+    /// The copy did not land: drop the "Copied" tick.
+    pub fn clear_copied(&mut self) {
+        self.copied_until = None;
+    }
+
     pub fn wipe(&mut self) {
         if let Some(Ok(r)) = self.reading.as_mut() {
             crate::ui::wipe(&mut r.code);
@@ -106,7 +111,14 @@ impl TotpView {
                     layout::LIST_ROW_H + space::XL
                 };
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-                neu::surface(ui.painter(), th, rect, layout::RADIUS_CARD, Depth::Inset, th.bg);
+                neu::surface(
+                    ui.painter(),
+                    th,
+                    rect,
+                    layout::RADIUS_CARD,
+                    Depth::Inset,
+                    th.bg,
+                );
                 let now = now_unix();
                 let remaining = self.until_unix.saturating_sub(now).max(1);
                 let period = r.step.max(1);
@@ -153,8 +165,7 @@ impl TotpView {
                     mono(if compact { 20.0 } else { 26.0 }, Weight::Bold),
                     th.text,
                 );
-                let top =
-                    rect.center().y - (label_g.size().y + space::XXS + code_g.size().y) / 2.0;
+                let top = rect.center().y - (label_g.size().y + space::XXS + code_g.size().y) / 2.0;
                 icons::paint(
                     ui.painter(),
                     Rect::from_min_size(
@@ -181,9 +192,11 @@ impl TotpView {
                     label_g,
                     th.muted,
                 );
-                ui.painter()
-                    .with_clip_rect(clip)
-                    .galley(Pos2::new(x, top + lh + space::XXS), code_g, th.text);
+                ui.painter().with_clip_rect(clip).galley(
+                    Pos2::new(x, top + lh + space::XXS),
+                    code_g,
+                    th.text,
+                );
                 let copied = self
                     .copied_until
                     .is_some_and(|t| t > std::time::Instant::now());
@@ -217,34 +230,41 @@ impl TotpView {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
             Some(Err(_)) | None => {
-                let retry_w = crate::ui::widgets::galley(
+                let retry_w =
+                    crate::ui::widgets::galley(ui, "Retry", sans(12.0, Weight::SemiBold), th.text)
+                        .size()
+                        .x
+                        + 2.0 * space::S
+                        + space::XXS;
+                // Wrap the message beside Retry: at the default
+                // detail width it is wider than the space left,
+                // and a hard clip cut it mid-word.
+                let text_w =
+                    (w - 2.0 * layout::CARD_PAD - if compact { 0.0 } else { retry_w + space::M })
+                        .max(80.0);
+                let msg = crate::ui::widgets::wrap_galley(
                     ui,
-                    "Retry",
-                    sans(12.0, Weight::SemiBold),
-                    th.text,
-                )
-                .size()
-                .x
-                    + 2.0 * space::S
-                    + space::XXS;
-                let (rect, _) = ui.allocate_exact_size(
-                    Vec2::new(w, layout::FIELD_H + space::XXS),
-                    Sense::hover(),
-                );
-                neu::surface(ui.painter(), th, rect, layout::RADIUS_CTRL, Depth::InsetSm, th.bg);
-                crate::ui::widgets::text_in(
-                    ui,
-                    Rect::from_min_max(
-                        Pos2::new(rect.left() + layout::CARD_PAD, rect.top()),
-                        Pos2::new(
-                            rect.right()
-                                - layout::CARD_PAD
-                                - if compact { 0.0 } else { retry_w + space::M },
-                            rect.bottom(),
-                        ),
-                    ),
                     "That 2FA setup key doesn't work. Open Edit and check it for typos.",
                     sans(12.0, Weight::Regular),
+                    th.danger,
+                    text_w,
+                );
+                let row_h = (msg.size().y + 2.0 * space::S).max(layout::FIELD_H + space::XXS);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                neu::surface(
+                    ui.painter(),
+                    th,
+                    rect,
+                    layout::RADIUS_CTRL,
+                    Depth::InsetSm,
+                    th.bg,
+                );
+                ui.painter().galley(
+                    Pos2::new(
+                        rect.left() + layout::CARD_PAD,
+                        rect.center().y - msg.size().y / 2.0,
+                    ),
+                    msg,
                     th.danger,
                 );
                 if !compact {

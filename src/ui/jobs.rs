@@ -15,9 +15,7 @@ use eframe::egui::Context;
 
 /// Shown to the user when a worker dies. Deliberately plain: the
 /// panic itself (location + message, no secrets) is in the log.
-pub const WORKER_FAILED: &str =
-    "Something went wrong in the background task — try again. \
-     Details are in aethervault.log beside the app.";
+pub const WORKER_FAILED: &str = "Something went wrong. Try again. If it keeps happening, the aethervault.log file beside the app has the details.";
 
 pub struct Job<T> {
     rx: Option<Receiver<T>>,
@@ -45,8 +43,7 @@ impl<T: Send + 'static> Job<T> {
                 // catch_unwind so a panicking worker still reports
                 // back instead of just dropping the channel. The
                 // panic hook has already logged the location.
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
                 match result {
                     Ok(v) => {
                         let _ = tx.send(v);

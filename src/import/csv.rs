@@ -13,7 +13,14 @@
 use std::collections::HashSet;
 
 fn sniff_delimiter(text: &str) -> char {
-    let first = text.split('\n').next().unwrap_or("").trim_end_matches('\r');
+    // Sniff the header, skipping leading blank lines: sniffing an
+    // empty first line defaulted to comma and mangled a
+    // semicolon/tab export that started with a blank line.
+    let first = text
+        .split('\n')
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim_end_matches('\r');
     let mut best = ',';
     let mut best_count = 0;
     for d in [',', ';', '\t'] {
@@ -137,7 +144,9 @@ impl Columns {
 
     /// `(lowercase name, original header)` per column, in order.
     pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0.iter().map(|(lower, orig)| (lower.as_str(), orig.as_str()))
+        self.0
+            .iter()
+            .map(|(lower, orig)| (lower.as_str(), orig.as_str()))
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -191,5 +200,19 @@ pub fn escape(value: &str) -> String {
         format!("\"{}\"", v.replace('"', "\"\""))
     } else {
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delimiter_sniff_skips_blank_lines() {
+        let rows = parse_rows("\n\n  \nname;username;password\nSite;u;p\n", false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1], vec!["Site", "u", "p"]);
+        let rows = parse_rows("\r\nname\tusername\nSite\tu\n", false);
+        assert_eq!(rows[1], vec!["Site", "u"]);
     }
 }

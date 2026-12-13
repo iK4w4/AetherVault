@@ -2,6 +2,13 @@
 //! secret field. Codes themselves are computed by the engine
 //! (`vault::totp`); this module decides what to ask it for and
 //! whether the input is a usable secret at all.
+//!
+//! This is the ONE otpauth parser: the engine builds codes from
+//! the same `OtpUri` split and the same parameter validation, so
+//! what validates here is exactly what generates a code there
+//! (duplicate params first-wins, fragment stripped, no-label URIs
+//! accepted, percent-decoded case-insensitive keys, digits /
+//! period / algorithm checked the same way).
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedTotp {
@@ -13,6 +20,9 @@ pub struct ParsedTotp {
     pub counter_based: bool,
     pub period_specified: bool,
     pub digits_specified: bool,
+    /// The URI shape itself is unusable (unknown host, or a
+    /// digits/period/algorithm the engine would reject).
+    pub malformed: bool,
 }
 
 impl ParsedTotp {
@@ -26,6 +36,7 @@ impl ParsedTotp {
             counter_based: false,
             period_specified: false,
             digits_specified: false,
+            malformed: false,
         }
     }
 
@@ -38,18 +49,46 @@ impl ParsedTotp {
     }
 }
 
-fn normalize_algorithm(raw: Option<&str>) -> &'static str {
-    let upper: String = raw
-        .unwrap_or("")
-        .to_uppercase()
+fn algorithm_key(raw: &str) -> String {
+    raw.to_uppercase()
         .chars()
         .filter(char::is_ascii_alphanumeric)
-        .collect();
-    match upper.as_str() {
+        .collect()
+}
+
+fn normalize_algorithm(raw: Option<&str>) -> &'static str {
+    match algorithm_key(raw.unwrap_or("")).as_str() {
         "SHA256" => "SHA-256",
         "SHA512" => "SHA-512",
         _ => "SHA-1",
     }
+}
+
+/// Shared with the engine: an absent/empty algorithm means SHA-1,
+/// a named one must be SHA1/256/512 — anything else is rejected,
+/// never silently clamped.
+pub(crate) fn algorithm_ok(raw: &str) -> bool {
+    matches!(
+        algorithm_key(raw).as_str(),
+        "" | "SHA1" | "SHA256" | "SHA512"
+    )
+}
+
+/// Shared with the engine: URI period must be a whole number of
+/// seconds, 1–86400.
+pub(crate) fn valid_period(raw: &str) -> Option<u32> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|v| (1..=86_400).contains(v))
+}
+
+/// Shared with the engine: URI digits must be a whole number 6–8.
+pub(crate) fn valid_digits(raw: &str) -> Option<u32> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|v| (6..=8).contains(v))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -77,53 +116,42 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// An `otpauth://` URI split into lowercased host and decoded
-/// query parameters (first occurrence wins, like `searchParams.get`).
-struct OtpUri {
-    host: String,
+/// query parameters (first occurrence wins, like
+/// `searchParams.get`). Keys are percent-decoded and lowercased,
+/// the fragment is stripped, and a label is optional
+/// (`otpauth://totp?secret=…`). The engine uses this same split.
+pub(crate) struct OtpUri {
+    pub host: String,
     params: Vec<(String, String)>,
 }
 
 impl OtpUri {
-    fn parse(input: &str) -> Option<Self> {
+    pub(crate) fn parse(input: &str) -> Option<Self> {
         let rest = input.get("otpauth://".len()..)?;
-        let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        // The fragment is not part of the label or the query.
+        let rest = rest.split('#').next().unwrap_or("");
+        let host_end = rest.find(['/', '?']).unwrap_or(rest.len());
         let host = rest[..host_end].to_lowercase();
         if host.is_empty() {
             return None;
         }
-        let query = rest
-            .find('?')
-            .map(|q| {
-                let tail = &rest[q + 1..];
-                &tail[..tail.find('#').unwrap_or(tail.len())]
-            })
-            .unwrap_or("");
+        let query = rest.find('?').map(|q| &rest[q + 1..]).unwrap_or("");
         let params = query
             .split('&')
             .filter(|p| !p.is_empty())
             .map(|p| match p.split_once('=') {
-                Some((k, v)) => (percent_decode(k), percent_decode(v)),
-                None => (percent_decode(p), String::new()),
+                Some((k, v)) => (percent_decode(k).to_lowercase(), percent_decode(v)),
+                None => (percent_decode(p).to_lowercase(), String::new()),
             })
             .collect();
         Some(Self { host, params })
     }
 
-    fn get(&self, key: &str) -> Option<&str> {
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
         self.params
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
-    }
-}
-
-/// JavaScript `Number(s)` for the integer-ish values URIs carry:
-/// empty → 0, unparseable → NaN (None).
-fn js_number(s: Option<&str>) -> Option<f64> {
-    match s {
-        None => Some(0.0),
-        Some(v) if v.trim().is_empty() => Some(0.0),
-        Some(v) => v.trim().parse::<f64>().ok(),
     }
 }
 
@@ -135,7 +163,10 @@ pub fn parse(input: &str) -> ParsedTotp {
     }
     if lower.starts_with("otpauth://") {
         let Some(uri) = OtpUri::parse(trimmed) else {
-            return ParsedTotp::plain(String::new());
+            return ParsedTotp {
+                malformed: true,
+                ..ParsedTotp::plain(String::new())
+            };
         };
         if uri.host == "hotp" {
             return ParsedTotp {
@@ -147,28 +178,29 @@ pub fn parse(input: &str) -> ParsedTotp {
         if uri.host == "steam" {
             return ParsedTotp::steam(clean_secret(secret));
         }
-        let raw_period = js_number(uri.get("period"))
-            .filter(|n| n.is_finite() && *n != 0.0)
-            .map(f64::floor)
-            .unwrap_or(30.0);
-        let period = if (5.0..=300.0).contains(&raw_period) {
-            raw_period as u32
-        } else {
-            30
-        };
-        let digits = match js_number(uri.get("digits")) {
-            Some(n) if n.fract() == 0.0 && (6.0..=8.0).contains(&n) => n as u32,
-            _ => 6,
-        };
+        if uri.host != "totp" {
+            // The engine rejects unknown hosts; validation must too.
+            return ParsedTotp {
+                malformed: true,
+                ..ParsedTotp::plain(clean_secret(secret))
+            };
+        }
+        // Same validation the engine applies: a present but
+        // invalid period/digits/algorithm makes the URI unusable
+        // (fallbacks below only keep `parse` total for display).
+        let malformed = uri.get("period").is_some_and(|p| valid_period(p).is_none())
+            || uri.get("digits").is_some_and(|d| valid_digits(d).is_none())
+            || uri.get("algorithm").is_some_and(|a| !algorithm_ok(a));
         return ParsedTotp {
             secret: clean_secret(secret),
-            period,
-            digits,
+            period: uri.get("period").and_then(valid_period).unwrap_or(30),
+            digits: uri.get("digits").and_then(valid_digits).unwrap_or(6),
             algorithm: normalize_algorithm(uri.get("algorithm")),
             steam: false,
             counter_based: false,
             period_specified: uri.get("period").is_some(),
             digits_specified: uri.get("digits").is_some(),
+            malformed,
         };
     }
     ParsedTotp::plain(clean_secret(trimmed))
@@ -184,9 +216,11 @@ pub fn clean_secret(secret: &str) -> String {
     while s.ends_with('=') {
         s.pop();
     }
-    s.to_uppercase()
-        .chars()
-        .map(|c| match c {
+    // ASCII-only, exactly like the engine's sanitize_secret:
+    // full Unicode uppercase turns ß into SS (and ﬀ into FF),
+    // which validated here but could never generate a code.
+    s.chars()
+        .map(|c| match c.to_ascii_uppercase() {
             '0' => 'O',
             '1' => 'L',
             '8' => 'B',
@@ -221,9 +255,23 @@ fn is_valid_base32_secret(secret: &str) -> bool {
     secret.len() * 5 / 8 >= 10
 }
 
+/// A padded base32 string (`…===`, whole groups of 8, body in
+/// the base32 alphabet) must be read as base32 or rejected —
+/// never quietly base64-decoded into different bytes.
+pub(crate) fn looks_like_padded_base32(compact: &str) -> bool {
+    let body = compact.trim_end_matches('=');
+    let padding = compact.len() - body.len();
+    padding > 0
+        && compact.len().is_multiple_of(8)
+        && !body.is_empty()
+        && body
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, '2'..='7'))
+}
+
 pub fn is_valid(input: &str) -> bool {
     let parsed = parse(input);
-    if parsed.counter_based {
+    if parsed.counter_based || parsed.malformed {
         return false;
     }
     if parsed.steam {
@@ -235,6 +283,9 @@ pub fn is_valid(input: &str) -> bool {
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
+        if looks_like_padded_base32(&raw.replace('-', "")) {
+            return false;
+        }
         let body = raw.trim_end_matches('=');
         let padding = raw.len() - body.len();
         let shape_ok = !raw.is_empty()
@@ -341,6 +392,59 @@ mod tests {
     #[test]
     fn honors_the_caller_period_and_digits_for_a_bare_secret() {
         assert_eq!(request_params("JBSWY3DPEHPK3PXP", 60, 8), (60, 8, "SHA-1"));
+    }
+
+    #[test]
+    fn validation_matches_the_engine_on_uri_shape() {
+        // No label, fragment, duplicate params (first wins),
+        // percent-encoded and upper-case keys.
+        assert!(is_valid("otpauth://totp?secret=JBSWY3DPEHPK3PXP"));
+        assert!(is_valid(
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&digits=8#frag"
+        ));
+        let dup = parse(
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&secret=AAAAAAAAAAAAAAAA&digits=8&digits=6",
+        );
+        assert_eq!(dup.secret, "JBSWY3DPEHPK3PXP");
+        assert_eq!(dup.digits, 8);
+        assert!(is_valid(
+            "otpauth://totp/X?%73ECRET=JBSWY3DPEHPK3PXP&DIGITS=7"
+        ));
+        // Parameters the engine rejects must not validate.
+        for bad in [
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&digits=7.5",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&digits=10",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&period=0",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&period=86401",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&period=30.5",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&algorithm=MD5",
+            "otpauth://foo/X?secret=JBSWY3DPEHPK3PXP",
+        ] {
+            assert!(!is_valid(bad), "{bad}");
+        }
+        // Engine-accepted ranges validate and parse as given.
+        assert!(is_valid(
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&period=1&algorithm=SHA-512"
+        ));
+        assert_eq!(
+            parse("otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&period=3600").period,
+            3600
+        );
+        // Padded base32 is a valid secret; padded-but-invalid
+        // base32 must not pass as Steam base64.
+        assert!(is_valid("JBSWY3DPEHPK3PXP===="));
+        assert!(is_valid("steam://JBSWY3DPEHPK3PXP===="));
+        assert!(!is_valid("steam://JBSWY3DPEHPK3P=="));
+    }
+
+    #[test]
+    fn unicode_uppercase_expansions_do_not_validate() {
+        // ß uppercases to SS and ﬀ to FF under full Unicode
+        // casing; the engine only ASCII-uppercases, so these
+        // must not validate into secrets that generate nothing.
+        assert!(!is_valid("JBSWY3DPEHPK3Pß"));
+        assert!(!is_valid("JBSWY3DPEHPK3ﬀ"));
+        assert_eq!(parse("JBSWY3DPEHPK3Pß").secret, "JBSWY3DPEHPK3Pß");
     }
 
     #[test]

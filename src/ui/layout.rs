@@ -61,8 +61,22 @@ pub const FIELD_H: f32 = 44.0;
 /// Select/dropdown height — matches fields so a field and a
 /// select in one row share top and bottom edges.
 pub const SELECT_H: f32 = 44.0;
-/// Navigation row height (sidebar).
-pub const NAV_ROW_H: f32 = 36.0;
+/// Sidebar nav (grouped cards): row pitch at full comfort —
+/// the mockup geometry. The pitch compresses in stages on
+/// short windows (see `vault::sidebar::NavMetrics`) down to
+/// NAV_PITCH_MIN, and only then does the nav scroll.
+pub const NAV_PITCH: f32 = 46.0;
+/// Smallest nav row pitch before scrolling takes over.
+pub const NAV_PITCH_MIN: f32 = 32.0;
+/// Padding inside a nav group card (top/bottom).
+pub const NAV_CARD_PAD: f32 = 8.0;
+/// Square icon chip inside a nav row (raised tile at rest,
+/// filled accent when the row is selected).
+pub const NAV_CHIP: f32 = 28.0;
+/// Count badge height inside a nav row.
+pub const NAV_BADGE_H: f32 = 20.0;
+/// Nav section heading block (gap + label) at full comfort.
+pub const NAV_HEADING_H: f32 = 32.0;
 /// List row minimum height (entry rows).
 pub const LIST_ROW_H: f32 = 56.0;
 /// Menu row height.

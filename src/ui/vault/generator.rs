@@ -142,6 +142,11 @@ impl GeneratorState {
         self.history.truncate(6);
     }
 
+    /// The copy did not land: drop the "Copied" tick.
+    pub fn clear_copied(&mut self) {
+        self.copied = None;
+    }
+
     fn copied(&self, i: usize) -> bool {
         self.copied
             .is_some_and(|(k, t)| k == i && t.elapsed() < Duration::from_millis(1600))
@@ -198,7 +203,7 @@ pub fn show(ui: &mut Ui, th: &Theme, st: &mut GeneratorState) -> Option<Generato
                                 ui.set_width(w - 2.0 * CARD_PAD);
                                 crate::ui::widgets::text(
                                     ui,
-                                    "Made Earlier This Session",
+                                    "Passwords Made Earlier",
                                     sans(14.0, Weight::SemiBold),
                                     th.text,
                                 );
@@ -250,6 +255,7 @@ pub fn show(ui: &mut Ui, th: &Theme, st: &mut GeneratorState) -> Option<Generato
                                         .clicked()
                                     {
                                         st.copied = Some((i + 1, Instant::now()));
+                                        ui.ctx().request_repaint_after(Duration::from_millis(1650));
                                         action =
                                             Some(GeneratorAction::Copy(item.clone(), "Password"));
                                     }
@@ -391,6 +397,7 @@ fn card_body(
                         .clicked()
                     {
                         st.copied = Some((0, Instant::now()));
+                        ui.ctx().request_repaint_after(Duration::from_millis(1650));
                         *action = Some(GeneratorAction::Copy(
                             st.value.clone(),
                             "Generated Password",

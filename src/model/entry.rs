@@ -57,6 +57,13 @@ pub struct HistoryItem {
 pub struct VaultEntry {
     pub id: String,
     pub category: Category,
+    /// The raw `category` value when it is not one this version
+    /// knows (a newer version's category, or a damaged file).
+    /// `category` then reads as Login for display, but the raw
+    /// value is written back unchanged on save — unless the user
+    /// actually re-categorises the entry, in which case the typed
+    /// category wins. Never silently rewrite it to "login".
+    pub unknown_category: Option<Value>,
     pub title: String,
     pub favorite: bool,
     pub tags: Vec<String>,
@@ -128,6 +135,7 @@ impl VaultEntry {
         Self {
             id: new_id(),
             category,
+            unknown_category: None,
             title: String::new(),
             favorite: false,
             tags: Vec::new(),
@@ -168,7 +176,41 @@ impl VaultEntry {
         };
         let trashed = match get("trashedAt") {
             None | Some(Value::Null) => None,
+            // An ISO string ("2024-01-02T03:04:05Z") is a real
+            // timestamp from a foreign/damaged file, not 0: reading
+            // it as 0 silently resurrected the trashed entry.
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                match crate::import::time::parse_imported_time(get("trashedAt")) {
+                    Some(t) if t != 0 => Some(t),
+                    // Unparseable but present: it was trashed, keep
+                    // it trashed (date unknown, stamped 1).
+                    _ if js_num(get("trashedAt")) != 0 => Some(js_num(get("trashedAt"))),
+                    _ => Some(1),
+                }
+            }
             other => Some(js_num(other)).filter(|n| *n != 0),
+        };
+        // Unknown category: display as Login, keep the raw value
+        // for the write-back (see `unknown_category`).
+        let (category, unknown_category) = match get("category") {
+            None | Some(Value::Null) => (Category::Login, None),
+            Some(v) => match v.as_str().and_then(Category::parse) {
+                Some(c) => (c, None),
+                None => (Category::Login, Some(v.clone())),
+            },
+        };
+        // auditMuted may arrive as a string/number from a foreign
+        // file; `as_bool` alone dropped "true" (and the key).
+        let audit_muted = match get("auditMuted") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(Value::String(s)) => match s.trim().to_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" | "" => Some(false),
+                _ => Some(js_truthy(get("auditMuted"))),
+            },
+            Some(Value::Number(_)) => Some(js_num(get("auditMuted")) != 0),
+            other => Some(js_truthy(other)),
         };
         let title = js_str(get("title"));
         let custom_fields = match get("customFields") {
@@ -211,10 +253,8 @@ impl VaultEntry {
         };
         Some(Self {
             id,
-            category: get("category")
-                .and_then(Value::as_str)
-                .and_then(Category::parse)
-                .unwrap_or(Category::Login),
+            category,
+            unknown_category,
             title: if title.is_empty() {
                 "Untitled Entry".to_string()
             } else {
@@ -227,7 +267,7 @@ impl VaultEntry {
             created_at: js_num(get("createdAt")),
             updated_at: js_num(get("updatedAt")),
             trashed_at: trashed,
-            audit_muted: get("auditMuted").and_then(Value::as_bool),
+            audit_muted,
             username: js_str(get("username")),
             password: opt_str(get("password")),
             password_updated_at: opt_num("passwordUpdatedAt"),
@@ -254,7 +294,15 @@ impl VaultEntry {
             m.insert(k.to_string(), v);
         };
         put("id", json!(self.id));
-        put("category", json!(self.category.as_str()));
+        // Preserve an unknown category verbatim while the entry
+        // still reads as the Login fallback; a real re-categorise
+        // (typed category changed away from Login) wins.
+        match &self.unknown_category {
+            Some(raw) if self.category == Category::Login => {
+                put("category", raw.clone());
+            }
+            _ => put("category", json!(self.category.as_str())),
+        }
         put("title", json!(self.title));
         put("favorite", json!(self.favorite));
         put("tags", json!(self.tags));
@@ -385,6 +433,9 @@ impl Drop for VaultEntry {
             wipe_map(&mut h.rest);
         }
         self.tags.iter_mut().for_each(Zeroize::zeroize);
+        if let Some(raw) = &mut self.unknown_category {
+            super::json::wipe_value(raw);
+        }
         wipe_map(&mut self.rest);
     }
 }
@@ -430,5 +481,27 @@ mod tests {
         assert_eq!(e.custom_fields[1].label, "5");
         assert_eq!(e.username, "42");
         assert!(VaultEntry::from_json(&json!("not an entry")).is_none());
+    }
+
+    #[test]
+    fn unknown_category_muted_string_and_iso_trash_survive() {
+        let e = VaultEntry::from_json(&json!({
+            "id": "e2", "category": "spaceship", "title": "Future",
+            "auditMuted": "true", "trashedAt": "2024-01-02T03:04:05Z"
+        }))
+        .unwrap();
+        assert_eq!(e.category, Category::Login);
+        assert_eq!(e.audit_muted, Some(true));
+        assert_eq!(e.trashed_at, Some(1_704_164_645_000));
+        let back = e.to_json();
+        assert_eq!(back["category"], "spaceship");
+        assert_eq!(back["auditMuted"], true);
+        assert_eq!(back["trashedAt"], 1_704_164_645_000_i64);
+        // A real re-categorise wins over the preserved raw value.
+        let mut e2 = e.clone();
+        e2.category = Category::Card;
+        assert_eq!(e2.to_json()["category"], "card");
+        let f = VaultEntry::from_json(&json!({"id": "e3", "auditMuted": "false"})).unwrap();
+        assert_eq!(f.audit_muted, Some(false));
     }
 }

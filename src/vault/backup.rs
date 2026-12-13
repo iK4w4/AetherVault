@@ -141,9 +141,7 @@ pub(crate) enum ImportFailure {
 /// message (they are indistinguishable at the AEAD layer).
 pub fn import_backup(backup_json: &str, password: &str) -> Result<String> {
     import_backup_classified(backup_json, password).map_err(|_| {
-        VaultError::Validation(
-            "Incorrect backup password or corrupted backup file.".into(),
-        )
+        VaultError::Validation("Incorrect backup password or corrupted backup file.".into())
     })
 }
 
@@ -184,6 +182,12 @@ pub(crate) fn import_backup_classified(
     if salt_b.len() != crypto::SALT_LEN || nonce_b.len() != crypto::NONCE_LEN {
         return Err(wrong_or_corrupt());
     }
+    // Shorter than the Poly1305 tag: no password could ever
+    // open this — it is a truncated/corrupt file, not a
+    // credential verdict, and must not feed the throttle (L9).
+    if ct.len() < 16 {
+        return Err(wrong_or_corrupt());
+    }
     let mut salt = [0u8; crypto::SALT_LEN];
     salt.copy_from_slice(&salt_b);
     let mut nonce = [0u8; crypto::NONCE_LEN];
@@ -206,9 +210,13 @@ pub(crate) fn import_backup_classified(
     // The one credential verdict in this function: the password
     // was derived and the AEAD tag either verifies or it doesn't.
     let pt = crypto::decrypt(&kek, &nonce, &ct, &aad).map_err(|_| ImportFailure::Credential)?;
-    let payload: serde_json::Value =
-        serde_json::from_slice(&pt).map_err(|_| wrong_or_corrupt())?;
-    if !payload.is_object() || !payload.get("entries").map(|e| e.is_array()).unwrap_or(false) {
+    let payload: serde_json::Value = serde_json::from_slice(&pt).map_err(|_| wrong_or_corrupt())?;
+    if !payload.is_object()
+        || !payload
+            .get("entries")
+            .map(|e| e.is_array())
+            .unwrap_or(false)
+    {
         return Err(wrong_or_corrupt());
     }
     serde_json::to_string(&payload).map_err(|_| wrong_or_corrupt())
@@ -246,13 +254,15 @@ mod tests {
             err.to_string(),
             "Incorrect backup password or corrupted backup file."
         );
-        let err2 = import_backup("{\"app\":\"Other\"}", "export passphrase 42!").expect_err("bad doc");
+        let err2 =
+            import_backup("{\"app\":\"Other\"}", "export passphrase 42!").expect_err("bad doc");
         assert_eq!(
             err2.to_string(),
             "Incorrect backup password or corrupted backup file."
         );
         // Payload without an entries array is rejected.
-        let bad_payload = export_backup(r#"{"nope":true}"#, "export passphrase 42!").expect("export bad");
+        let bad_payload =
+            export_backup(r#"{"nope":true}"#, "export passphrase 42!").expect("export bad");
         assert!(import_backup(&bad_payload, "export passphrase 42!").is_err());
     }
 
@@ -307,5 +317,22 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "hostile params must be rejected before the KDF runs"
         );
+    }
+    #[test]
+    fn short_ciphertext_is_structural_not_credential() {
+        let doc = export_backup(r#"{"entries":[]}"#, "export passphrase 42!").expect("export");
+        let mut v: serde_json::Value = serde_json::from_str(&doc).expect("doc json");
+        v["ciphertext"] = serde_json::json!(STANDARD.encode([0u8; 8]));
+        let truncated = serde_json::to_string(&v).expect("reserialize");
+        assert!(matches!(
+            import_backup_classified(&truncated, "export passphrase 42!"),
+            Err(ImportFailure::Structural)
+        ));
+        // A full-length ciphertext with a wrong password IS a
+        // credential verdict.
+        assert!(matches!(
+            import_backup_classified(&doc, "wrong export passphrase"),
+            Err(ImportFailure::Credential)
+        ));
     }
 }

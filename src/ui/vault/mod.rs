@@ -21,13 +21,13 @@ use crate::logic::entry_ops;
 use crate::logic::ids::now_ms;
 use crate::logic::search::{self, Indexed};
 use crate::logic::strength::StrengthCache;
-use crate::model::{Category, VaultEntry, VaultPayload};
+use crate::model::{Category, ThemeMode, VaultEntry, VaultPayload};
 use crate::service::Service;
 use crate::ui::dialogs::{self, ConfirmOutcome, ConfirmSpec, ConfirmState};
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
-use crate::ui::layout::{self, space};
 use crate::ui::jobs::Job;
+use crate::ui::layout::{self, space};
 use crate::ui::neu::{self, Depth};
 use crate::ui::notices::{Notices, ToastAction};
 use crate::ui::prefs::Prefs;
@@ -124,6 +124,12 @@ pub struct Vault {
     focus_search: bool,
     scroll_to_selected: bool,
     show_detail_only: bool,
+    /// Menu/dropdown state from the old section must not survive
+    /// into the new one; cleared at the top of the next frame.
+    clear_overlays: bool,
+    /// The look (theme, palette, zoom) as last seen in prefs,
+    /// synced into the payload whenever it is saved.
+    look: Option<(bool, String, f64)>,
 }
 
 impl Vault {
@@ -160,6 +166,8 @@ impl Vault {
             focus_search: false,
             scroll_to_selected: false,
             show_detail_only: false,
+            clear_overlays: false,
+            look: None,
         }
     }
 
@@ -168,7 +176,12 @@ impl Vault {
     /// report, detail/editor residue, and the view caches.
     pub fn wipe(&mut self) {
         for e in &mut self.payload.entries {
-            for s in [&mut e.notes, &mut e.username, &mut e.card_number, &mut e.id_number] {
+            for s in [
+                &mut e.notes,
+                &mut e.username,
+                &mut e.card_number,
+                &mut e.id_number,
+            ] {
                 crate::ui::wipe(s);
             }
             for s in [
@@ -220,8 +233,19 @@ impl Vault {
         crate::service::clamp_ttl(u64::from(self.payload.settings.clipboard_clear_seconds))
     }
 
-    /// Persist the payload; a failed write stays on screen.
+    /// Persist the payload; a failed write stays on screen. The
+    /// current look rides along in the payload settings, so a
+    /// backup carries it too.
     fn commit(&mut self, svc: &Service, notices: &mut Notices) -> bool {
+        if let Some((dark, palette, zoom)) = &self.look {
+            self.payload.settings.theme = if *dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            self.payload.settings.palette = palette.clone();
+            self.payload.settings.zoom = *zoom;
+        }
         self.generation += 1;
         match svc.save(&self.payload.to_json()) {
             Ok(()) => true,
@@ -232,19 +256,44 @@ impl Vault {
         }
     }
 
-    fn copy_field(&self, svc: &Service, notices: &mut Notices, id: &str, spec: &str, label: &str) {
+    fn copy_field(
+        &self,
+        svc: &Service,
+        notices: &mut Notices,
+        id: &str,
+        spec: &str,
+        label: &str,
+    ) -> bool {
         let ttl = self.clipboard_secs();
         match svc.copy_entry_field(id, spec, ttl) {
-            Ok(()) => notices.copied(label, ttl),
-            Err(_) => notices.toast("Couldn't copy that. Try again."),
+            Ok(()) => {
+                notices.copied(label, ttl);
+                true
+            }
+            Err(_) => {
+                notices.toast("Couldn't copy that. Try again.");
+                false
+            }
         }
     }
 
-    pub fn copy_value(&self, svc: &Service, notices: &mut Notices, value: &str, label: &str) {
+    pub fn copy_value(
+        &self,
+        svc: &Service,
+        notices: &mut Notices,
+        value: &str,
+        label: &str,
+    ) -> bool {
         let ttl = self.clipboard_secs();
         match svc.copy_secret(value, ttl) {
-            Ok(()) => notices.copied(label, ttl),
-            Err(_) => notices.toast("Couldn't copy that. Try again."),
+            Ok(()) => {
+                notices.copied(label, ttl);
+                true
+            }
+            Err(_) => {
+                notices.toast("Couldn't copy that. Try again.");
+                false
+            }
         }
     }
 
@@ -401,6 +450,9 @@ impl Vault {
     }
 
     fn select_section(&mut self, s: Section) {
+        if s != self.section {
+            self.clear_overlays = true;
+        }
         self.section = s;
         self.tag = None;
         self.show_detail_only = false;
@@ -422,6 +474,11 @@ impl Vault {
         toast_action: Option<ToastAction>,
     ) -> Option<VaultEvent> {
         let ctx = ui.ctx().clone();
+        self.look = Some((prefs.dark, prefs.palette.clone(), prefs.zoom));
+        if std::mem::take(&mut self.clear_overlays) {
+            crate::ui::menu::close(&ctx);
+            crate::ui::widgets::select::close_all(&ctx);
+        }
         self.ensure_index();
         self.ensure_audit(&ctx, notices);
         let mut event = None;
@@ -435,7 +492,9 @@ impl Vault {
             || self.confirm.is_some()
             || self.rotated_key.is_some()
             || self.settings.modal_open()
-            || self.audit_ui.modal_open();
+            || self.audit_ui.modal_open()
+            || crate::ui::menu::is_open(&ctx)
+            || crate::ui::widgets::select::any_open(&ctx);
         if !modal_open {
             if let Some(e) = self.shortcuts(&ctx) {
                 event = Some(e);
@@ -465,8 +524,7 @@ impl Vault {
                 th.text,
             )
             .size()
-            .x
-                + 2.0 * space::M
+            .x + 2.0 * space::M
                 + space::XXS;
             // Text wraps beside the button; the banner grows a
             // second line on narrow windows instead of hard-
@@ -491,8 +549,28 @@ impl Vault {
                 Vec2::new(banner_w, banner_h),
             );
             ui.scope_builder(UiBuilder::new().max_rect(banner), |ui| {
-                neu::surface(ui.painter(), th, banner, layout::RADIUS_CARD, Depth::RaisedSm, th.bg);
-                icons::paint(ui.painter(), Rect::from_center_size(Pos2::new(banner.left() + layout::CARD_PAD + layout::ICON_COL / 2.0, banner.center().y), Vec2::splat(layout::ICON)), Icon::KeyRound, th.warning, false, th.bg);
+                neu::surface(
+                    ui.painter(),
+                    th,
+                    banner,
+                    layout::RADIUS_CARD,
+                    Depth::RaisedSm,
+                    th.bg,
+                );
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        Pos2::new(
+                            banner.left() + layout::CARD_PAD + layout::ICON_COL / 2.0,
+                            banner.center().y,
+                        ),
+                        Vec2::splat(layout::ICON),
+                    ),
+                    Icon::KeyRound,
+                    th.warning,
+                    false,
+                    th.bg,
+                );
                 ui.painter().galley(
                     Pos2::new(
                         banner.left() + layout::CARD_PAD + layout::ICON_COL + space::M,
@@ -511,7 +589,12 @@ impl Vault {
                         banner.center().y + layout::BTN_H_XS / 2.0,
                     ),
                 );
-                if Button::new("Set New Password").primary().size(layout::BTN_H_XS, 0.0, layout::RADIUS_S).show_at(ui, th, br, Id::unique("recovery-banner")).clicked() {
+                if Button::new("Set New Password")
+                    .primary()
+                    .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
+                    .show_at(ui, th, br, Id::unique("recovery-banner"))
+                    .clicked()
+                {
                     self.select_section(Section::Settings);
                     prefs.settings_tab = 0;
                     prefs.save();
@@ -534,11 +617,14 @@ impl Vault {
         let counts = self.counts();
         let side_action = ui
             .scope_builder(
-                UiBuilder::new()
-                    .max_rect(side.shrink2(Vec2::new(
-                        if compact { space::XS } else { layout::PANE_PAD_X },
-                        layout::PANE_PAD_Y,
-                    ))),
+                UiBuilder::new().max_rect(side.shrink2(Vec2::new(
+                    if compact {
+                        space::XS
+                    } else {
+                        layout::PANE_PAD_X
+                    },
+                    layout::PANE_PAD_Y,
+                ))),
                 |ui| sidebar::show(ui, th, compact, self.section, &counts, notices),
             )
             .inner;
@@ -562,7 +648,9 @@ impl Vault {
             }
             Section::Generator => match generator::show(ui, th, &mut self.generator) {
                 Some(generator::GeneratorAction::Copy(v, label)) => {
-                    self.copy_value(svc, notices, &v, label)
+                    if !self.copy_value(svc, notices, &v, label) {
+                        self.generator.clear_copied();
+                    }
                 }
                 Some(generator::GeneratorAction::SaveAsLogin(v)) => self.open_editor(None, Some(v)),
                 None => {}
@@ -578,6 +666,7 @@ impl Vault {
                     &self.payload.entries,
                     svc,
                     via,
+                    &self.strength,
                 ) {
                     if let Some(e) = self.settings_action(a, svc, notices, prefs) {
                         event = Some(e);
@@ -638,14 +727,23 @@ impl Vault {
         let show_detail = !single || self.show_detail_only;
 
         if show_list {
-            neu::surface(ui.painter(), th, list_rect, layout::RADIUS_CARD, Depth::Raised, th.bg);
+            neu::surface(
+                ui.painter(),
+                th,
+                list_rect,
+                layout::RADIUS_CARD,
+                Depth::Raised,
+                th.bg,
+            );
             let all_tags = self.all_tags();
-            let total = self.counts().all;
+            let counts = self.counts();
+            let total = counts.all;
             let view = list::ListView {
                 section: self.section,
                 entries: &self.payload.entries,
                 visible: &visible,
                 total,
+                trash_total: counts.trash,
                 selected: self.selected.as_deref(),
                 sort_recent: self.sort_recent,
                 tags: &all_tags,
@@ -698,15 +796,23 @@ impl Vault {
             }
         }
         if show_detail {
-            neu::surface(ui.painter(), th, detail_rect, layout::RADIUS_CARD, Depth::Raised, th.bg);
+            neu::surface(
+                ui.painter(),
+                th,
+                detail_rect,
+                layout::RADIUS_CARD,
+                Depth::Raised,
+                th.bg,
+            );
             // Same pane inset as the list pane (was 32, so the
             // two panes' content columns never lined up).
             let inner = detail_rect.shrink2(Vec2::new(layout::PANE_PAD_X, layout::PANE_PAD_Y));
             // Borrow the selected entry; cloning it (secrets and
             // history included) every frame was pure churn.
-            let entry_idx = self.selected.as_ref().and_then(|id| {
-                self.payload.entries.iter().position(|e| e.id == *id)
-            });
+            let entry_idx = self
+                .selected
+                .as_ref()
+                .and_then(|id| self.payload.entries.iter().position(|e| e.id == *id));
             let action = ui
                 .scope_builder(UiBuilder::new().max_rect(inner), |ui| match entry_idx {
                     Some(i) => detail::show(
@@ -809,8 +915,16 @@ impl Vault {
             .map(|e| e.title.clone())
             .unwrap_or_default();
         match a {
-            A::CopyField { spec, label } => self.copy_field(svc, notices, id, &spec, &label),
-            A::CopyValue { value, label } => self.copy_value(svc, notices, &value, &label),
+            A::CopyField { spec, label } => {
+                if !self.copy_field(svc, notices, id, &spec, &label) {
+                    self.detail.clear_copied();
+                }
+            }
+            A::CopyValue { value, label } => {
+                if !self.copy_value(svc, notices, &value, &label) {
+                    self.detail.clear_copied();
+                }
+            }
             A::ToggleFavorite => {
                 entry_ops::toggle_favorite(&mut self.payload.entries, id, now);
                 self.commit(svc, notices);
@@ -838,9 +952,7 @@ impl Vault {
                     notices.toast(format!("\"{title}\" restored."));
                 }
             }
-            A::DeleteForever => {
-                self.confirm = Some(PendingConfirm::DeleteForever(id.to_string()))
-            }
+            A::DeleteForever => self.confirm = Some(PendingConfirm::DeleteForever(id.to_string())),
             A::RestoreHistory(pw) => {
                 entry_ops::restore_password(&mut self.payload.entries, id, &pw, now);
                 if self.commit(svc, notices) {
@@ -932,12 +1044,20 @@ impl Vault {
                 if !entries.is_empty() {
                     entry_ops::import_merge(&mut self.payload.entries, entries, now_ms());
                     if !self.commit(svc, notices) {
-                        self.settings.import_failed(
-                            "Those entries couldn't be saved. Try again.",
-                        );
+                        // Roll back to what is on disk; the
+                        // preview stays up for another try. (The
+                        // merge only added entries, so dropping
+                        // the ones it added restores the payload
+                        // only if ids were new — reload instead is
+                        // not available here, so keep the merged
+                        // entries in memory and let the retry
+                        // dedupe against them.)
+                        self.settings
+                            .import_failed("Those entries couldn't be saved. Try again.");
                         return None;
                     }
                 }
+                self.settings.import_succeeded();
                 notices.toast(notice);
             }
             S::BackupSaved => {
@@ -969,12 +1089,16 @@ impl Vault {
             return;
         };
         let csv = Zeroizing::new(crate::import::export::bitwarden_csv(&self.payload.entries));
-        match std::fs::write(&path, csv.as_bytes()) {
+        match files::write_atomic(&path, csv.as_bytes()) {
             Ok(()) => {
                 crate::log::line("plaintext CSV export written");
-                notices.toast("CSV saved. Anyone can read that file, so delete it as soon as you're done.");
+                notices.toast(
+                    "CSV saved. Anyone can read that file, so delete it as soon as you're done.",
+                );
             }
-            Err(_) => notices.toast("Couldn't save the CSV file. Check the folder isn't read-only, then try again."),
+            Err(_) => notices.toast(
+                "Couldn't save the CSV file. Check the folder isn't read-only, then try again.",
+            ),
         }
     }
 
@@ -1004,10 +1128,14 @@ impl Vault {
 
     fn dialogs(&mut self, ctx: &Context, th: &Theme, svc: &Arc<Service>, notices: &mut Notices) {
         if let Some(ed) = self.editor.as_mut() {
-            match ed.show(ctx, th, svc, self.via_recovery) {
+            match ed.show(ctx, th, svc, self.via_recovery, &self.strength) {
                 editor::EditorOutcome::Close => self.editor = None,
                 editor::EditorOutcome::CopyPassword(v) => {
-                    self.copy_value(svc, notices, &v, "Password")
+                    if !self.copy_value(svc, notices, &v, "Password") {
+                        if let Some(ed) = self.editor.as_mut() {
+                            ed.clear_copied();
+                        }
+                    }
                 }
                 editor::EditorOutcome::Save {
                     entry,
@@ -1065,10 +1193,27 @@ impl Vault {
                 .count();
             let (spec, label_title) = match pending {
                 PendingConfirm::DeleteForever(id) => {
-                    let title = self.payload.entries.iter().find(|e| e.id == *id).map(|e| e.title.clone()).unwrap_or_default();
-                    ("delete-forever", format!("\"{title}\" will be permanently erased and cannot be recovered."))
+                    let title = self
+                        .payload
+                        .entries
+                        .iter()
+                        .find(|e| e.id == *id)
+                        .map(|e| e.title.clone())
+                        .unwrap_or_default();
+                    (
+                        "delete-forever",
+                        format!("\"{title}\" will be permanently erased and cannot be recovered."),
+                    )
                 }
-                PendingConfirm::EmptyTrash => ("empty-trash", format!("All {n_trash} items in Trash will be permanently erased and cannot be recovered.")),
+                PendingConfirm::EmptyTrash => (
+                    "empty-trash",
+                    if n_trash == 1 {
+                        "The 1 item in Trash will be permanently erased and cannot be recovered."
+                            .to_string()
+                    } else {
+                        format!("All {n_trash} items in Trash will be permanently erased and cannot be recovered.")
+                    },
+                ),
             };
             let (title, confirm_label) = match pending {
                 PendingConfirm::DeleteForever(_) => ("Delete Forever?", "Delete Forever"),
@@ -1101,6 +1246,10 @@ impl Vault {
             }
         }
         if let Some((key, copied)) = self.rotated_key.as_mut() {
+            // The only copy of the new key is on screen: keep
+            // auto-lock from taking it away before it is saved.
+            crate::autolock::note_activity();
+            ctx.request_repaint_after(Duration::from_secs(20));
             let mut done = false;
             let mut save = false;
             let mut copy = false;
@@ -1128,7 +1277,14 @@ impl Vault {
                     ),
                     Sense::hover(),
                 );
-                neu::surface(ui.painter(), th, r, layout::RADIUS_CARD, Depth::Inset, th.bg);
+                neu::surface(
+                    ui.painter(),
+                    th,
+                    r,
+                    layout::RADIUS_CARD,
+                    Depth::Inset,
+                    th.bg,
+                );
                 ui.painter().galley(r.center() - g.size() / 2.0, g, th.text);
                 ui.add_space(space::S);
                 crate::ui::widgets::para(ui, "The copied key stays in your Windows clipboard history (Win+V) until you copy something else, so it can't disappear before you've saved it.", 11.0, th.muted);
@@ -1159,7 +1315,10 @@ impl Vault {
             });
             if copy {
                 match svc.copy_persistent(key) {
-                    Ok(()) => *copied = Some(Instant::now()),
+                    Ok(()) => {
+                        *copied = Some(Instant::now());
+                        ctx.request_repaint_after(Duration::from_millis(1850));
+                    }
                     Err(e) => notices.toast(e),
                 }
             }
@@ -1172,4 +1331,3 @@ impl Vault {
         }
     }
 }
-

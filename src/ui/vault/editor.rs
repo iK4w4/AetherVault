@@ -11,7 +11,8 @@ use eframe::egui::{self, Context, Id, Key, Modifiers, Pos2, Rect, ScrollArea, Se
 use zeroize::Zeroizing;
 
 use super::totp::TotpView;
-use crate::logic::{card, ids::new_id, strength, totp_input, validate};
+use crate::logic::strength::StrengthCache;
+use crate::logic::{card, ids::new_id, totp_input, validate};
 use crate::model::{Category, CustomField, VaultEntry};
 use crate::service::Service;
 use crate::ui::dialogs::{self, CredentialOutcome, CredentialSpec, CredentialState};
@@ -52,6 +53,9 @@ pub struct Editor {
     totp: TotpView,
     copied_pw: Option<Instant>,
     focus_title: bool,
+    /// Discard confirmation is up (only ever for a dirty draft).
+    confirm_discard: bool,
+    discard_state: dialogs::ConfirmState,
 }
 
 // Returned once per frame and consumed at once, never stored.
@@ -120,11 +124,9 @@ impl Editor {
             totp: TotpView::default(),
             copied_pw: None,
             focus_title: true,
+            confirm_discard: false,
+            discard_state: dialogs::ConfirmState::default(),
         }
-    }
-
-    pub fn editing_id(&self) -> Option<&str> {
-        self.original.as_ref().map(|e| e.id.as_str())
     }
 
     /// Zero the secret-bearing strings before the editor is
@@ -180,6 +182,7 @@ impl Editor {
             ..CredentialState::default()
         };
         st.use_recovery = self.prompt.as_ref().is_some_and(|p| p.use_recovery);
+        st.opened = true;
         self.prompt = Some(st);
     }
 
@@ -208,6 +211,66 @@ impl Editor {
             }
             Err(e) => self.gen_error = crate::service::plain_error(&e),
         }
+    }
+
+    /// Unsaved work worth a discard warning: an existing entry
+    /// that differs from the original, or a new entry with
+    /// anything typed into it. An untouched editor closes quietly.
+    fn dirty(&self) -> bool {
+        if !self.tag_input.trim().is_empty() {
+            return true;
+        }
+        match &self.original {
+            Some(orig) => {
+                let mut draft = self.draft.clone();
+                // Empty extra-field rows are not work.
+                draft
+                    .custom_fields
+                    .retain(|f| !f.label.trim().is_empty() || !f.value.trim().is_empty());
+                let mut orig = orig.clone();
+                orig.custom_fields
+                    .retain(|f| !f.label.trim().is_empty() || !f.value.trim().is_empty());
+                draft != orig
+            }
+            None => {
+                let d = &self.draft;
+                d.favorite
+                    || !d.tags.is_empty()
+                    || d.custom_fields
+                        .iter()
+                        .any(|f| !f.label.trim().is_empty() || !f.value.trim().is_empty())
+                    || [
+                        &d.title,
+                        &d.notes,
+                        &d.username,
+                        &d.url,
+                        &d.cardholder_name,
+                        &d.card_number,
+                        &d.full_name,
+                        &d.email,
+                        &d.phone,
+                        &d.address,
+                        &d.id_number,
+                    ]
+                    .iter()
+                    .any(|s| !s.trim().is_empty())
+                    || [
+                        d.password.as_deref(),
+                        d.totp_secret.as_deref(),
+                        d.card_expiry.as_deref(),
+                        d.card_cvv.as_deref(),
+                        d.card_pin.as_deref(),
+                    ]
+                    .iter()
+                    .any(|s| s.is_some_and(|v| !v.trim().is_empty()))
+            }
+        }
+    }
+
+    /// The copy did not land: drop the "Copied" tick.
+    pub fn clear_copied(&mut self) {
+        self.copied_pw = None;
+        self.totp.clear_copied();
     }
 
     /// Build the entry to save, exactly as 1.1.0 shaped it: trimmed
@@ -282,6 +345,7 @@ impl Editor {
         th: &Theme,
         svc: &Arc<Service>,
         via_recovery: bool,
+        cache: &StrengthCache,
     ) -> EditorOutcome {
         match self.verify_job.poll() {
             Some(Err(e)) => {
@@ -393,7 +457,7 @@ impl Editor {
                     // one right edge whether it shows or not.
                     ui.set_width(ui.available_width() - space::S);
                     if self.tab == 0 {
-                        if let Some(code) = self.details(ui, th, svc) {
+                        if let Some(code) = self.details(ui, th, svc, cache) {
                             out = EditorOutcome::CopyPassword(code);
                         }
                     } else {
@@ -432,14 +496,38 @@ impl Editor {
             });
             out
         });
-        if !prompt_open {
-            if close {
-                outcome = EditorOutcome::Close;
+        if !prompt_open && !self.confirm_discard {
+            if close || matches!(inner, EditorOutcome::Close) {
+                // Only unsaved work earns a warning; a clean
+                // editor just closes.
+                if self.dirty() {
+                    self.confirm_discard = true;
+                } else {
+                    outcome = EditorOutcome::Close;
+                }
             } else if !matches!(inner, EditorOutcome::None) {
                 outcome = inner;
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
                 self.request_save();
+            }
+        }
+        if self.confirm_discard {
+            let spec = dialogs::ConfirmSpec {
+                id: "editor-discard",
+                title: "Discard Your Changes?",
+                description:
+                    "This entry has changes you have not saved. Closing now throws them away.",
+                confirm_label: "Discard Changes",
+                destructive: false,
+            };
+            match dialogs::confirm(ctx, th, &mut self.discard_state, &spec) {
+                dialogs::ConfirmOutcome::Confirm => {
+                    self.confirm_discard = false;
+                    outcome = EditorOutcome::Close;
+                }
+                dialogs::ConfirmOutcome::Cancel => self.confirm_discard = false,
+                dialogs::ConfirmOutcome::Pending => {}
             }
         }
         if let Some(st) = self.prompt.as_mut() {
@@ -489,7 +577,13 @@ impl Editor {
         self.prompt = Some(CredentialState::default());
     }
 
-    fn details(&mut self, ui: &mut Ui, th: &Theme, svc: &Arc<Service>) -> Option<String> {
+    fn details(
+        &mut self,
+        ui: &mut Ui,
+        th: &Theme,
+        svc: &Arc<Service>,
+        cache: &StrengthCache,
+    ) -> Option<String> {
         let mut copy = None;
         if self.original.is_none() {
             field::label(ui, th, "Entry Type");
@@ -543,7 +637,7 @@ impl Editor {
         }
         ui.add_space(space::M);
         match self.draft.category {
-            Category::Login => copy = self.login_fields(ui, th, svc),
+            Category::Login => copy = self.login_fields(ui, th, svc, cache),
             Category::Card => self.card_fields(ui, th),
             Category::Identity => self.identity_fields(ui, th),
             Category::Note => {
@@ -557,7 +651,13 @@ impl Editor {
         copy
     }
 
-    fn login_fields(&mut self, ui: &mut Ui, th: &Theme, svc: &Arc<Service>) -> Option<String> {
+    fn login_fields(
+        &mut self,
+        ui: &mut Ui,
+        th: &Theme,
+        svc: &Arc<Service>,
+        cache: &StrengthCache,
+    ) -> Option<String> {
         let mut copy = None;
         field::label(ui, th, "Username or Email");
         Field::new("entry-username", &mut self.draft.username)
@@ -618,6 +718,7 @@ impl Editor {
                 .clicked()
             {
                 self.copied_pw = Some(Instant::now());
+                ui.ctx().request_repaint_after(Duration::from_millis(1550));
                 copy = Some(pw.clone());
             }
         });
@@ -684,15 +785,8 @@ impl Editor {
         let pw = self.draft.password();
         if !pw.is_empty() {
             ui.add_space(space::S);
-            meter(
-                ui,
-                th,
-                Some(&strength::evaluate(
-                    pw,
-                    &[&self.draft.title, &self.draft.username],
-                )),
-                false,
-            );
+            let s = cache.get(pw, &[&self.draft.title, &self.draft.username]);
+            meter(ui, th, Some(&s), false);
         }
         ui.add_space(space::M);
         field::label(ui, th, "Website URL");
@@ -1047,5 +1141,39 @@ impl Editor {
                 .rows(5)
                 .show(ui, th);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untouched_new_entry_is_not_dirty() {
+        let ed = Editor::new(None, Category::Login, None);
+        assert!(!ed.dirty());
+    }
+
+    #[test]
+    fn typed_new_entry_is_dirty() {
+        let mut ed = Editor::new(None, Category::Login, None);
+        ed.draft.title = "GitHub".into();
+        assert!(ed.dirty());
+    }
+
+    #[test]
+    fn prefilled_password_counts_as_work() {
+        let ed = Editor::new(None, Category::Login, Some("generated".into()));
+        assert!(ed.dirty());
+    }
+
+    #[test]
+    fn unchanged_existing_entry_is_not_dirty_but_an_edit_is() {
+        let mut entry = VaultEntry::new(Category::Login, 1);
+        entry.title = "GitHub".into();
+        let mut ed = Editor::new(Some(entry), Category::Login, None);
+        assert!(!ed.dirty());
+        ed.draft.username = "me".into();
+        assert!(ed.dirty());
     }
 }

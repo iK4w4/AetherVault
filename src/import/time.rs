@@ -16,23 +16,25 @@ pub fn parse_imported_time_str(s: &str) -> Option<i64> {
     parse_str(s)
 }
 
+/// Plausible epoch-ms window: year 1 to year 9999. Anything
+/// outside is junk, not a saturated i64.
+const MIN_MS: f64 = -62_135_596_800_000.0;
+const MAX_MS: f64 = 253_402_300_799_999.0;
+
 fn from_number(v: f64) -> Option<i64> {
     if !v.is_finite() || v == 0.0 {
         return None;
     }
-    if v > 1e14 {
-        return Some((v / 1000.0).floor() as i64);
-    }
-    if v > 1e11 {
-        return Some(v.floor() as i64);
-    }
-    if v >= 1e8 {
-        return Some((v * 1000.0).floor() as i64);
-    }
-    if v < 0.0 && v > -1e10 {
-        return Some((v * 1000.0).floor() as i64);
-    }
-    None
+    let ms = if v > 1e14 {
+        (v / 1000.0).floor()
+    } else if v > 1e11 {
+        v.floor()
+    } else if v >= 1e8 || (v < 0.0 && v > -1e10) {
+        (v * 1000.0).floor()
+    } else {
+        return None;
+    };
+    (MIN_MS..=MAX_MS).contains(&ms).then_some(ms as i64)
 }
 
 fn parse_str(s: &str) -> Option<i64> {
@@ -42,6 +44,15 @@ fn parse_str(s: &str) -> Option<i64> {
     }
     if s.bytes().all(|b| b.is_ascii_digit()) {
         return from_number(s.parse::<f64>().ok()?);
+    }
+    // A bare numeric epoch with a fraction/sign ("1609459200.5").
+    if s.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+        && s.bytes().any(|b| b.is_ascii_digit())
+    {
+        if let Ok(v) = s.parse::<f64>() {
+            return from_number(v);
+        }
     }
     parse_iso(s).or_else(|| parse_display(s))
 }
@@ -63,7 +74,19 @@ fn num(s: &str) -> Option<i64> {
 }
 
 fn valid_date(y: i64, m: i64, d: i64) -> bool {
-    (1..=12).contains(&m) && (1..=31).contains(&d) && y > 0
+    // Real calendar, bounded year: Feb 30 and year 999999999 are
+    // junk (and the latter overflowed the day arithmetic).
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 {
+        return false;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    d <= days
 }
 
 /// Offset like `Z`, `+03:30`, `-0500`, in minutes.
@@ -79,10 +102,20 @@ fn offset_minutes(s: &str) -> Option<i64> {
     let digits: String = s[1..].chars().filter(|c| *c != ':').collect();
     // ASCII digits only, checked before slicing: "+a€" is 4 bytes
     // with no char boundary at byte 2, and slicing it panicked.
-    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    // "+03" (hour only) is accepted too.
+    if !matches!(digits.len(), 2 | 4) || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(sign * (num(&digits[..2])? * 60 + num(&digits[2..])?))
+    let (hh, mm) = if digits.len() == 2 {
+        (num(&digits)?, 0)
+    } else {
+        (num(&digits[..2])?, num(&digits[2..])?)
+    };
+    // Real zone offsets: at most 14 hours, minutes under 60.
+    if mm > 59 || hh * 60 + mm > 14 * 60 {
+        return None;
+    }
+    Some(sign * (hh * 60 + mm))
 }
 
 /// ISO 8601: `YYYY-MM-DD` (UTC), `YYYY-MM-DDTHH:MM[:SS[.fff]][Z|±HH:MM]`
@@ -97,16 +130,28 @@ fn parse_iso(s: &str) -> Option<i64> {
     if dp.next().is_some() || !valid_date(y, m, d) {
         return None;
     }
-    let mut ms = days_from_civil(y, m, d) * 86_400_000;
+    let mut ms = days_from_civil(y, m, d).checked_mul(86_400_000)?;
     if let Some(t) = time {
         let split = t.find(['Z', 'z', '+', '-']).unwrap_or(t.len());
         let (clock, zone) = t.split_at(split);
         let mut cp = clock.split(':');
         let h = num(cp.next()?)?;
         let mi = num(cp.next()?)?;
+        if cp.clone().count() > 1 {
+            return None;
+        }
         let (sec, frac) = match cp.next() {
-            Some(sp) => match sp.split_once('.') {
-                Some((a, b)) => (num(a)?, num(&b.chars().take(3).collect::<String>())?),
+            Some(sp) => match sp.split_once(['.', ',']) {
+                Some((a, b)) => {
+                    // Fraction scales to milliseconds: .5 is 500,
+                    // .05 is 50, .1234 truncates to 123.
+                    if b.is_empty() || !b.bytes().all(|c| c.is_ascii_digit()) {
+                        return None;
+                    }
+                    let scaled: String = b.chars().take(3).collect();
+                    let frac = num(&format!("{scaled:0<3}"))?;
+                    (num(a)?, frac)
+                }
                 None => (num(sp)?, 0),
             },
             None => (0, 0),
@@ -119,7 +164,7 @@ fn parse_iso(s: &str) -> Option<i64> {
         } else {
             offset_minutes(zone)?
         };
-        ms += ((h * 60 + mi - off) * 60 + sec) * 1000 + frac;
+        ms = ms.checked_add(((h * 60 + mi - off) * 60 + sec) * 1000 + frac)?;
     }
     Some(ms)
 }
@@ -150,7 +195,7 @@ fn parse_display(s: &str) -> Option<i64> {
     } else {
         offset_minutes(zone)?
     };
-    Some(base + ((h * 60 + mi - off) * 60_000))
+    base.checked_add((h * 60 + mi - off) * 60_000)
 }
 
 #[cfg(test)]
@@ -204,6 +249,24 @@ mod tests {
             parse_imported_time(Some(&json!("2021-01-01T03:30:00+03:30"))),
             Some(1609459200000)
         );
+    }
+
+    #[test]
+    fn fractional_seconds_scale_and_calendar_is_real() {
+        let t = |s: &str| parse_imported_time(Some(&json!(s)));
+        assert_eq!(t("2021-01-01T00:00:00.5Z"), Some(1609459200500));
+        assert_eq!(t("2021-01-01T00:00:00.05Z"), Some(1609459200050));
+        assert_eq!(t("2021-01-01T00:00:00.123456Z"), Some(1609459200123));
+        assert_eq!(t("2021-02-29T00:00:00Z"), None);
+        assert_eq!(t("2020-02-29T00:00:00Z"), Some(1582934400000));
+        assert_eq!(t("2021-04-31T00:00:00Z"), None);
+        assert_eq!(t("2021-01-01T00:00:00+15:00"), None);
+        assert_eq!(t("2021-01-01T00:00:00+03:60"), None);
+        assert_eq!(t("2021-01-01T03:00:00+03"), Some(1609459200000));
+        assert_eq!(t("999999999-01-01T00:00:00Z"), None);
+        assert_eq!(t("10000-01-01T00:00:00Z"), None);
+        assert_eq!(parse_imported_time(Some(&json!(1e300))), None);
+        assert_eq!(t("1609459200.5"), Some(1609459200500));
     }
 
     #[test]

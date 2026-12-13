@@ -27,6 +27,9 @@ struct Open {
     pos: Pos2,
     masked: bool,
     has_selection: bool,
+    /// The field was enabled when the menu opened; Paste (and
+    /// Cut) must respect a disabled field.
+    enabled: bool,
 }
 
 fn open_id() -> Id {
@@ -47,7 +50,7 @@ fn selection(ctx: &Context, field: Id) -> Option<std::ops::Range<usize>> {
 }
 
 /// Called by a field on right-click.
-pub fn open(ctx: &Context, field: Id, pos: Pos2, masked: bool) {
+pub fn open(ctx: &Context, field: Id, pos: Pos2, masked: bool, enabled: bool) {
     let has_selection = selection(ctx, field).is_some();
     ctx.data_mut(|d| {
         d.insert_temp(
@@ -57,9 +60,14 @@ pub fn open(ctx: &Context, field: Id, pos: Pos2, masked: bool) {
                 pos,
                 masked,
                 has_selection,
+                enabled,
             },
         )
     });
+}
+
+pub fn is_open(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<Open>(open_id()).is_some())
 }
 
 /// A field asks whether the menu chose an action for it.
@@ -155,6 +163,7 @@ pub fn take_copy(ctx: &Context) -> Option<String> {
 
 pub fn close(ctx: &Context) {
     ctx.data_mut(|d| d.remove::<Open>(open_id()));
+    ctx.data_mut(|d| d.remove::<(Id, Action)>(pending_id()));
 }
 
 /// Paint the open menu, if any.
@@ -173,7 +182,7 @@ pub fn show(ctx: &Context, th: &Theme) {
             "Cut",
             "Ctrl+X",
             Icon::Scissors,
-            open.has_selection && !open.masked,
+            open.has_selection && !open.masked && open.enabled,
         ),
         (
             Action::Copy,
@@ -182,7 +191,13 @@ pub fn show(ctx: &Context, th: &Theme) {
             Icon::Copy,
             open.has_selection && !open.masked,
         ),
-        (Action::Paste, "Paste", "Ctrl+V", Icon::ClipboardPaste, true),
+        (
+            Action::Paste,
+            "Paste",
+            "Ctrl+V",
+            Icon::ClipboardPaste,
+            open.enabled,
+        ),
         (
             Action::SelectAll,
             "Select All",
@@ -308,7 +323,8 @@ pub fn show(ctx: &Context, th: &Theme) {
         ctx.data_mut(|d| d.insert_temp(pending_id(), (open.field, a)));
         close(ctx);
         ctx.request_repaint();
-    } else if outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
+    } else if outside || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        // Consumed: Escape closed this menu only, nothing under it.
         close(ctx);
     }
 }

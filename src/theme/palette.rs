@@ -95,8 +95,7 @@ fn ensure_contrast(fg: Rgb, bgs: &[Rgb], floor: f64) -> Rgb {
 
 fn ensure_accent_contrast(fill: Rgb, bgs: &[Rgb]) -> Rgb {
     let ok = |c: Rgb| {
-        bgs.iter().all(|bg| contrast_ratio(c, *bg) >= 4.5)
-            && contrast_ratio(c, best_on(c)) >= 4.5
+        bgs.iter().all(|bg| contrast_ratio(c, *bg) >= 4.5) && contrast_ratio(c, best_on(c)) >= 4.5
     };
     if ok(fill) {
         return fill;

@@ -53,6 +53,14 @@ pub fn apply_password_change(
     let modified = original.is_none() || original_pw != draft.password();
     let changed_from_existing =
         original.is_some() && !original_pw.is_empty() && original_pw != draft.password();
+    // Any password change on an existing entry — including adding
+    // the first password to a passwordless (muted) entry, or
+    // removing it — clears the audit mute: the muted finding was
+    // about the old state.
+    let password_changed = original.is_some() && original_pw != draft.password();
+    if password_changed {
+        draft.audit_muted = Some(false);
+    }
     let mut history = original
         .map(|o| o.password_history.clone())
         .unwrap_or_default();
@@ -73,7 +81,7 @@ pub fn apply_password_change(
     } else {
         original.and_then(|o| o.password_updated_at).unwrap_or(now)
     });
-    changed_from_existing.then_some(original_pw)
+    password_changed.then_some(original_pw)
 }
 
 /// Restore a historic password: the current one goes to history.
@@ -84,7 +92,17 @@ pub fn restore_password(
     now: i64,
 ) -> Option<String> {
     let e = entries.iter_mut().find(|e| e.id == entry_id)?;
-    if !e.password().is_empty() {
+    if e.password() == target {
+        // Already current: no history churn, no duplicate entry.
+        return Some(e.title.clone());
+    }
+    // The restored password leaves history (it is current now),
+    // existing duplicates collapse, and the outgoing current
+    // password enters history once.
+    let mut seen = HashSet::new();
+    e.password_history
+        .retain(|h| h.password != target && seen.insert(h.password.clone()));
+    if !e.password().is_empty() && !seen.contains(e.password()) {
         e.password_history.insert(
             0,
             HistoryItem {
@@ -93,8 +111,8 @@ pub fn restore_password(
                 rest: Default::default(),
             },
         );
-        e.password_history.truncate(MAX_HISTORY);
     }
+    e.password_history.truncate(MAX_HISTORY);
     e.password = Some(target.to_string());
     e.audit_muted = Some(false);
     e.password_updated_at = Some(now);
@@ -144,8 +162,11 @@ pub fn empty_trash(entries: &mut Vec<VaultEntry>) {
 }
 
 /// Merge duplicates into `primary_id`: tags, notes, custom fields,
-/// extra passwords into history, missing TOTP and username carried
-/// over; the secondaries move to Trash. Returns the merged count.
+/// favorite/URL/username and any empty slot carried over, a
+/// secondary password fills an empty password slot, every TOTP is
+/// kept (extras as hidden custom fields), extra passwords go to
+/// history (secondary currents first, so truncation cannot drop
+/// them); the secondaries move to Trash. Returns the merged count.
 pub fn merge_duplicates(
     entries: &mut [VaultEntry],
     primary_id: &str,
@@ -184,36 +205,124 @@ pub fn merge_duplicates(
         .chain(secondaries.iter().flat_map(|s| s.custom_fields.iter()))
         .cloned()
         .collect();
-    merged.totp_secret = Some(if primary.totp().is_empty() {
-        secondaries
-            .iter()
-            .find(|s| !s.totp().is_empty())
-            .map(|s| s.totp().to_string())
-            .unwrap_or_default()
-    } else {
-        primary.totp().to_string()
-    });
+    // Favorite and URL are carried, not dropped with the trash.
+    merged.favorite = primary.favorite || secondaries.iter().any(|s| s.favorite);
+    if merged.url.is_empty() {
+        if let Some(s) = secondaries.iter().find(|s| !s.url.is_empty()) {
+            merged.url = s.url.clone();
+        }
+    }
     if primary.username.is_empty() {
         if let Some(s) = secondaries.iter().find(|s| !s.username.is_empty()) {
             merged.username = s.username.clone();
         }
     }
-    let mut history = primary.password_history.clone();
+    // Fill any other empty slot from the secondaries (card /
+    // identity fields included) instead of trashing the only copy.
     for s in &secondaries {
-        let pw = s.password();
-        if !pw.is_empty() && pw != primary.password() {
-            history.push(HistoryItem {
-                password: pw.to_string(),
-                changed_at: now,
+        if merged.cardholder_name.is_empty() {
+            merged.cardholder_name = s.cardholder_name.clone();
+        }
+        if merged.card_number.is_empty() {
+            merged.card_number = s.card_number.clone();
+        }
+        if merged.card_expiry.as_deref().unwrap_or("").is_empty() {
+            merged.card_expiry = s.card_expiry.clone();
+        }
+        if merged.card_cvv.as_deref().unwrap_or("").is_empty() {
+            merged.card_cvv = s.card_cvv.clone();
+        }
+        if merged.card_pin.as_deref().unwrap_or("").is_empty() {
+            merged.card_pin = s.card_pin.clone();
+        }
+        if merged.full_name.is_empty() {
+            merged.full_name = s.full_name.clone();
+        }
+        if merged.email.is_empty() {
+            merged.email = s.email.clone();
+        }
+        if merged.phone.is_empty() {
+            merged.phone = s.phone.clone();
+        }
+        if merged.address.is_empty() {
+            merged.address = s.address.clone();
+        }
+        if merged.id_number.is_empty() {
+            merged.id_number = s.id_number.clone();
+        }
+    }
+    // Password slot: an empty primary takes the first secondary
+    // password as its current password (not just history).
+    let mut carried_password_from: Option<usize> = None;
+    if primary.password().is_empty() {
+        if let Some((i, s)) = secondaries
+            .iter()
+            .enumerate()
+            .find(|(_, s)| !s.password().is_empty())
+        {
+            merged.password = Some(s.password().to_string());
+            merged.password_updated_at = s.password_updated_at.or(Some(now));
+            carried_password_from = Some(i);
+        }
+    }
+    // Every TOTP survives: the first fills an empty slot, every
+    // other distinct secret becomes a hidden custom field naming
+    // where it came from.
+    let mut totp_slot = primary.totp().to_string();
+    for s in &secondaries {
+        let secret = s.totp();
+        if secret.is_empty() || secret == totp_slot {
+            continue;
+        }
+        if totp_slot.is_empty() {
+            totp_slot = secret.to_string();
+        } else if !merged
+            .custom_fields
+            .iter()
+            .any(|f| f.value == secret && f.label.starts_with("2FA secret"))
+        {
+            merged.custom_fields.push(crate::model::CustomField {
+                id: new_id(),
+                label: format!("2FA secret (merged from {})", s.title),
+                value: secret.to_string(),
+                hidden: true,
                 rest: Default::default(),
             });
         }
     }
-    history.extend(
-        secondaries
-            .iter()
-            .flat_map(|s| s.password_history.iter().cloned()),
-    );
+    merged.totp_secret = Some(totp_slot);
+    // History, newest first, capped — but a secondary's CURRENT
+    // password is never the thing truncation drops: those go in
+    // first, then the rest by changed_at descending, deduped
+    // against the merged current password and each other.
+    let current = merged.password().to_string();
+    let mut history: Vec<HistoryItem> = Vec::new();
+    let mut seen_pw: HashSet<String> = HashSet::new();
+    if !current.is_empty() {
+        seen_pw.insert(current);
+    }
+    for (i, s) in secondaries.iter().enumerate() {
+        if Some(i) == carried_password_from {
+            continue;
+        }
+        let pw = s.password();
+        if !pw.is_empty() && seen_pw.insert(pw.to_string()) {
+            history.push(HistoryItem {
+                password: pw.to_string(),
+                changed_at: s.password_updated_at.unwrap_or(s.updated_at).max(1),
+                rest: Default::default(),
+            });
+        }
+    }
+    let mut rest: Vec<HistoryItem> = primary
+        .password_history
+        .iter()
+        .chain(secondaries.iter().flat_map(|s| s.password_history.iter()))
+        .filter(|h| !h.password.is_empty() && seen_pw.insert(h.password.clone()))
+        .cloned()
+        .collect();
+    rest.sort_by_key(|h| std::cmp::Reverse(h.changed_at));
+    history.extend(rest);
     history.truncate(MAX_HISTORY);
     merged.password_history = history;
     merged.updated_at = now;
@@ -241,8 +350,12 @@ fn sanitize_imported(mut e: VaultEntry, now: i64) -> VaultEntry {
     e
 }
 
-/// Merge imported entries by id: the newer copy wins, and an entry
-/// that is in the Trash here stays in the Trash.
+/// Merge imported entries by id: the strictly newer copy wins
+/// (equal timestamps keep the local copy — an import of the same
+/// backup must not overwrite local edits made at the same ms),
+/// and trash state is always the local one: a trashed entry here
+/// stays trashed, and a trashed incoming copy never trashes a
+/// live local entry.
 pub fn import_merge(entries: &mut Vec<VaultEntry>, imported: Vec<VaultEntry>, now: i64) {
     let mut index: HashMap<String, usize> = entries
         .iter()
@@ -253,12 +366,10 @@ pub fn import_merge(entries: &mut Vec<VaultEntry>, imported: Vec<VaultEntry>, no
         let incoming = sanitize_imported(incoming, now);
         match index.get(&incoming.id).copied() {
             Some(i) => {
-                if incoming.updated_at >= entries[i].updated_at {
+                if incoming.updated_at > entries[i].updated_at {
                     let trashed = entries[i].trashed_at;
                     let mut winner = incoming;
-                    if trashed.is_some() {
-                        winner.trashed_at = trashed;
-                    }
+                    winner.trashed_at = trashed;
                     entries[i] = winner;
                 }
             }
@@ -288,16 +399,65 @@ pub fn dedupe_import(
         )
     }
     fn exact(m: &VaultEntry, item: &VaultEntry) -> bool {
-        if item.category == Category::Login {
-            return m.password() == item.password();
+        // Exact means every meaningful field matches — same
+        // password but a different TOTP, note, tag, custom field
+        // or card field is an updated copy, not a duplicate, and
+        // skipping it would lose that data. Ids, timestamps and
+        // field ids differ on every import and are ignored;
+        // None and "" are the same empty value.
+        fn opt(v: &Option<String>) -> &str {
+            v.as_deref().unwrap_or("")
         }
-        m.notes == item.notes
+        fn sorted(mut v: Vec<String>) -> Vec<String> {
+            v.sort();
+            v
+        }
+        let fields = |e: &VaultEntry| {
+            sorted(
+                e.custom_fields
+                    .iter()
+                    .map(|f| format!("{}\u{1}{}\u{1}{}", f.label, f.value, f.hidden))
+                    .collect(),
+            )
+        };
+        let history = |e: &VaultEntry| {
+            sorted(
+                e.password_history
+                    .iter()
+                    .map(|h| h.password.clone())
+                    .collect(),
+            )
+        };
+        m.category == item.category
+            && m.title == item.title
+            && m.favorite == item.favorite
+            && sorted(m.tags.clone()) == sorted(item.tags.clone())
+            && m.notes == item.notes
+            && fields(m) == fields(item)
+            && m.username == item.username
+            && m.password() == item.password()
+            && history(m) == history(item)
+            && m.url == item.url
+            && m.totp() == item.totp()
+            && m.cardholder_name == item.cardholder_name
             && m.card_number == item.card_number
-            && m.id_number == item.id_number
+            && opt(&m.card_expiry) == opt(&item.card_expiry)
+            && opt(&m.card_cvv) == opt(&item.card_cvv)
+            && opt(&m.card_pin) == opt(&item.card_pin)
+            && m.full_name == item.full_name
             && m.email == item.email
+            && m.phone == item.phone
+            && m.address == item.address
+            && m.id_number == item.id_number
     }
     let mut by_key: HashMap<String, Vec<VaultEntry>> = HashMap::new();
     for e in existing {
+        // A trashed existing copy is not a live duplicate: the
+        // incoming entry must import, not be skipped into the
+        // trash's shadow.
+        if e.is_trashed() {
+            continue;
+        }
         by_key.entry(key(e)).or_default().push(e.clone());
     }
     let (mut kept, mut skipped, mut updates) = (Vec::new(), 0, 0);
@@ -404,12 +564,163 @@ mod tests {
     #[test]
     fn dedupe_skips_exact_and_counts_updates() {
         let mut existing = login("x", "same");
+        existing.title = "Site".into();
         existing.url = "https://site.example".into();
         let mut dup = login("y", "same");
+        dup.title = "Site".into();
         dup.url = "https://site.example".into();
         let mut upd = login("z", "changed");
+        upd.title = "Site".into();
         upd.url = "https://site.example".into();
         let (kept, skipped, updates) = dedupe_import(&[existing], vec![dup, upd]);
         assert_eq!((kept.len(), skipped, updates), (1, 1, 1));
+    }
+
+    #[test]
+    fn dedupe_same_password_but_different_fields_is_not_exact() {
+        let mut existing = login("x", "same");
+        existing.title = "Site".into();
+        existing.url = "https://site.example".into();
+        // Each variant differs in one meaningful field only.
+        type Variant = Box<dyn Fn(&mut VaultEntry)>;
+        let variants: Vec<Variant> = vec![
+            Box::new(|e| e.totp_secret = Some("JBSWY3DPEHPK3PXP".into())),
+            Box::new(|e| e.notes = "new note".into()),
+            Box::new(|e| e.tags = vec!["work".into()]),
+            Box::new(|e| {
+                e.custom_fields.push(crate::model::CustomField {
+                    id: "f".into(),
+                    label: "PIN".into(),
+                    value: "1234".into(),
+                    hidden: true,
+                    rest: Default::default(),
+                })
+            }),
+            Box::new(|e| e.card_pin = Some("9876".into())),
+            Box::new(|e| e.favorite = true),
+        ];
+        for (i, mutate) in variants.into_iter().enumerate() {
+            let mut item = login("y", "same");
+            item.title = "Site".into();
+            item.url = "https://site.example".into();
+            mutate(&mut item);
+            let (kept, skipped, updates) =
+                dedupe_import(std::slice::from_ref(&existing), vec![item]);
+            assert_eq!((kept.len(), skipped, updates), (1, 0, 1), "variant {i}");
+        }
+        // A trashed existing copy does not make the import a duplicate.
+        let mut trashed = existing.clone();
+        trashed.trashed_at = Some(5);
+        let mut item = login("y", "same");
+        item.title = "Site".into();
+        item.url = "https://site.example".into();
+        let (kept, skipped, updates) = dedupe_import(&[trashed], vec![item]);
+        assert_eq!((kept.len(), skipped, updates), (1, 0, 0));
+    }
+
+    #[test]
+    fn merge_carries_password_totps_url_favorite_and_history_priority() {
+        let mut a = login("a", "");
+        a.password = Some(String::new());
+        a.totp_secret = Some("JBSWY3DPEHPK3PXP".into());
+        // A full history: truncation must not drop b's current pw.
+        a.password_history = (0..15)
+            .map(|i| HistoryItem {
+                password: format!("old-{i}"),
+                changed_at: 100 - i,
+                rest: Default::default(),
+            })
+            .collect();
+        let mut b = login("b", "pb");
+        b.favorite = true;
+        b.url = "https://b.example".into();
+        b.totp_secret = Some("GEZDGNBVGY3TQOJQ".into());
+        let mut c = login("c", "pc");
+        c.totp_secret = Some("JBSWY3DPEHPK3PXQ".into());
+        let mut entries = vec![a, b, c];
+        assert_eq!(
+            merge_duplicates(&mut entries, "a", &["b".into(), "c".into()], 7),
+            Some(3)
+        );
+        let m = &entries[0];
+        assert_eq!(m.password(), "pb");
+        assert!(m.favorite);
+        assert_eq!(m.url, "https://b.example");
+        assert_eq!(m.totp(), "JBSWY3DPEHPK3PXP");
+        // Both extra TOTPs kept as hidden custom fields.
+        for secret in ["GEZDGNBVGY3TQOJQ", "JBSWY3DPEHPK3PXQ"] {
+            assert!(
+                m.custom_fields
+                    .iter()
+                    .any(|f| f.value == secret && f.hidden),
+                "{secret}"
+            );
+        }
+        assert_eq!(m.password_history.len(), MAX_HISTORY);
+        assert!(m.password_history.iter().any(|h| h.password == "pc"));
+    }
+
+    #[test]
+    fn import_merge_equal_timestamp_keeps_local_and_trash_state_is_local() {
+        let mut local = login("x", "local");
+        local.updated_at = 100;
+        let mut entries = vec![local];
+        let mut same_time = login("x", "incoming");
+        same_time.updated_at = 100;
+        same_time.trashed_at = Some(90);
+        import_merge(&mut entries, vec![same_time], 200);
+        assert_eq!(entries[0].password(), "local");
+        assert_eq!(entries[0].trashed_at, None);
+        // Newer but trashed incoming updates fields, never trashes live.
+        let mut newer = login("x", "newer");
+        newer.updated_at = 150;
+        newer.trashed_at = Some(140);
+        import_merge(&mut entries, vec![newer], 200);
+        assert_eq!(entries[0].password(), "newer");
+        assert_eq!(entries[0].trashed_at, None);
+    }
+
+    #[test]
+    fn restore_dedupes_and_adding_a_password_clears_the_mute() {
+        let mut e = login("a", "cur");
+        e.password_history = vec![
+            HistoryItem {
+                password: "old".into(),
+                changed_at: 3,
+                rest: Default::default(),
+            },
+            HistoryItem {
+                password: "old".into(),
+                changed_at: 2,
+                rest: Default::default(),
+            },
+            HistoryItem {
+                password: "cur".into(),
+                changed_at: 1,
+                rest: Default::default(),
+            },
+        ];
+        restore_password(std::slice::from_mut(&mut e), "a", "old", 9);
+        assert_eq!(e.password(), "old");
+        assert_eq!(
+            e.password_history
+                .iter()
+                .map(|h| h.password.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cur"]
+        );
+        // Restoring the current password is a no-op.
+        restore_password(std::slice::from_mut(&mut e), "a", "old", 10);
+        assert_eq!(e.password_history.len(), 1);
+        assert_eq!(e.updated_at, 9);
+
+        let mut original = login("m", "");
+        original.password = Some(String::new());
+        original.audit_muted = Some(true);
+        let mut draft = original.clone();
+        draft.password = Some("brand-new".into());
+        let prev = apply_password_change(&mut draft, Some(&original), 5);
+        assert_eq!(prev.as_deref(), Some(""));
+        assert_eq!(draft.audit_muted, Some(false));
     }
 }

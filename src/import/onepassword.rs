@@ -44,7 +44,9 @@ pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("That 1Password export is empty. Export it again and pick the new file.".into());
+        return Err(
+            "That 1Password export is empty. Export it again and pick the new file.".into(),
+        );
     }
     if trimmed.starts_with("PK\u{3}\u{4}") {
         return Err("That .1pux file is a packed archive AetherVault can't open directly. In 1Password, export as CSV or JSON instead, then import that file.".into());
@@ -55,12 +57,12 @@ pub fn import(raw: &str) -> Imported {
                 "That doesn't look like a complete 1Password export. Make sure you picked or pasted the whole file.",
             )
         })?;
-        return Ok(import_json(&data));
+        return import_json(&data);
     }
     import_csv(raw)
 }
 
-fn import_json(data: &Value) -> ImportResult {
+fn import_json(data: &Value) -> Imported {
     let now = now_ms();
     let mut raw_items: Vec<Value> = Vec::new();
     if let Some(list) = data.as_array() {
@@ -86,6 +88,12 @@ fn import_json(data: &Value) -> ImportResult {
     } else if let Some(list) = data.get("items").and_then(Value::as_array) {
         raw_items.extend(list.iter().cloned());
     }
+    if raw_items.is_empty() {
+        return Err(
+            "No items were found in that 1Password export. Export it again and pick the new file."
+                .into(),
+        );
+    }
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
     let empty = Value::Object(Default::default());
@@ -106,7 +114,32 @@ fn import_json(data: &Value) -> ImportResult {
             overview.get("title"),
             &text_or(item.get("title"), "Imported Item"),
         );
-        let url = text_or(overview.get("url"), &text_or(item.get("url"), ""));
+        // Every URL the item carries: overview/item `url` plus
+        // the `urls[]` list ({label, href} objects or strings).
+        // The first is the entry URL, the rest are kept as
+        // Additional URL fields instead of dropped.
+        let mut urls: Vec<String> = Vec::new();
+        let mut push_url = |u: String| {
+            let u = u.trim().to_string();
+            if !u.is_empty() && !urls.contains(&u) {
+                urls.push(u);
+            }
+        };
+        push_url(text_or(overview.get("url"), ""));
+        push_url(text_or(item.get("url"), ""));
+        for list in [overview.get("urls"), item.get("urls")] {
+            for u in list.and_then(Value::as_array).into_iter().flatten() {
+                match u {
+                    Value::String(s) => push_url(s.clone()),
+                    _ => {
+                        push_url(text_or(u.get("href"), ""));
+                        push_url(text_or(u.get("url"), ""));
+                    }
+                }
+            }
+        }
+        let url = urls.first().cloned().unwrap_or_default();
+        let extra_urls: Vec<String> = urls.get(1..).unwrap_or(&[]).to_vec();
         let tags: Vec<String> = overview
             .get("tags")
             .and_then(Value::as_array)
@@ -141,6 +174,9 @@ fn import_json(data: &Value) -> ImportResult {
             String::new(),
         );
         let mut totp_label = "One-time password".to_string();
+        // Every TOTP section field, in order: the first fills the
+        // slot, the rest are kept as hidden custom fields.
+        let mut totp_fields: Vec<(String, String)> = Vec::new();
         // (label, value, hidden, consumed by a card slot)
         let mut all_fields: Vec<(String, String, bool, bool)> = Vec::new();
         for s in details
@@ -162,9 +198,22 @@ fn import_json(data: &Value) -> ImportResult {
                 let id = text_or(f.get("id"), "");
                 let ftitle = text_or(f.get("title"), &id);
                 if js_truthy(vget("totp")) {
-                    totp = normalize_totp(&js_str(vget("totp")));
-                    if !ftitle.is_empty() {
-                        totp_label = ftitle.clone();
+                    let secret = normalize_totp(&js_str(vget("totp")));
+                    if !secret.is_empty() {
+                        if totp.is_empty() {
+                            totp = secret.clone();
+                            if !ftitle.is_empty() {
+                                totp_label = ftitle.clone();
+                            }
+                        }
+                        totp_fields.push((
+                            if ftitle.is_empty() {
+                                "One-time password".to_string()
+                            } else {
+                                ftitle.clone()
+                            },
+                            secret,
+                        ));
                     }
                 }
                 let lower = ftitle.to_lowercase();
@@ -215,10 +264,22 @@ fn import_json(data: &Value) -> ImportResult {
                 }
             }
         }
-        let by_title = |needles: &[&str]| -> String {
+        // Exact-ish label matching for identity slots: a
+        // substring match put "Email address" in the address slot
+        // and "Username" in the name slot. Labels must equal an
+        // alias (case/space-insensitive).
+        let by_title = |aliases: &[&str]| -> String {
+            let norm = |l: &str| {
+                l.trim()
+                    .trim_end_matches(':')
+                    .to_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
             all_fields
                 .iter()
-                .find(|(l, _, _, _)| needles.iter().any(|n| l.to_lowercase().contains(n)))
+                .find(|(l, _, _, _)| aliases.contains(&norm(l).as_str()))
                 .map(|(_, v, _, _)| v.clone())
                 .unwrap_or_default()
         };
@@ -236,16 +297,20 @@ fn import_json(data: &Value) -> ImportResult {
         // entry field of its own; keep it as custom fields
         // (password and TOTP hidden) instead of dropping it.
         let login_extras = |fields: &mut Vec<crate::model::CustomField>| {
-            for (label, value, hidden) in [
+            let mut extras: Vec<(String, String, bool)> = vec![
                 ("Username".to_string(), username.clone(), false),
                 ("Password".to_string(), password.clone(), true),
                 ("URL".to_string(), url.clone(), false),
                 (totp_label.clone(), totp.clone(), true),
-            ] {
-                if !value.is_empty()
-                    && !fields
-                        .iter()
-                        .any(|f| f.label == label && f.value == value)
+            ];
+            for f in super::extra_url_fields(&extra_urls) {
+                extras.push((f.label, f.value, false));
+            }
+            for (label, secret) in totp_fields.iter().skip(1) {
+                extras.push((label.clone(), secret.clone(), true));
+            }
+            for (label, value, hidden) in extras {
+                if !value.is_empty() && !fields.iter().any(|f| f.label == label && f.value == value)
                 {
                     fields.push(field(label, value, hidden));
                 }
@@ -288,10 +353,44 @@ fn import_json(data: &Value) -> ImportResult {
             } else {
                 joined
             };
-            e.email = by_title(&["email", "e-mail"]);
-            e.phone = by_title(&["phone", "mobile", "cell"]);
-            e.address = by_title(&["address", "street"]);
-            e.id_number = by_title(&["passport", "social security", "national id", "driver"]);
+            e.email = by_title(&[
+                "email",
+                "e-mail",
+                "email address",
+                "work email",
+                "home email",
+            ]);
+            e.phone = by_title(&[
+                "phone",
+                "phone number",
+                "mobile",
+                "mobile phone",
+                "cell",
+                "cell phone",
+                "home phone",
+                "work phone",
+                "telephone",
+            ]);
+            e.address = by_title(&[
+                "address",
+                "street",
+                "street address",
+                "home address",
+                "mailing address",
+            ]);
+            e.id_number = by_title(&[
+                "passport",
+                "passport number",
+                "social security",
+                "social security number",
+                "ssn",
+                "national id",
+                "national id number",
+                "driver's license",
+                "drivers license",
+                "driver license",
+                "license number",
+            ]);
             entries.push(e);
         } else if cat_hint == "002" || cat_hint.contains("CREDIT_CARD") || !card_number.is_empty() {
             let mut e = entry(
@@ -324,6 +423,13 @@ fn import_json(data: &Value) -> ImportResult {
                 updated,
             );
             e.custom_fields = as_fields(false);
+            e.custom_fields.extend(super::extra_url_fields(&extra_urls));
+            for (label, secret) in totp_fields.iter().skip(1) {
+                if *secret != totp {
+                    e.custom_fields
+                        .push(field(label.clone(), secret.clone(), true));
+                }
+            }
             e.username = username;
             e.password = Some(password);
             e.url = url;
@@ -332,7 +438,7 @@ fn import_json(data: &Value) -> ImportResult {
             entries.push(e);
         }
     }
-    ImportResult { entries, skipped }
+    Ok(ImportResult { entries, skipped })
 }
 
 fn import_csv(raw: &str) -> Imported {
@@ -448,13 +554,13 @@ mod tests {
     #[test]
     fn card_section_fields_and_pin_survive_concealed_hidden() {
         let data = json!({"items": [{"categoryUuid": "002", "overview": {"title": "Card"},
-            "details": {"notesPlain": "main card", "sections": [{"fields": [
-                {"id": "ccnum", "title": "number", "value": {"string": "4111111111111111"}},
-                {"id": "cvv", "title": "verification number", "value": {"concealed": "321"}},
-                {"title": "PIN", "value": {"concealed": "9876"}},
-                {"title": "Bank", "value": {"string": "Example Bank"}},
-                {"title": "Online banking password", "value": {"concealed": "bank-secret"}}
-            ]}]}}]});
+        "details": {"notesPlain": "main card", "sections": [{"fields": [
+            {"id": "ccnum", "title": "number", "value": {"string": "4111111111111111"}},
+            {"id": "cvv", "title": "verification number", "value": {"concealed": "321"}},
+            {"title": "PIN", "value": {"concealed": "9876"}},
+            {"title": "Bank", "value": {"string": "Example Bank"}},
+            {"title": "Online banking password", "value": {"concealed": "bank-secret"}}
+        ]}]}}]});
         let r = import(&data.to_string()).unwrap();
         let e = &r.entries[0];
         assert_eq!(e.category, Category::Card);
@@ -477,10 +583,10 @@ mod tests {
     #[test]
     fn note_section_fields_survive_concealed_hidden() {
         let data = json!({"items": [{"categoryUuid": "003", "overview": {"title": "Safe"},
-            "details": {"notesPlain": "in the study", "sections": [{"fields": [
-                {"title": "Combination", "value": {"concealed": "12-34-56"}},
-                {"title": "Location", "value": {"string": "Study"}}
-            ]}]}}]});
+        "details": {"notesPlain": "in the study", "sections": [{"fields": [
+            {"title": "Combination", "value": {"concealed": "12-34-56"}},
+            {"title": "Location", "value": {"string": "Study"}}
+        ]}]}}]});
         let r = import(&data.to_string()).unwrap();
         let e = &r.entries[0];
         assert_eq!(e.category, Category::Note);
@@ -500,15 +606,64 @@ mod tests {
     #[test]
     fn login_concealed_section_field_imports_hidden() {
         let data = json!({"items": [{"categoryUuid": "001", "overview": {"title": "Login"},
-            "details": {"loginFields": [{"designation": "username", "value": "u"}],
-                        "sections": [{"fields": [
-                            {"title": "API key", "value": {"concealed": "k-123"}}
-                        ]}]}}]});
+        "details": {"loginFields": [{"designation": "username", "value": "u"}],
+                    "sections": [{"fields": [
+                        {"title": "API key", "value": {"concealed": "k-123"}}
+                    ]}]}}]});
         let r = import(&data.to_string()).unwrap();
         assert!(r.entries[0]
             .custom_fields
             .iter()
             .any(|f| f.label == "API key" && f.value == "k-123" && f.hidden));
+    }
+
+    #[test]
+    fn urls_list_and_extra_totp_fields_are_kept() {
+        let data = json!({"items": [{"categoryUuid": "001",
+        "overview": {"title": "Multi", "url": "https://main.example.com",
+            "urls": [{"label": "alt", "href": "https://alt.example.com"},
+                     {"href": "https://main.example.com"},
+                     "https://third.example.com"]},
+        "details": {"loginFields": [{"designation": "username", "value": "u"}],
+            "sections": [{"fields": [
+                {"title": "One-time password", "value": {"totp": "JBSWY3DPEHPK3PXP"}},
+                {"title": "Backup 2FA", "value": {"totp": "GEZDGNBVGY3TQOJQ"}}
+            ]}]}}]});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.url, "https://main.example.com");
+        assert_eq!(e.totp(), "JBSWY3DPEHPK3PXP");
+        let has = |v: &str| e.custom_fields.iter().any(|f| f.value == v);
+        assert!(has("https://alt.example.com"));
+        assert!(has("https://third.example.com"));
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Backup 2FA" && f.value == "GEZDGNBVGY3TQOJQ" && f.hidden));
+    }
+
+    #[test]
+    fn identity_slots_match_labels_exactly_not_by_substring() {
+        let data = json!({"items": [{"categoryUuid": "004",
+        "overview": {"title": "Person"},
+        "details": {"sections": [{"fields": [
+            {"title": "Username", "value": {"string": "ada99"}},
+            {"title": "Email address", "value": {"email": "ada@example.com"}},
+            {"title": "Company name", "value": {"string": "Acme"}},
+            {"title": "First name", "value": {"string": "Ada"}},
+            {"title": "Last name", "value": {"string": "Lovelace"}}
+        ]}]}}]});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.full_name, "Ada Lovelace");
+        assert_eq!(e.email, "ada@example.com");
+        assert_eq!(e.address, "");
+    }
+
+    #[test]
+    fn empty_json_is_an_error() {
+        assert!(import("{}").is_err());
+        assert!(import("[]").is_err());
     }
 
     #[test]

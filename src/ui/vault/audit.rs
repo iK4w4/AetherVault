@@ -95,10 +95,12 @@ pub fn show(
     // The whole page scrolls: at short logical heights (min
     // window at 150% zoom) header + tabs + list are taller than
     // the body, and without this the list painted off-screen.
+    let page_h = ui.available_height();
     ScrollArea::vertical()
         .id_salt("audit-page")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let page_top = ui.cursor().min.y;
             ui.add_space(space::XXS);
             card_frame(ui, th, |ui| header(ui, th, st, report));
             ui.add_space(space::L);
@@ -127,18 +129,29 @@ pub fn show(
                 st.tab = i;
             }
             ui.add_space(space::M);
-            let rest = ui.available_rect_before_wrap();
+            // Remaining visible height, measured from the page
+            // height: available_rect_before_wrap inside the
+            // scroll area overstates it by the header/tabs, so
+            // the card always ran past the bottom edge and the
+            // page scrolled for nothing.
+            let used = ui.cursor().min.y - page_top;
+            let rest_h = (page_h - used).max(0.0);
+            let rest =
+                egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), rest_h));
             ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
                 card_frame(ui, th, |ui| {
                     ui.set_min_height((rest.height() - 2.0 * CARD_PAD).max(220.0));
+                    // show_viewport: rows outside the visible
+                    // window are spaced, not painted, so a vault
+                    // with thousands of findings stays smooth.
                     ScrollArea::vertical()
                         .id_salt(("audit-list", st.tab))
                         .auto_shrink([false, false])
                         .max_height((rest.height() - 2.0 * CARD_PAD).max(220.0))
-                        .show(ui, |ui| match st.tab {
-                            0 => findings(ui, th, st, report, &mut action),
-                            1 => duplicates(ui, th, st, report),
-                            _ => muted(ui, th, report, &mut action),
+                        .show_viewport(ui, |ui, viewport| match st.tab {
+                            0 => findings(ui, th, st, report, &mut action, viewport),
+                            1 => duplicates(ui, th, st, report, viewport),
+                            _ => muted(ui, th, report, &mut action, viewport),
                         });
                 });
             });
@@ -488,19 +501,16 @@ fn header(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport) {
     }
 }
 
-fn issue_row(
-    ui: &mut Ui,
+/// Row height + wrapped description, measured without painting.
+/// The list uses it to space rows it does not paint.
+fn issue_measure(
+    ui: &Ui,
     th: &Theme,
     issue: &Issue,
     muted: bool,
-    action: &mut Option<AuditAction>,
-) {
+) -> (f32, std::sync::Arc<egui::Galley>, bool) {
     let w = ui.available_width();
-    // Below ~560pt the buttons move under the text; beside it
-    // they left the description a 79pt column at compact widths.
     let stacked = w < 560.0;
-    // Action column: fixed button widths + XS gap + right inset,
-    // identical on every row so right edges line up.
     let buttons_w = if stacked {
         0.0
     } else if muted {
@@ -522,6 +532,37 @@ fn issue_row(
     );
     let h = (g.size().y + TEXT_ROW_H + space::L + space::XS).max(80.0)
         + if stacked { BTN_H_XS + space::S } else { 0.0 };
+    (h, g, stacked)
+}
+
+fn issue_row(
+    ui: &mut Ui,
+    th: &Theme,
+    issue: &Issue,
+    muted: bool,
+    action: &mut Option<AuditAction>,
+    viewport: Rect,
+) {
+    let w = ui.available_width();
+    // Below ~560pt the buttons move under the text; beside it
+    // they left the description a 79pt column at compact widths.
+    // Action column: fixed button widths + XS gap + right inset,
+    // identical on every row so right edges line up.
+    let buttons_w = if w < 560.0 {
+        0.0
+    } else if muted {
+        96.0 + space::M + space::S
+    } else {
+        92.0 + space::XS + 104.0 + space::M + space::S
+    };
+    let (h, g, stacked) = issue_measure(ui, th, issue, muted);
+    // Virtualised: off-screen rows keep their exact height as
+    // plain space — no paint, no buttons, no Tab stops.
+    let top = ui.cursor().min.y;
+    if top + h < viewport.top() || top > viewport.bottom() {
+        ui.allocate_space(Vec2::new(w, h + space::S));
+        return;
+    }
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     neu::surface(ui.painter(), th, r, RADIUS_CARD, Depth::InsetSm, th.bg);
     // Fixed icon column: tile at the M inset, text column starts
@@ -532,7 +573,6 @@ fn issue_row(
     );
     neu::surface(ui.painter(), th, ir, RADIUS_CTRL, Depth::RaisedXs, th.bg);
     let tone = match issue.severity {
-        Severity::Critical => th.danger,
         Severity::High => th.warning,
         Severity::Medium => th.muted,
     };
@@ -663,6 +703,7 @@ fn findings(
     st: &mut AuditState,
     report: &HealthReport,
     action: &mut Option<AuditAction>,
+    viewport: Rect,
 ) {
     ui.horizontal(|ui| {
         let heading = st.filter.map_or("All Problems", IssueKind::heading);
@@ -700,11 +741,11 @@ fn findings(
         }
     }
     for issue in list {
-        issue_row(ui, th, issue, false, action);
+        issue_row(ui, th, issue, false, action, viewport);
     }
 }
 
-fn duplicates(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport) {
+fn duplicates(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport, viewport: Rect) {
     crate::ui::widgets::text(
         ui,
         "Duplicate Entries",
@@ -730,6 +771,16 @@ fn duplicates(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthRepor
     for g in &report.duplicates {
         let w = ui.available_width();
         let stacked = w < 520.0;
+        let row_h = if stacked {
+            2.0 * TEXT_ROW_H + BTN_H_S + 2.0 * space::S + space::XS
+        } else {
+            2.0 * TEXT_ROW_H + space::M
+        };
+        let top = ui.cursor().min.y;
+        if top + row_h < viewport.top() || top > viewport.bottom() {
+            ui.allocate_space(Vec2::new(w, row_h + space::S));
+            continue;
+        }
         let text_right = if stacked {
             w - space::L
         } else {
@@ -808,7 +859,13 @@ fn duplicates(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthRepor
     }
 }
 
-fn muted(ui: &mut Ui, th: &Theme, report: &HealthReport, action: &mut Option<AuditAction>) {
+fn muted(
+    ui: &mut Ui,
+    th: &Theme,
+    report: &HealthReport,
+    action: &mut Option<AuditAction>,
+    viewport: Rect,
+) {
     crate::ui::widgets::text(
         ui,
         "Ignored Problems",
@@ -827,6 +884,6 @@ fn muted(ui: &mut Ui, th: &Theme, report: &HealthReport, action: &mut Option<Aud
         );
     }
     for issue in &report.muted_issues {
-        issue_row(ui, th, issue, true, action);
+        issue_row(ui, th, issue, true, action, viewport);
     }
 }

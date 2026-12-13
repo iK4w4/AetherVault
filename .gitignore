@@ -1,13 +1,18 @@
 # NEVER commit your vault. vault.dat is your encrypted password
 # database; vault.dat.bak is its backup copy and *.aevbackup is an
 # encrypted backup export. None of them belong in a repository,
-# public or private.
+# public or private. The one exception is the frozen 1.1.0 backup
+# fixtures the compatibility tests read.
 vault.dat
 vault.dat.bak
 *.aevbackup
+!tests/fixtures/*.aevbackup
 
 # App files written next to the exe
+vault.throttle.json
+.vault.*.tmp
 aethervault.log
+aethervault.log.old
 aethervault.prefs.json
 
 # Rust build output

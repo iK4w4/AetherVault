@@ -32,6 +32,7 @@ pub struct ListView<'a> {
     pub entries: &'a [VaultEntry],
     pub visible: &'a [usize],
     pub total: usize,
+    pub trash_total: usize,
     pub selected: Option<&'a str>,
     pub sort_recent: bool,
     pub tags: &'a [String],
@@ -115,7 +116,14 @@ fn empty_copy(s: Section) -> Option<(&'static str, &'static str)> {
 }
 
 fn avatar(ui: &Ui, th: &Theme, rect: Rect, e: &VaultEntry) {
-    neu::surface(ui.painter(), th, rect, layout::RADIUS_CTRL, Depth::RaisedXs, th.bg);
+    neu::surface(
+        ui.painter(),
+        th,
+        rect,
+        layout::RADIUS_CTRL,
+        Depth::RaisedXs,
+        th.bg,
+    );
     let icon = match e.category {
         Category::Login => {
             if let Some(c) = e.title.trim().chars().next() {
@@ -155,13 +163,14 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
     } else {
         "New Entry"
     };
-    let action_w = crate::ui::widgets::galley(ui, action_label, sans(12.0, Weight::SemiBold), th.text)
-        .size()
-        .x
-        + layout::ICON_S
-        + space::XS
-        + 2.0 * space::M
-        + space::XXS;
+    let action_w =
+        crate::ui::widgets::galley(ui, action_label, sans(12.0, Weight::SemiBold), th.text)
+            .size()
+            .x
+            + layout::ICON_S
+            + space::XS
+            + 2.0 * space::M
+            + space::XXS;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_max_width((w - action_w - space::M).max(110.0));
@@ -177,6 +186,7 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                 // sort button sits right after it on the same row
                 // (a truncating label would claim the full width).
                 let n = view.visible.len();
+                let mut count_w = 0.0;
                 for (label, font) in [
                     (
                         format!("{n} {}", if n == 1 { "item" } else { "items" }),
@@ -185,22 +195,69 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                     ("  ·  ".to_string(), sans(12.0, Weight::Regular)),
                 ] {
                     let g = crate::ui::widgets::galley(ui, &label, font, th.muted);
+                    count_w += g.size().x;
                     let (r, _) = ui.allocate_exact_size(
                         Vec2::new(g.size().x, layout::TEXT_ROW_H),
                         Sense::hover(),
                     );
-                    ui.painter()
-                        .galley(Pos2::new(r.left(), r.center().y - g.size().y / 2.0), g, th.muted);
+                    ui.painter().galley(
+                        Pos2::new(r.left(), r.center().y - g.size().y / 2.0),
+                        g,
+                        th.muted,
+                    );
                 }
-                if Button::new(if view.sort_recent { "Recent" } else { "A–Z" })
-                    .icon(Icon::ArrowUpDown)
-                    .icon_size(layout::ICON_S)
-                    .kind(Kind::Ghost)
-                    .size(layout::TEXT_ROW_H, space::XXS, layout::RADIUS_S)
-                    .font(sans(12.0, Weight::Regular))
-                    .tooltip("Change sort order")
-                    .show(ui, th)
-                    .clicked()
+                if !search.trim().is_empty() {
+                    // Search results are best matches first; the
+                    // sort choice does not apply, so say so
+                    // instead of showing a sort that is not used.
+                    let g = crate::ui::widgets::galley(
+                        ui,
+                        "Best matches first",
+                        sans(12.0, Weight::Regular),
+                        th.muted,
+                    );
+                    let (r, _) = ui.allocate_exact_size(
+                        Vec2::new(g.size().x, layout::TEXT_ROW_H),
+                        Sense::hover(),
+                    );
+                    ui.painter().galley(
+                        Pos2::new(r.left(), r.center().y - g.size().y / 2.0),
+                        g,
+                        th.muted,
+                    );
+                } else if Button::new({
+                    // The full wording only where it fits beside
+                    // the count without sliding under the action
+                    // button (at the default list width it does
+                    // not); the tooltip carries the full meaning.
+                    let full = if view.sort_recent {
+                        "Favorites, then recent"
+                    } else {
+                        "Favorites, then A–Z"
+                    };
+                    let sort_w =
+                        crate::ui::widgets::galley(ui, full, sans(12.0, Weight::Regular), th.muted)
+                            .size()
+                            .x
+                            + layout::ICON_BTN_GLYPH
+                            + space::XS
+                            + 3.0 * space::XXS;
+                    if count_w + sort_w <= w - action_w - space::M {
+                        full
+                    } else if view.sort_recent {
+                        "Recent"
+                    } else {
+                        "A–Z"
+                    }
+                })
+                .icon(Icon::ArrowUpDown)
+                .icon_size(layout::ICON_S)
+                .kind(Kind::Ghost)
+                .size(layout::TEXT_ROW_H, space::XXS, layout::RADIUS_S)
+                .font(sans(12.0, Weight::Regular))
+                .tooltip("Change sort order (favorites always stay on top)")
+                .show(ui, th)
+                .clicked()
                 {
                     action = Some(ListAction::ToggleSort);
                 }
@@ -208,7 +265,9 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if view.section == Section::Trash {
-                let any = !view.visible.is_empty();
+                // Empties the whole Trash, even while a search
+                // hides some of it.
+                let any = view.trash_total > 0;
                 if Button::new("Empty Trash")
                     .icon(Icon::Trash)
                     .size(layout::BTN_H_S, space::M, layout::RADIUS_CTRL)
@@ -257,14 +316,25 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                         );
                         let width = g.size().x
                             + 2.0 * space::S
-                            + if icon { layout::ICON_S + space::XS } else { 0.0 };
+                            + if icon {
+                                layout::ICON_S + space::XS
+                            } else {
+                                0.0
+                            };
                         let (r, resp) = ui.allocate_exact_size(
                             Vec2::new(width, layout::BTN_H_XS),
                             Sense::click(),
                         );
                         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                         if active {
-                            neu::surface(ui.painter(), th, r, layout::RADIUS_S, Depth::InsetSm, th.bg);
+                            neu::surface(
+                                ui.painter(),
+                                th,
+                                r,
+                                layout::RADIUS_S,
+                                Depth::InsetSm,
+                                th.bg,
+                            );
                         }
                         let c = if active {
                             th.accent
@@ -326,11 +396,21 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
         ui.add_space(space::S);
         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, layout::BTN_H), Sense::click());
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-        neu::surface(ui.painter(), th, r, layout::RADIUS_CTRL, Depth::InsetSm, th.bg);
+        neu::surface(
+            ui.painter(),
+            th,
+            r,
+            layout::RADIUS_CTRL,
+            Depth::InsetSm,
+            th.bg,
+        );
         icons::paint(
             ui.painter(),
             Rect::from_center_size(
-                Pos2::new(r.left() + layout::FIELD_PAD_X + layout::ICON_S / 2.0, r.center().y),
+                Pos2::new(
+                    r.left() + layout::FIELD_PAD_X + layout::ICON_S / 2.0,
+                    r.center().y,
+                ),
                 Vec2::splat(layout::ICON_S),
             ),
             Icon::GitMerge,
@@ -362,12 +442,7 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
         if resp.has_focus() {
             crate::ui::widgets::focus_ring(ui, th, r, layout::RADIUS_CTRL);
         }
-        crate::ui::widgets::name_widget(
-            &resp,
-            egui::Role::Button,
-            true,
-            "Review duplicate sites",
-        );
+        crate::ui::widgets::name_widget(&resp, egui::Role::Button, true, "Review duplicate sites");
         if resp.clicked() {
             action = Some(ListAction::GoToAudit);
         }
@@ -387,9 +462,11 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
             neu::surface(ui.painter(), th, r, layout::RADIUS_CARD, Depth::Inset, th.bg);
             icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(layout::ICON_COL)), Icon::Sparkles, th.accent, false, th.bg);
             ui.add_space(space::M);
-            let (title, body) = if view.total == 0 && view.section != Section::Trash {
+            let (title, body) = if !search.trim().is_empty() || view.tag.is_some() {
+                ("No matching items", "Try clearing your search or selecting another category.")
+            } else if view.total == 0 && view.section != Section::Trash {
                 ("Your vault is empty", "Your passwords stay locked and encrypted on this computer, and only you can open them. Use New Entry to save a login, 2FA code, card, or private note.")
-            } else if let (true, true, Some(c)) = (search.is_empty(), view.tag.is_none(), empty_copy(view.section)) {
+            } else if let Some(c) = empty_copy(view.section) {
                 c
             } else if view.section == Section::Trash {
                 ("Trash is empty", "Deleted items stay here until you bring them back or delete them for good.")
@@ -413,11 +490,9 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
 
     let row_h = layout::LIST_ROW_H;
     let gap = space::XS;
-    let sel_index = view.selected.and_then(|id| {
-        view.visible
-            .iter()
-            .position(|i| view.entries[*i].id == id)
-    });
+    let sel_index = view
+        .selected
+        .and_then(|id| view.visible.iter().position(|i| view.entries[*i].id == id));
     let mut scroll = ScrollArea::vertical()
         .id_salt("entry-rows")
         .auto_shrink([false, false]);
@@ -450,9 +525,17 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                 .on_hover_cursor(CursorIcon::PointingHand);
             let selected = view.selected == Some(e.id.as_str());
             if selected {
-                neu::surface(ui.painter(), th, r, layout::RADIUS_CTRL, Depth::RaisedSm, th.bg);
+                neu::surface(
+                    ui.painter(),
+                    th,
+                    r,
+                    layout::RADIUS_CTRL,
+                    Depth::RaisedSm,
+                    th.bg,
+                );
             } else if resp.hovered() {
-                ui.painter().rect_filled(r, layout::RADIUS_CTRL, th.hover_wash());
+                ui.painter()
+                    .rect_filled(r, layout::RADIUS_CTRL, th.hover_wash());
             }
             // Fixed row structure on every row: avatar column,
             // title/subtitle at one x, and a two-slot badge column

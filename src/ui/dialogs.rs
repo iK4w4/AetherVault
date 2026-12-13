@@ -25,6 +25,7 @@ pub fn modal<R>(
     width: f32,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
+    let overlay_was_open = super::menu::is_open(ctx) || super::widgets::select::any_open(ctx);
     // Never wider or taller than the window: at 150% zoom the
     // logical window can be ~613x413, where a fixed 640-wide
     // editor (or a tall credential card) clipped off both edges
@@ -74,7 +75,10 @@ pub fn modal<R>(
             );
             inner.inner
         });
-    let close = resp.should_close();
+    // Escape (or a backdrop click) that only closed the
+    // right-click menu / an open dropdown must not also close
+    // the dialog underneath it.
+    let close = resp.should_close() && !overlay_was_open;
     (resp.inner, close)
 }
 
@@ -135,6 +139,9 @@ fn footer_btn_w(ui: &Ui, label: &str) -> f32 {
 #[derive(Default)]
 pub struct ConfirmState {
     typed: String,
+    /// The CONFIRM field takes focus once, on open — never again,
+    /// so Tab can leave it.
+    focused: bool,
 }
 
 pub enum ConfirmOutcome {
@@ -175,7 +182,8 @@ pub fn confirm(
         if spec.destructive {
             ui.add_space(space::M);
             field::label(ui, th, &format!("Type {CONFIRM_WORD} to continue"));
-            let first = state.typed.is_empty();
+            let first = !state.focused;
+            state.focused = true;
             let out = Field::new((spec.id, "confirm"), &mut state.typed)
                 .hint(CONFIRM_WORD)
                 .mono()
@@ -231,10 +239,12 @@ pub fn confirm(
     });
     if close {
         state.typed.clear();
+        state.focused = false;
         return ConfirmOutcome::Cancel;
     }
     if !matches!(out, ConfirmOutcome::Pending) {
         state.typed.clear();
+        state.focused = false;
     }
     out
 }
@@ -248,6 +258,11 @@ pub struct CredentialState {
     pub typed_confirm: String,
     pub error: String,
     pub busy: bool,
+    /// `prefer_recovery` is applied once, when the dialog opens;
+    /// after that the user's own toggle wins.
+    pub opened: bool,
+    /// The secret field takes focus once per open / toggle.
+    pub focused: bool,
 }
 
 impl CredentialState {
@@ -258,6 +273,8 @@ impl CredentialState {
         self.busy = false;
         self.reveal = false;
         self.use_recovery = false;
+        self.opened = false;
+        self.focused = false;
     }
 }
 
@@ -285,9 +302,32 @@ pub fn credential(
     st: &mut CredentialState,
     spec: &CredentialSpec,
 ) -> CredentialOutcome {
-    if spec.prefer_recovery && st.secret.is_empty() && st.error.is_empty() && !st.busy {
-        st.use_recovery = true;
+    if !st.opened {
+        st.opened = true;
+        if spec.prefer_recovery {
+            st.use_recovery = true;
+        }
     }
+    let recovery = spec.allow_recovery && st.use_recovery;
+    // The title (and a description that names only the master
+    // password) must match the field actually shown.
+    let title_owned;
+    let title = if recovery && spec.title.contains("Master Password") {
+        title_owned = spec.title.replace("Master Password", "Recovery Key");
+        &title_owned
+    } else {
+        spec.title
+    };
+    let desc_owned;
+    let description = if recovery
+        && spec.description.contains("master password")
+        && !spec.description.contains("recovery key")
+    {
+        desc_owned = spec.description.replace("master password", "recovery key");
+        &desc_owned
+    } else {
+        spec.description
+    };
     let (out, close) = modal(ctx, th, Id::unique(spec.id), 460.0, |ui| {
         title_row(
             ui,
@@ -297,12 +337,11 @@ pub fn credential(
             } else {
                 Icon::Lock
             },
-            spec.title,
+            title,
             spec.destructive,
         );
-        super::widgets::para(ui, spec.description, 13.0, th.muted);
+        super::widgets::para(ui, description, 13.0, th.muted);
         ui.add_space(space::M);
-        let recovery = spec.allow_recovery && st.use_recovery;
         field::label(
             ui,
             th,
@@ -312,15 +351,16 @@ pub fn credential(
                 "Master Password"
             },
         );
+        let focus_once = !st.focused;
+        st.focused = true;
         let submitted = if recovery {
-            let before = st.secret.clone();
             let out = Field::new((spec.id, "rk"), &mut st.secret)
                 .size(layout::FIELD_H, 14.0)
                 .hint("AEV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
                 .mono()
                 .error(!st.error.is_empty())
                 .enabled(!st.busy)
-                .focus(before.is_empty() && st.error.is_empty())
+                .focus(focus_once)
                 .show(ui, th);
             if out.changed {
                 let formatted = crate::logic::recovery_input::format_input(&st.secret);
@@ -330,14 +370,13 @@ pub fn credential(
             out.submitted
         } else {
             let mut reveal = st.reveal;
-            let first = st.secret.is_empty() && st.error.is_empty();
             let out = Field::new((spec.id, "pw"), &mut st.secret)
                 .size(layout::FIELD_H, 14.0)
                 .hint("Enter master password")
                 .password(&mut reveal)
                 .error(!st.error.is_empty())
                 .enabled(!st.busy)
-                .focus(first)
+                .focus(focus_once)
                 .show(ui, th);
             st.reveal = reveal;
             if out.changed {
@@ -376,6 +415,7 @@ pub fn credential(
                 st.use_recovery = !st.use_recovery;
                 super::wipe(&mut st.secret);
                 st.error.clear();
+                st.focused = false;
             }
         }
         ui.add_space(space::L);

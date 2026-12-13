@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::csv::{parse_rows, Columns};
+use super::csv::{parse_rows, unsanitize_cell, Columns};
+use super::export::decode_fields_cell;
 use super::time::{parse_imported_time, parse_imported_time_str};
 use super::{check_size, field, normalize_totp, ImportError, ImportResult, Imported};
 use crate::logic::ids::{new_id, now_ms};
@@ -67,11 +68,102 @@ fn join_nonempty(parts: &[&str], sep: &str) -> String {
         .join(sep)
 }
 
+/// Bitwarden type codes may arrive as strings ("1", "login")
+/// from other exporters; read both shapes.
+fn type_num(v: Option<&Value>) -> Option<f64> {
+    match v {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => {
+            let t = s.trim().to_lowercase();
+            t.parse::<f64>().ok().or(match t.as_str() {
+                "login" => Some(1.0),
+                "note" | "secure note" | "securenote" => Some(2.0),
+                "card" => Some(3.0),
+                "identity" => Some(4.0),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn flag(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0),
+        Some(Value::String(s)) => matches!(s.trim().to_lowercase().as_str(), "true" | "1" | "yes"),
+        _ => false,
+    }
+}
+
+/// A linked field (type 3) points at another field of the same
+/// item by `linkedId`; resolve it to that field's value so the
+/// data is not dropped. Secrets resolve hidden.
+fn linked_value(item: &Value, linked_id: f64) -> Option<(String, bool)> {
+    let (obj, key, hidden) = match linked_id as i64 {
+        100 => ("login", "username", false),
+        101 => ("login", "password", true),
+        300 => ("card", "cardholderName", false),
+        301 => ("card", "expMonth", false),
+        302 => ("card", "expYear", false),
+        303 => ("card", "code", true),
+        304 => ("card", "brand", false),
+        305 => ("card", "number", true),
+        400 => ("identity", "title", false),
+        401 => ("identity", "middleName", false),
+        402 => ("identity", "address2", false),
+        403 => ("identity", "address3", false),
+        404 => ("identity", "city", false),
+        405 => ("identity", "state", false),
+        406 => ("identity", "postalCode", false),
+        407 => ("identity", "country", false),
+        408 => ("identity", "company", false),
+        409 => ("identity", "email", false),
+        410 => ("identity", "phone", false),
+        411 => ("identity", "ssn", true),
+        412 => ("identity", "username", false),
+        413 => ("identity", "passportNumber", true),
+        414 => ("identity", "licenseNumber", false),
+        415 => ("identity", "firstName", false),
+        416 => ("identity", "lastName", false),
+        _ => return None,
+    };
+    let v = or_default(item.get(obj).and_then(|o| o.get(key)), "");
+    (!v.is_empty()).then_some((v, hidden))
+}
+
+fn append_note_lines(notes: String, lines: &[String]) -> String {
+    if lines.is_empty() {
+        return notes;
+    }
+    let extra = lines.join("\n");
+    if notes.is_empty() {
+        extra
+    } else {
+        format!("{notes}\n\n{extra}")
+    }
+}
+
+/// Partial card expiry (only month or only year) is kept as a
+/// custom field instead of being dropped with the empty slot.
+fn partial_expiry_fields(month: &str, year: &str) -> Vec<CustomField> {
+    let mut out = Vec::new();
+    if !month.is_empty() && year.is_empty() {
+        out.push(field("Card expiry month", month.to_string(), false));
+    }
+    if month.is_empty() && !year.is_empty() {
+        out.push(field("Card expiry year", year.to_string(), false));
+    }
+    out
+}
+
 pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("That Bitwarden export is empty. Export it again and pick the new file.".into());
+        return Err(
+            "That Bitwarden export is empty. Export it again and pick the new file.".into(),
+        );
     }
     if trimmed.starts_with('{') {
         let data: Value = serde_json::from_str(trimmed).map_err(|_| {
@@ -98,6 +190,15 @@ fn import_json(data: &Value) -> Imported {
             }
         }
     }
+    let mut collections = HashMap::new();
+    if let Some(list) = data.get("collections").and_then(Value::as_array) {
+        for c in list {
+            let (id, name) = (js_str(c.get("id")), js_str(c.get("name")));
+            if !id.is_empty() && !name.is_empty() {
+                collections.insert(id, name);
+            }
+        }
+    }
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
     let items = data
@@ -105,6 +206,12 @@ fn import_json(data: &Value) -> Imported {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if items.is_empty() {
+        return Err(
+            "No items were found in that Bitwarden export. Export it again and pick the new file."
+                .into(),
+        );
+    }
     for item in &items {
         if !item.is_object() {
             skipped.push("Skipped one item that couldn't be read.".to_string());
@@ -132,10 +239,32 @@ fn import_json(data: &Value) -> Imported {
                 fs.iter()
                     .filter(|f| f.is_object())
                     .map(|f| {
+                        let ftype = type_num(f.get("type"));
+                        if ftype == Some(3.0) {
+                            // Linked field: resolve to the target
+                            // field's value, or say plainly that it
+                            // was linked — never drop it silently.
+                            let linked_id = type_num(f.get("linkedId"));
+                            let (value, hidden) = linked_id
+                                .and_then(|id| linked_value(item, id))
+                                .unwrap_or_else(|| {
+                                    (
+                                        match linked_id {
+                                            Some(id) => format!(
+                                                "Linked field in Bitwarden (linkedId {})",
+                                                id as i64
+                                            ),
+                                            None => "Linked field in Bitwarden".to_string(),
+                                        },
+                                        false,
+                                    )
+                                });
+                            return field(or_default(f.get("name"), "Linked field"), value, hidden);
+                        }
                         field(
                             or_default(f.get("name"), "Field"),
                             or_default(f.get("value"), ""),
-                            f.get("type").and_then(Value::as_f64) == Some(1.0),
+                            ftype == Some(1.0),
                         )
                     })
                     .collect()
@@ -143,9 +272,32 @@ fn import_json(data: &Value) -> Imported {
             .unwrap_or_default();
         let created = parse_imported_time(item.get("creationDate")).unwrap_or(now);
         let updated = parse_imported_time(item.get("revisionDate")).unwrap_or(created);
-        let favorite = js_truthy(item.get("favorite"));
-        let notes = or_default(item.get("notes"), "");
-        let ty = item.get("type").and_then(Value::as_f64);
+        let favorite = flag(item.get("favorite"));
+        // Things with no entry field of their own are noted in
+        // the notes, not dropped: attachments (the files cannot
+        // come over), collections, and the re-prompt setting.
+        let mut note_lines: Vec<String> = Vec::new();
+        if let Some(list) = item.get("attachments").and_then(Value::as_array) {
+            for a in list.iter().filter(|a| a.is_object()) {
+                let fname = or_default(a.get("fileName"), &or_default(a.get("name"), "file"));
+                note_lines.push(format!("[Bitwarden attachment not imported: {fname}]"));
+            }
+        }
+        if let Some(list) = item.get("collectionIds").and_then(Value::as_array) {
+            for id in list {
+                let id = js_str(Some(id));
+                if !id.is_empty() {
+                    let cname = collections.get(&id).cloned().unwrap_or(id);
+                    note_lines.push(format!("[Bitwarden collection: {cname}]"));
+                }
+            }
+        }
+        if flag(item.get("reprompt")) {
+            note_lines
+                .push("[Master password re-prompt was on for this item in Bitwarden]".to_string());
+        }
+        let notes = append_note_lines(or_default(item.get("notes"), ""), &note_lines);
+        let ty = type_num(item.get("type"));
         let card = item.get("card").filter(|c| js_truthy(Some(c)));
         let identity = item.get("identity").filter(|c| js_truthy(Some(c)));
         let login = item.get("login").filter(|c| js_truthy(Some(c)));
@@ -178,13 +330,21 @@ fn import_json(data: &Value) -> Imported {
             );
             e.cardholder_name = or_default(c.get("cardholderName"), "");
             e.card_number = or_default(c.get("number"), "");
-            let (m, y) = (c.get("expMonth"), c.get("expYear"));
-            e.card_expiry = Some(if js_truthy(m) && js_truthy(y) {
-                format!("{}/{}", pad2(&js_str(m)), last2(&js_str(y)))
+            let (m, y) = (
+                or_default(c.get("expMonth"), ""),
+                or_default(c.get("expYear"), ""),
+            );
+            e.custom_fields.extend(partial_expiry_fields(&m, &y));
+            e.card_expiry = Some(if !m.is_empty() && !y.is_empty() {
+                format!("{}/{}", pad2(&m), last2(&y))
             } else {
                 String::new()
             });
             e.card_cvv = Some(or_default(c.get("code"), ""));
+            let pin = or_default(c.get("pin"), &or_default(c.get("cardPin"), ""));
+            if !pin.is_empty() {
+                e.card_pin = Some(pin);
+            }
             entries.push(e);
         } else if let (Some(4.0), Some(id)) = (ty, identity) {
             let s = |k: &str| or_default(id.get(k), "");
@@ -198,10 +358,9 @@ fn import_json(data: &Value) -> Imported {
                 ("Address 3", "address3"),
                 ("Country", "country"),
             ] {
-                if let Some(Value::String(v)) = id.get(key) {
-                    if !v.is_empty() {
-                        fields.push(field(label, v.clone(), false));
-                    }
+                let v = s(key);
+                if !v.is_empty() {
+                    fields.push(field(label, v, false));
                 }
             }
             let (passport, ssn) = (s("passportNumber"), s("ssn"));
@@ -233,24 +392,19 @@ fn import_json(data: &Value) -> Imported {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let uri_of = |u: &Value| or_default(u.get("uri"), "");
-            let first_uri = uris
-                .first()
-                .filter(|u| js_truthy(Some(u)))
-                .map(uri_of)
-                .unwrap_or_default();
+            // First NON-EMPTY uri is the URL; empty slots in the
+            // list must not shadow the real one.
+            let uri_strings: Vec<String> = uris
+                .iter()
+                .map(|u| match u {
+                    Value::String(s) => s.trim().to_string(),
+                    _ => or_default(u.get("uri"), "").trim().to_string(),
+                })
+                .filter(|u| !u.is_empty())
+                .collect();
+            let first_uri = uri_strings.first().cloned().unwrap_or_default();
             let mut fields = custom;
-            for (i, u) in uris.iter().skip(1).enumerate() {
-                let v = uri_of(u);
-                if !v.is_empty() {
-                    let label = if i == 0 {
-                        "Additional URL".to_string()
-                    } else {
-                        format!("Additional URL {}", i + 1)
-                    };
-                    fields.push(field(label, v, false));
-                }
-            }
+            fields.extend(super::extra_url_fields(uri_strings.get(1..).unwrap_or(&[])));
             let history: Vec<HistoryItem> = item
                 .get("passwordHistory")
                 .and_then(Value::as_array)
@@ -316,12 +470,64 @@ fn import_json(data: &Value) -> Imported {
     Ok(ImportResult { entries, skipped })
 }
 
+/// Bitwarden packs several URIs into one cell, comma-separated.
+/// Split only where the next part actually starts a new URI
+/// (scheme:// or www.), so a comma inside one URL's path/query
+/// does not tear it in half.
+fn split_uri_cell(cell: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = cell.trim();
+    loop {
+        let mut split_at = None;
+        for (i, _) in rest.match_indices(',') {
+            let next = rest[i + 1..].trim_start();
+            let scheme_end = next.find("://");
+            let starts_uri = next.to_lowercase().starts_with("www.")
+                || scheme_end.is_some_and(|e| {
+                    e > 0
+                        && next[..e]
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+                });
+            if starts_uri {
+                split_at = Some(i);
+                break;
+            }
+        }
+        match split_at {
+            Some(i) => {
+                out.push(rest[..i].trim().to_string());
+                rest = rest[i + 1..].trim_start();
+            }
+            None => {
+                if !rest.is_empty() {
+                    out.push(rest.trim().to_string());
+                }
+                break;
+            }
+        }
+    }
+    out.into_iter().filter(|u| !u.is_empty()).collect()
+}
+
 fn import_csv(raw: &str) -> Imported {
-    let rows = parse_rows(raw, true);
+    let mut rows = parse_rows(raw, false);
     if rows.len() < 2 {
         return Err("AetherVault doesn't recognize that file as a Bitwarden export. Check the format you picked above matches the file.".into());
     }
     let cols = Columns::new(&rows[0]);
+    // Own-export marker: the card_pin/tags columns only our
+    // exporter writes. The formula-unsanitize inverse runs ONLY
+    // then — a genuine Bitwarden password starting with "'=" is
+    // the user's real password, not our sanitisation.
+    let own_export = cols.has("card_pin") || cols.has("tags");
+    if own_export {
+        for row in rows.iter_mut().skip(1) {
+            for cell in row.iter_mut() {
+                *cell = unsanitize_cell(cell);
+            }
+        }
+    }
     if !cols.has("name") && !cols.has("login_username") && !cols.has("login_password") {
         return Err("That CSV file doesn't look like a Bitwarden export. Check the format you picked above matches the file.".into());
     }
@@ -339,31 +545,37 @@ fn import_csv(raw: &str) -> Imported {
         };
         let ty = or("type", "login").to_lowercase();
         let name = or("name", "Imported Item");
-        let notes = g("notes");
+        let reprompt = g("reprompt");
+        let notes = append_note_lines(
+            g("notes"),
+            &if reprompt == "1" || reprompt.to_lowercase() == "true" {
+                vec!["[Master password re-prompt was on for this item in Bitwarden]".to_string()]
+            } else {
+                Vec::new()
+            },
+        );
         let folder = g("folder").trim().to_string();
-        let tags = if folder.is_empty() {
+        // Our tags column (JSON array) carries every tag; a plain
+        // tags cell splits on ';'. Otherwise the folder is the tag.
+        let tags_cell = g("tags");
+        let tags: Vec<String> = if cols.has("tags") && !tags_cell.trim().is_empty() {
+            match serde_json::from_str::<Vec<String>>(tags_cell.trim()) {
+                Ok(list) => list,
+                Err(_) => tags_cell
+                    .split(';')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect(),
+            }
+        } else if cols.has("tags") {
+            Vec::new()
+        } else if folder.is_empty() {
             vec![]
         } else {
             vec![folder]
         };
         let fav = g("favorite") == "1" || g("favorite").to_lowercase() == "true";
-        let fields_raw = g("fields");
-        let custom: Vec<CustomField> = if fields_raw.is_empty() {
-            Vec::new()
-        } else {
-            fields_raw
-                .split('\n')
-                .filter_map(|line| {
-                    let sep = line.find(": ")?;
-                    let label = line[..sep].trim();
-                    Some(field(
-                        if label.is_empty() { "Field" } else { label },
-                        &line[sep + 2..],
-                        false,
-                    ))
-                })
-                .collect()
-        };
+        let custom: Vec<CustomField> = decode_fields_cell(&g("fields"));
         match ty.as_str() {
             "note" => entries.push(base(
                 Category::Note,
@@ -385,12 +597,16 @@ fn import_csv(raw: &str) -> Imported {
                 e.cardholder_name = g("card_cardholdername");
                 e.card_number = g("card_number");
                 let (m, y) = (g("card_expmonth"), g("card_expyear"));
+                e.custom_fields.extend(partial_expiry_fields(&m, &y));
                 e.card_expiry = Some(if !m.is_empty() && !y.is_empty() {
                     format!("{}/{}", pad2(&m), last2(&y))
                 } else {
                     String::new()
                 });
                 e.card_cvv = Some(g("card_code"));
+                if cols.has("card_pin") && !g("card_pin").is_empty() {
+                    e.card_pin = Some(g("card_pin"));
+                }
                 entries.push(e);
             }
             "identity" => {
@@ -437,11 +653,18 @@ fn import_csv(raw: &str) -> Imported {
                 entries.push(e);
             }
             _ => {
-                let uris: Vec<String> = g("login_uri")
-                    .split(',')
-                    .map(|u| u.trim().to_string())
-                    .filter(|u| !u.is_empty())
-                    .collect();
+                // Our own export stores exactly one URL in the
+                // cell (commas and all); Bitwarden's packs several.
+                let uris: Vec<String> = if own_export {
+                    let u = g("login_uri").trim().to_string();
+                    if u.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![u]
+                    }
+                } else {
+                    split_uri_cell(&g("login_uri"))
+                };
                 let mut fields = custom;
                 fields.extend(super::extra_url_fields(uris.get(1..).unwrap_or(&[])));
                 let mut e = base(Category::Login, name, fav, tags, notes, fields, now, now);
@@ -585,6 +808,83 @@ mod tests {
             parse_imported_time_str(revised)
         );
         assert_eq!(r.entries[0].created_at, 1_577_934_240_000);
+    }
+
+    #[test]
+    fn json_notes_attachments_collections_reprompt_and_linked_fields() {
+        let data = json!({"encrypted": false,
+            "collections": [{"id": "c1", "name": "Team"}],
+            "items": [{"type": "1", "name": "Linked", "reprompt": 1,
+                "collectionIds": ["c1"],
+                "attachments": [{"fileName": "key.txt", "size": "10"}],
+                "fields": [
+                    {"name": "User again", "type": 3, "linkedId": 100},
+                    {"name": "Pass again", "type": "3", "linkedId": "101"},
+                    {"name": "Mystery link", "type": 3, "linkedId": 999}
+                ],
+                "login": {"username": "alice", "password": "s3cret",
+                          "uris": [{"uri": ""}, {"uri": null},
+                                   {"uri": "https://real.example.com"},
+                                   {"uri": "https://two.example.com"}]}}]});
+        let r = run(&data.to_string());
+        let e = &r.entries[0];
+        assert_eq!(e.url, "https://real.example.com");
+        assert!(e.notes.contains("key.txt"), "{}", e.notes);
+        assert!(e.notes.contains("Team"), "{}", e.notes);
+        assert!(e.notes.contains("re-prompt"), "{}", e.notes);
+        let has = |l: &str, v: &str, h: bool| {
+            e.custom_fields
+                .iter()
+                .any(|f| f.label == l && f.value == v && f.hidden == h)
+        };
+        assert!(has("User again", "alice", false));
+        assert!(has("Pass again", "s3cret", true));
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Mystery link" && f.value.contains("999")));
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "https://two.example.com"));
+    }
+
+    #[test]
+    fn json_partial_card_expiry_and_string_types_are_kept() {
+        let data = json!({"items": [
+            {"type": "card", "name": "Month only",
+             "card": {"number": "4111", "expMonth": "7"}},
+            {"type": "3", "name": "Year only",
+             "card": {"number": "4222", "expYear": 2031}}
+        ]});
+        let r = run(&data.to_string());
+        assert_eq!(r.entries.len(), 2);
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Card expiry month" && f.value == "7"));
+        assert!(r.entries[1]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Card expiry year" && f.value == "2031"));
+    }
+
+    #[test]
+    fn empty_json_is_an_error_not_zero_entries() {
+        assert!(import("{}").is_err());
+        assert!(import("{\"items\": []}").is_err());
+    }
+
+    #[test]
+    fn csv_genuine_apostrophe_password_is_not_unsanitized() {
+        // No own-export marker columns: "'=abc" is the real password.
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,Site,,,,https://x.example.com,user,'=abc,";
+        let r = run(csv);
+        assert_eq!(r.entries[0].password(), "'=abc");
+        // A comma inside one URL does not split it; a second
+        // scheme does.
+        let csv2 = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,Site,,,,\"https://x.example.com/a?b=1,2\",user,pass,";
+        assert_eq!(run(csv2).entries[0].url, "https://x.example.com/a?b=1,2");
     }
 
     #[test]

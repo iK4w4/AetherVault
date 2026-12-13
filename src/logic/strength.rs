@@ -13,8 +13,6 @@ pub struct Strength {
     /// zxcvbn score 0..=4.
     pub score: u8,
     pub label: &'static str,
-    /// log2 of zxcvbn's guess estimate, rounded.
-    pub entropy_bits: u32,
     pub feedback: String,
 }
 
@@ -48,11 +46,9 @@ pub fn evaluate(password: &str, user_inputs: &[&str]) -> Strength {
     } else {
         parts.join(" ")
     };
-    let guesses = result.guesses().max(1) as f64;
     Strength {
         score,
         label: LABELS[score as usize],
-        entropy_bits: guesses.log2().round().max(0.0) as u32,
         feedback,
     }
 }
@@ -67,7 +63,10 @@ pub fn master_password_problem(password: &str, label: &str) -> Option<String> {
     if strength.score >= MASTER_PASSWORD_MIN_SCORE {
         None
     } else {
-        Some(format!("That password is too easy to guess. {}", strength.feedback))
+        Some(format!(
+            "That password is too easy to guess. {}",
+            strength.feedback
+        ))
     }
 }
 
@@ -96,15 +95,24 @@ impl Default for StrengthCache {
     }
 }
 
+/// Length-prefixed cache key: a plain separator join collides
+/// ("a\nb" + ["c"] vs "a" + ["b\nc"]), serving one password's
+/// strength for another.
+fn cache_key(password: &str, user_inputs: &[&str]) -> Key {
+    use std::fmt::Write as _;
+    let mut key = String::with_capacity(password.len() + 32);
+    let _ = write!(key, "{}:", password.len());
+    key.push_str(password);
+    for u in user_inputs {
+        let _ = write!(key, "|{}:", u.len());
+        key.push_str(u);
+    }
+    Key(key)
+}
+
 impl StrengthCache {
     pub fn get(&self, password: &str, user_inputs: &[&str]) -> Strength {
-        let mut key = String::with_capacity(password.len() + 32);
-        key.push_str(password);
-        for u in user_inputs {
-            key.push('\n');
-            key.push_str(u);
-        }
-        let key = Key(key);
+        let key = cache_key(password, user_inputs);
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = map.get(&key) {
             return hit.clone();
@@ -151,6 +159,14 @@ mod tests {
         let candidate = "Tr7!mango#Quiz9";
         assert!(evaluate(candidate, &[]).score >= 2);
         assert_eq!(master_password_problem(candidate, "Master password"), None);
+    }
+
+    #[test]
+    fn cache_keys_do_not_collide_across_the_separator() {
+        assert!(cache_key("a\nb", &["c"]) != cache_key("a", &["b\nc"]));
+        assert!(cache_key("ab", &["c"]) != cache_key("a", &["bc"]));
+        assert!(cache_key("a", &["b", "c"]) != cache_key("a", &["b|c"]));
+        assert!(cache_key("a", &["b"]) == cache_key("a", &["b"]));
     }
 
     #[test]

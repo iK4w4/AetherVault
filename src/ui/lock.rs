@@ -26,7 +26,7 @@ use super::widgets::field::{self, Field};
 use super::widgets::meter::meter;
 use super::widgets::toggle::switch_row;
 use super::wipe;
-use crate::logic::strength;
+use crate::logic::strength::{self, StrengthCache};
 use crate::model::VaultPayload;
 use crate::service::{Service, Unlocked};
 
@@ -111,6 +111,9 @@ pub struct LockScreen {
     boot_job: Job<Result<bool, String>>,
     /// The payload to open once the recovery key card is dismissed.
     pending_open: Option<Value>,
+    /// Cached strength for the setup/restore meters (cleared
+    /// with the inputs; its keys are the typed passwords).
+    strength: StrengthCache,
     /// Last frame's card height, for optical centring.
     card_h: f32,
 }
@@ -148,6 +151,7 @@ impl LockScreen {
             reset_job: Job::default(),
             boot_job: Job::default(),
             pending_open: None,
+            strength: StrengthCache::default(),
             card_h: 440.0,
         };
         s.boot(ctx, svc);
@@ -191,6 +195,7 @@ impl LockScreen {
     }
 
     fn wipe_inputs(&mut self) {
+        self.strength.clear();
         for s in [
             &mut self.password,
             &mut self.recovery,
@@ -709,7 +714,7 @@ impl LockScreen {
         }
         if !self.setup_pw.is_empty() {
             ui.add_space(space::XS);
-            let s = strength::evaluate(&self.setup_pw, &[]);
+            let s = self.strength.get(&self.setup_pw, &[]);
             meter(ui, th, Some(&s), false);
         }
         ui.add_space(space::M);
@@ -834,10 +839,12 @@ impl LockScreen {
     fn restore_form(&mut self, ui: &mut Ui, th: &Theme, svc: &Arc<Service>) {
         let ctx = ui.ctx().clone();
         let busy = self.create_job.busy();
-        let Stage::Restore { backup, exported } = &self.stage else {
+        // Only the small date label is cloned per frame; the
+        // backup itself is cloned once, when Restore is pressed.
+        let Stage::Restore { exported, .. } = &self.stage else {
             return;
         };
-        let (backup, exported) = (backup.clone(), exported.clone());
+        let exported = exported.clone();
         dialogs::title_row(ui, th, Icon::Upload, "Restore From Backup", false);
         super::widgets::text(
             ui,
@@ -878,12 +885,8 @@ impl LockScreen {
         }
         if !self.restore_new.is_empty() {
             ui.add_space(space::XS);
-            meter(
-                ui,
-                th,
-                Some(&strength::evaluate(&self.restore_new, &[])),
-                true,
-            );
+            let s = self.strength.get(&self.restore_new, &[]);
+            meter(ui, th, Some(&s), true);
         }
         if !self.restore_new_error.is_empty() {
             field::message(ui, th.danger, &self.restore_new_error);
@@ -970,6 +973,10 @@ impl LockScreen {
                 Zeroizing::new(self.restore_pw.clone()),
                 Zeroizing::new(self.restore_new.clone()),
             );
+            let Stage::Restore { backup, .. } = &self.stage else {
+                return;
+            };
+            let backup = backup.clone();
             self.create_job = Job::start(&ctx, move || {
                 let raw = svc.import_backup(&backup, &bpw).map_err(|e| (e, 1))?;
                 let payload = VaultPayload::from_json(&raw).to_json();
@@ -1135,7 +1142,7 @@ pub fn save_recovery_file(key: &str, when: &str, notices: &mut Notices) {
         "AetherVault Emergency Recovery Key\n===================================\n\nKeep this key somewhere safe and offline. Printed on paper is a good choice.\nIt replaces any older recovery key for this vault.\n\nRecovery Key: {key}\n{when}: {}",
         crate::vault::backup::iso8601_utc(crate::vault::now_unix())
     ));
-    if std::fs::write(&path, text.as_bytes()).is_err() {
+    if files::write_atomic(&path, text.as_bytes()).is_err() {
         notices.toast(
             "Couldn't save that file. Try again, or copy the key and paste it somewhere safe.",
         );

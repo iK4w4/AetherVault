@@ -2,7 +2,8 @@
 
 pub const ZOOM_MIN: f64 = 0.8;
 pub const ZOOM_MAX: f64 = 1.5;
-pub const ZOOM_DEFAULT: f64 = 1.0;
+/// Fresh installs start at 125 %; a saved choice always wins.
+pub const ZOOM_DEFAULT: f64 = 1.25;
 
 pub fn clamp_zoom(z: f64) -> f64 {
     if !z.is_finite() {

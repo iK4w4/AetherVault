@@ -210,20 +210,31 @@ impl<'a> Field<'a> {
         let response = output.response.response;
         let masked_now = self.password && !revealed;
         if response.secondary_clicked() {
-            response.request_focus();
+            if self.enabled {
+                response.request_focus();
+            }
             if let Some(pos) = response.interact_pointer_pos() {
-                crate::ui::menu::open(ui.ctx(), self.id, pos, masked_now);
+                crate::ui::menu::open(ui.ctx(), self.id, pos, masked_now, self.enabled);
             }
         }
         if let Some(action) = crate::ui::menu::take_action(ui.ctx(), self.id) {
-            crate::ui::menu::apply(
-                ui.ctx(),
-                self.id,
-                self.buf,
-                action,
-                masked_now,
-                self.rows > 1,
-            );
+            // A disabled field (a save in flight) takes no edits,
+            // Paste included. Copy/Select All change nothing.
+            if self.enabled
+                || matches!(
+                    action,
+                    crate::ui::menu::Action::Copy | crate::ui::menu::Action::SelectAll
+                )
+            {
+                crate::ui::menu::apply(
+                    ui.ctx(),
+                    self.id,
+                    self.buf,
+                    action,
+                    masked_now,
+                    self.rows > 1,
+                );
+            }
         }
         if self.focus {
             response.request_focus();

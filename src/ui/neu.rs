@@ -206,10 +206,6 @@ pub fn drop_shadow_shape(rect: Rect, radius: f32, s: Shadow) -> Shape {
 
 /// An inset shadow (`box-shadow: inset x y blur color`), confined
 /// to the rounded rect.
-pub fn inset_shadow(painter: &Painter, rect: Rect, radius: f32, s: Shadow) {
-    painter.add(inset_shadow_shape(rect, radius, s));
-}
-
 pub fn inset_shadow_shape(rect: Rect, radius: f32, s: Shadow) -> Shape {
     cached_shadow(true, rect, radius, s, || {
         let sigma = (s.blur / 2.0).max(0.01);

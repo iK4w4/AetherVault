@@ -11,8 +11,6 @@ use super::super::style::Theme;
 pub struct SliderOut {
     pub changed: bool,
     pub released: bool,
-    pub dragging: bool,
-    pub knob: Rect,
 }
 
 pub fn slider(ui: &mut Ui, th: &Theme, id: Id, value: &mut i32, min: i32, max: i32) -> SliderOut {
@@ -105,10 +103,5 @@ pub fn slider(ui: &mut Ui, th: &Theme, id: Id, value: &mut i32, min: i32, max: i
     resp.widget_info(move || egui::WidgetInfo::slider(true, f64::from(v), "Slider"));
     // A keyboard step commits at once; there is no release to wait for.
     let released = resp.drag_stopped() || resp.clicked() || key_changed;
-    SliderOut {
-        changed,
-        released,
-        dragging: resp.dragged(),
-        knob,
-    }
+    SliderOut { changed, released }
 }

@@ -2,6 +2,18 @@
 //! entry's website). Only http(s) URLs are ever passed here.
 
 pub fn url(url: &str) -> Result<(), String> {
+    // Reject anything that could break out of the quoted
+    // handler argument ShellExecuteW builds, or smuggle a
+    // second token: whitespace, quotes, NUL and other control
+    // characters never belong in a URL (they must be
+    // percent-encoded). This is the last gate before the OS,
+    // whatever produced the string.
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`'))
+    {
+        return Err("That link can't be opened. Only normal web links work.".to_string());
+    }
     let lower = url.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return Err("That link can't be opened. Only normal web links work.".to_string());
@@ -41,4 +53,26 @@ fn open_impl(url: &str) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|_| "Couldn't open that link.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_dangerous_characters_and_schemes() {
+        for bad in [
+            "https://example.com/a b",
+            "https://example.com/\"x\"",
+            "https://example.com/'x'",
+            "https://example.com/\u{0}",
+            "https://example.com/\n",
+            " https://example.com",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "",
+        ] {
+            assert!(url(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
 }

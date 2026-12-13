@@ -66,8 +66,13 @@ pub fn spawn_watchdog(service: std::sync::Arc<Service>, wake: impl Fn() + Send +
             // that landed between the outer check and the lock
             // (the user is actively typing) must not still cost
             // them a lockout.
-            let had_session =
-                service.lock_if(|| due(monotonic_ms(), minutes, LAST_ACTIVITY_MS.load(Ordering::SeqCst)));
+            let had_session = service.lock_if(|| {
+                due(
+                    monotonic_ms(),
+                    minutes,
+                    LAST_ACTIVITY_MS.load(Ordering::SeqCst),
+                )
+            });
             if had_session {
                 clipboard::clear_tracked_secret();
                 crate::log::line("auto-lock: idle timeout reached, session locked");

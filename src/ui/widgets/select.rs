@@ -13,6 +13,24 @@ use super::super::layout::{
 use super::super::neu::{self, Depth};
 use super::super::style::Theme;
 
+fn any_open_id() -> Id {
+    Id::unique("select-any-open")
+}
+
+/// Whether any dropdown is open (its list owns Escape and the
+/// keyboard until it closes).
+pub fn any_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Id>(any_open_id()).is_some())
+}
+
+/// Forget any open dropdown (lock, section change).
+pub fn close_all(ctx: &egui::Context) {
+    if let Some(id) = ctx.data(|d| d.get_temp::<Id>(any_open_id())) {
+        ctx.data_mut(|d| d.remove::<bool>(id.with("open")));
+        ctx.data_mut(|d| d.remove::<Id>(any_open_id()));
+    }
+}
+
 /// Returns the newly chosen index, if any.
 pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize) -> Option<usize> {
     let width = ui.available_width().max(0.0);
@@ -158,10 +176,19 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
                 .rect
                 .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default()))
             && !rect.contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default()));
-        if chosen.is_some() || clicked_outside || ui.input(|i| i.key_pressed(Key::Escape)) {
+        if chosen.is_some()
+            || clicked_outside
+            || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            // Escape is consumed here: it closes the list only.
             open = false;
         }
     }
     ui.data_mut(|d| d.insert_temp(open_id, open));
+    if open {
+        ui.data_mut(|d| d.insert_temp(any_open_id(), id));
+    } else if ui.data(|d| d.get_temp::<Id>(any_open_id())) == Some(id) {
+        ui.data_mut(|d| d.remove::<Id>(any_open_id()));
+    }
     chosen
 }

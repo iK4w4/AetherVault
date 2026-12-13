@@ -50,7 +50,10 @@ pub fn show(ui: &mut Ui, th: &Theme) -> bool {
     // an S gap; both centred on the bar, so mark, name and tag
     // share one baseline row.
     let mark = Rect::from_center_size(
-        Pos2::new(bar.left() + layout::PANE_PAD_X + layout::ICON_COL / 2.0, bar.center().y),
+        Pos2::new(
+            bar.left() + layout::PANE_PAD_X + layout::ICON_COL / 2.0,
+            bar.center().y,
+        ),
         Vec2::splat(layout::ICON_COL),
     );
     // The one brand tile, identical in light and dark (see

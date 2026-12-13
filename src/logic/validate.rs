@@ -86,8 +86,29 @@ pub fn safe_href(url: &str) -> Option<String> {
             && !scheme.contains('.');
         if is_scheme {
             let lower = t.to_lowercase();
-            return (lower.starts_with("http://") || lower.starts_with("https://"))
-                .then(|| t.to_string());
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                return Some(t.to_string());
+            }
+            // host:port with a single-label host (localhost:8080,
+            // nas:5000) is a bare host, not a scheme: a numeric
+            // port right after the colon gives it away.
+            let rest = &t[colon + 1..];
+            let port_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let is_host_port = port_len > 0
+                && rest[port_len..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| matches!(c, '/' | '?' | '#'));
+            if is_host_port {
+                // Local dev servers speak plain http.
+                let scheme = if scheme.eq_ignore_ascii_case("localhost") {
+                    "http"
+                } else {
+                    "https"
+                };
+                return Some(format!("{scheme}://{t}"));
+            }
+            return None;
         }
     }
     Some(format!("https://{t}"))
@@ -110,7 +131,13 @@ mod tests {
             safe_href("example.com:8080/x").as_deref(),
             Some("https://example.com:8080/x")
         );
+        assert_eq!(
+            safe_href("localhost:8080/admin").as_deref(),
+            Some("http://localhost:8080/admin")
+        );
+        assert_eq!(safe_href("nas:5000").as_deref(), Some("https://nas:5000"));
         assert_eq!(safe_href("javascript:alert(1)"), None);
+        assert_eq!(safe_href("data:text/html,x"), None);
         assert_eq!(safe_href("HTTP://x.y").as_deref(), Some("HTTP://x.y"));
         assert_eq!(
             safe_href("github.com").as_deref(),

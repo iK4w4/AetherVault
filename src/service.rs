@@ -18,7 +18,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::logic::strength;
-use crate::vault::{backup, bwimport, clipboard, generator, totp, Session, VaultStore};
+use crate::vault::{backup, clipboard, generator, totp, Session, VaultStore};
 
 /// What an unlock hands back: the payload and the one-time upgrade
 /// notice (format migration or strengthened unlock settings).
@@ -66,13 +66,42 @@ pub fn plain_error(e: &crate::errors::VaultError) -> String {
         // it to show the restore-from-backup guidance.
         E::CorruptVault(_) => "Your vault looks damaged and can't be opened. If you have a backup, restore from it.".to_string(),
         E::InvalidCredentials => "That master password or recovery key isn't right. Check it and try again.".to_string(),
-        E::EncryptionFailed => "Something went wrong while locking your data. Nothing was changed, so try again.".to_string(),
+        // No "nothing was changed" claims (M2): these errors
+        // can surface after a write landed, and telling the
+        // user otherwise is how a changed password gets
+        // forgotten. The engine treats landed-but-unverified
+        // writes as success; anything reaching here is
+        // genuinely uncertain, so the copy says to check.
+        E::EncryptionFailed => "Something went wrong while locking your data. Try again, and check your vault opens before closing the app.".to_string(),
         E::DecryptionFailed => "That couldn't be opened. The password may be wrong, or the file may be damaged. Check the password and try again.".to_string(),
         E::KdfFailed(_) => "Something went wrong while checking that password. Try again.".to_string(),
-        E::Serialization(_) => "Something went wrong while saving. Nothing was changed, so try again.".to_string(),
-        E::InvalidTotpSecret(_) => "That 2FA setup key doesn't work. Check it for typos and try again.".to_string(),
+        E::Serialization(_) => "Something went wrong while saving. Try again, and check your changes are there before closing the app.".to_string(),
+        E::InvalidTotpSecret(msg) => plain_totp_error(msg),
         E::Clipboard(_) => "Couldn't copy that. Try again.".to_string(),
         E::Validation(msg) => plain_validation(msg),
+    }
+}
+
+/// TOTP failures with the actual fix named (L6), instead of
+/// one generic "check for typos" for every cause.
+fn plain_totp_error(msg: &str) -> String {
+    if msg.contains("HOTP") {
+        "That is a counter-based (HOTP) setup key, which AetherVault doesn't support. Use the time-based (TOTP) setup key from the site instead.".to_string()
+    } else if msg.contains("missing secret") || msg.contains("empty secret") {
+        "That 2FA setup key is missing the secret part. Copy the whole key from the site and try again.".to_string()
+    } else if msg.contains("period") {
+        "That 2FA setup key asks for a refresh time AetherVault can't use. Check the key, or enter the secret on its own.".to_string()
+    } else if msg.contains("digits") {
+        "That 2FA setup key asks for a code length AetherVault can't use (6 to 8 digits). Check the key, or enter the secret on its own.".to_string()
+    } else if msg.contains("algorithm") {
+        "That 2FA setup key uses a method AetherVault can't use (SHA1, SHA256 or SHA512). Check the key, or enter the secret on its own.".to_string()
+    } else if msg.contains("only") && msg.contains("bytes") {
+        "That 2FA setup key is too short to be a real one. Check you copied the whole key."
+            .to_string()
+    } else if msg.contains("otpauth") {
+        "That doesn't look like a complete 2FA setup key. Copy the whole key from the site, or enter the secret on its own.".to_string()
+    } else {
+        "That 2FA setup key doesn't work. Check it for typos and try again.".to_string()
     }
 }
 
@@ -87,9 +116,7 @@ fn plain_validation(msg: &str) -> String {
         || msg == "The export is not valid JSON."
     {
         damaged_export.to_string()
-    } else if msg.starts_with("Unsupported export KDF")
-        || msg.starts_with("Export asks for")
-    {
+    } else if msg.starts_with("Unsupported export KDF") || msg.starts_with("Export asks for") {
         "That export uses settings AetherVault can't open. Export it again with the standard settings and try once more.".to_string()
     } else if msg.starts_with("Export is ") && msg.contains("byte limit") {
         "That export file is too large to open.".to_string()
@@ -156,7 +183,8 @@ impl Service {
         let mut guard = self.guard();
         if self.epoch.load(Ordering::SeqCst) != epoch_at_start {
             return Err(
-                "Unlocking was cancelled because the vault was locked or erased. Try again.".to_string(),
+                "Unlocking was cancelled because the vault was locked or erased. Try again."
+                    .to_string(),
             );
         }
         *guard = Some(session);
@@ -195,17 +223,25 @@ impl Service {
             // the recovery key. Roll back like the save-failure
             // path below instead of orphaning the vault.
             self.lock();
-            self.store.erase();
             crate::log::line("vault create rolled back: locked during create");
-            return Err(e);
+            return Err(match self.store.erase() {
+                Ok(()) => e,
+                // M2/M5: the vault exists and its recovery key
+                // was never shown. Say so plainly — the master
+                // password still opens it, and a new recovery
+                // key can be made in Settings.
+                Err(_) => "Your vault was created, but setup was interrupted and it couldn't be removed. Unlock it with the master password you just chose, then make a new recovery key in Settings.".to_string(),
+            });
         }
         // Arm the auto-lock clock like both unlock paths do.
         crate::autolock::note_activity();
         if let Err(e) = self.save(payload) {
             self.lock();
-            self.store.erase();
             crate::log::line("vault create rolled back: first save failed");
-            return Err(e);
+            return Err(match self.store.erase() {
+                Ok(()) => e,
+                Err(_) => "Your vault was created, but setup didn't finish and it couldn't be removed. Unlock it with the master password you just chose, then make a new recovery key in Settings.".to_string(),
+            });
         }
         Ok(Zeroizing::new(recovery_key))
     }
@@ -292,7 +328,10 @@ impl Service {
             return Err("Those changes couldn't be saved. Try again.".to_string());
         }
         if counter.0 > MAX_PAYLOAD_BYTES {
-            return Err("Your vault has grown too large to save. Remove some entries and try again.".to_string());
+            return Err(
+                "Your vault has grown too large to save. Remove some entries and try again."
+                    .to_string(),
+            );
         }
         let mut guard = self.guard();
         let Some(session) = guard.as_mut() else {
@@ -391,33 +430,45 @@ impl Service {
         })
     }
 
-    /// Erase is irreversible, so the credential is verified HERE,
-    /// never trusted from the UI. Shape picks only the order of
-    /// the two checks; the other slot is the fallback. The
-    /// password check is throttled; the recovery check follows
-    /// `unlock_recovery`'s policy (120-bit key, bypasses the
-    /// password lockout, failures never feed it), so a correct
-    /// recovery key can still erase during a password lockout.
+    /// Erase is irreversible, so the credential is verified in
+    /// the engine (`check_erase_credential`), never trusted
+    /// from the UI: either slot proves it, the password check
+    /// is throttled, the recovery check bypasses the password
+    /// lockout, and a damaged-but-provable vault is erasable.
     pub fn erase(&self, secret: &str) -> Outcome<()> {
         self.epoch.fetch_add(1, Ordering::SeqCst);
-        let by_recovery = || self.store.verify_recovery(secret);
-        let by_password = || self.store.verify_password_throttled(secret);
-        let checks: [&dyn Fn() -> bool; 2] =
-            if generator::try_normalize_recovery_key(secret).is_ok() {
-                [&by_recovery, &by_password]
-            } else {
-                [&by_password, &by_recovery]
-            };
-        if !checks.iter().any(|check| check()) {
-            crate::log::line("erase refused: credential check failed");
-            return Err(
-                "That password or recovery key doesn't match this vault, so nothing was erased."
-                    .to_string(),
-            );
+        match self.store.check_erase_credential(secret) {
+            crate::vault::EraseCredential::Proven => {}
+            crate::vault::EraseCredential::Rejected => {
+                crate::log::line("erase refused: credential check failed");
+                return Err(
+                    "That password or recovery key doesn't match this vault, so nothing was erased."
+                        .to_string(),
+                );
+            }
+            crate::vault::EraseCredential::LockedOut => {
+                crate::log::line("erase refused: password lockout active");
+                return Err(
+                    "Too many failed attempts, so AetherVault can't check that password yet. Wait for the lockout to end, or erase with your recovery key instead. Nothing was erased."
+                        .to_string(),
+                );
+            }
+            crate::vault::EraseCredential::Unprovable => {
+                crate::log::line("erase refused: vault too damaged to check credential");
+                return Err(
+                    "Your vault looks damaged, so AetherVault can't check that password or recovery key, and nothing was erased. Restore from a backup if you have one. To start over instead, close AetherVault and delete vault.dat and vault.dat.bak next to the app yourself."
+                        .to_string(),
+                );
+            }
         }
         *self.guard() = None;
         clipboard::clear_tracked_secret();
-        self.store.erase();
+        // M5: a failed delete is a failed erase, reported as
+        // such — never a silent success with copies remaining.
+        self.store.erase().map_err(|e| {
+            crate::log::line(&format!("vault erase incomplete: {e}"));
+            plain_error(&e)
+        })?;
         crate::log::line("vault erased");
         Ok(())
     }
@@ -435,7 +486,8 @@ impl Service {
             return Err("Vault is locked.".to_string());
         }
         let (code, remaining_secs, step) =
-            totp::code_with_params(secret, period, digits, algorithm).map_err(|e| plain_error(&e))?;
+            totp::code_with_params(secret, period, digits, algorithm)
+                .map_err(|e| plain_error(&e))?;
         Ok(TotpReading {
             code: Zeroizing::new(code),
             remaining_secs,
@@ -494,10 +546,7 @@ impl Service {
     /// Persistent copy: recovery keys ONLY, enforced here.
     pub fn copy_persistent(&self, text: &str) -> Outcome<()> {
         if generator::try_normalize_recovery_key(text).is_err() {
-            return Err(
-                "Only the recovery key can be copied that way."
-                    .to_string(),
-            );
+            return Err("Only the recovery key can be copied that way.".to_string());
         }
         clipboard::copy_persistent(text).map_err(|e| plain_error(&e))
     }
@@ -517,7 +566,11 @@ impl Service {
         if json_text.len() > MAX_BW_EXPORT_BYTES {
             return Err("That export file is too large to open.".to_string());
         }
-        bwimport::decrypt_bitwarden_export(json_text, password).map_err(|e| plain_error(&e))
+        // Throttled like backup import (M4): same guessing
+        // surface, same lockout bucket.
+        self.store
+            .decrypt_bitwarden_export_throttled(json_text, password)
+            .map_err(|e| plain_error(&e))
     }
 }
 
@@ -646,5 +699,51 @@ mod tests {
             .unwrap();
         assert_eq!(back["settings"]["theme"], "light");
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn erase_corrupt_vault_with_correct_password_and_unprovable_copy() {
+        // M5 service surface.
+        let (svc, dir) = temp_service("erase-corrupt");
+        svc.create("Tr7!mango#Quiz9", &empty_payload()).unwrap();
+        svc.lock();
+        let path = dir.join("vault.dat");
+        let _ = std::fs::remove_file(dir.join("vault.dat.bak"));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[10] ^= 0xFF; // header damage: parse fails, slot intact
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(svc.erase("Tr7!mango#Quiz9").is_ok());
+        assert!(!svc.vault_exists());
+        // Too damaged to judge: clear plain error, file kept.
+        let (svc, dir) = temp_service("erase-unprovable");
+        svc.create("Tr7!mango#Quiz9", &empty_payload()).unwrap();
+        svc.lock();
+        let path = dir.join("vault.dat");
+        let _ = std::fs::remove_file(dir.join("vault.dat.bak"));
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..60]).unwrap();
+        let err = svc.erase("Tr7!mango#Quiz9").unwrap_err();
+        assert!(err.contains("damaged"), "{err}");
+        assert!(err.contains("nothing was erased"), "{err}");
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plain_error_copy_never_claims_nothing_changed_and_guides_totp() {
+        // M2 copy + L6 TOTP guidance.
+        for e in [
+            crate::errors::VaultError::EncryptionFailed,
+            crate::errors::VaultError::Serialization("x".into()),
+        ] {
+            assert!(!plain_error(&e).contains("Nothing was changed"));
+        }
+        let hotp = plain_error(&crate::errors::VaultError::InvalidTotpSecret(
+            "HOTP (counter-based) URIs are not supported — only TOTP.".into(),
+        ));
+        assert!(hotp.contains("counter-based"), "{hotp}");
+        let digits = plain_error(&crate::errors::VaultError::InvalidTotpSecret(
+            "the URI's digits must be a whole number from 6 to 8".into(),
+        ));
+        assert!(digits.contains("6 to 8"), "{digits}");
     }
 }

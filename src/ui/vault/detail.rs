@@ -68,6 +68,13 @@ impl DetailState {
         }
     }
 
+    /// The copy did not land: drop the "Copied" tick (and the
+    /// 2FA card's, which copies through the same path).
+    pub fn clear_copied(&mut self) {
+        self.copied = None;
+        self.totp.clear_copied();
+    }
+
     pub fn clear(&mut self) {
         self.totp.wipe();
         *self = Self::default();
@@ -138,10 +145,14 @@ fn dots(value: &str) -> String {
 /// the wider "Copied" label so the button never changes width or
 /// right edge when it flips state.
 pub(crate) fn copy_width(ui: &Ui) -> f32 {
-    crate::ui::widgets::galley(ui, "Copied", sans(12.0, Weight::Medium), egui::Color32::WHITE)
-        .size()
-        .x
-        + layout::ICON_S
+    crate::ui::widgets::galley(
+        ui,
+        "Copied",
+        sans(12.0, Weight::Medium),
+        egui::Color32::WHITE,
+    )
+    .size()
+    .x + layout::ICON_S
         + space::XS
         + 2.0 * space::S
         + space::XXS
@@ -175,7 +186,14 @@ fn row(ui: &mut Ui, th: &Theme, st: &mut DetailState, r: Row) -> Option<DetailAc
     let h = (lg.size().y + space::XXS + g.size().y + 2.0 * space::S)
         .max(layout::LIST_ROW_H + space::XS);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    neu::surface(ui.painter(), th, rect, layout::RADIUS_CARD, Depth::Inset, th.bg);
+    neu::surface(
+        ui.painter(),
+        th,
+        rect,
+        layout::RADIUS_CARD,
+        Depth::Inset,
+        th.bg,
+    );
     let top = rect.center().y - (lg.size().y + space::XXS + g.size().y) / 2.0;
     let lgh = lg.size().y;
     // A long custom-field label clips before the buttons.
@@ -271,12 +289,12 @@ fn heading(ui: &mut Ui, th: &Theme, text: &str) {
     // outer edge below them.
     ui.add_space(space::XS);
     let g = crate::ui::widgets::galley(ui, text, sans(12.0, Weight::SemiBold), th.muted);
-    let (r, _) = ui.allocate_exact_size(
-        Vec2::new(g.size().x, layout::TEXT_ROW_H),
-        Sense::hover(),
+    let (r, _) = ui.allocate_exact_size(Vec2::new(g.size().x, layout::TEXT_ROW_H), Sense::hover());
+    ui.painter().galley(
+        Pos2::new(r.left(), r.center().y - g.size().y / 2.0),
+        g,
+        th.muted,
     );
-    ui.painter()
-        .galley(Pos2::new(r.left(), r.center().y - g.size().y / 2.0), g, th.muted);
     ui.add_space(space::XS);
 }
 
@@ -333,7 +351,14 @@ pub fn show(
             ui.horizontal(|ui| {
                 let (av, _) =
                     ui.allocate_exact_size(Vec2::splat(layout::LIST_ROW_H), Sense::hover());
-                neu::surface(ui.painter(), th, av, layout::RADIUS_CARD, Depth::RaisedSm, th.bg);
+                neu::surface(
+                    ui.painter(),
+                    th,
+                    av,
+                    layout::RADIUS_CARD,
+                    Depth::RaisedSm,
+                    th.bg,
+                );
                 let icon = match e.category {
                     Category::Login => Icon::Globe,
                     Category::Card => Icon::CreditCard,
@@ -606,6 +631,7 @@ pub fn show(
                             .clicked()
                         {
                             st.copied = Some(("notes".into(), Instant::now()));
+                            ui.ctx().request_repaint_after(Duration::from_millis(1650));
                             push(Some(DetailAction::CopyField {
                                 spec: "notes".into(),
                                 label: "Notes".into(),
@@ -625,7 +651,14 @@ pub fn show(
                     Vec2::new(ui.available_width(), g.size().y + 2.0 * space::M),
                     Sense::hover(),
                 );
-                neu::surface(ui.painter(), th, r, layout::RADIUS_CARD, Depth::Inset, th.bg);
+                neu::surface(
+                    ui.painter(),
+                    th,
+                    r,
+                    layout::RADIUS_CARD,
+                    Depth::Inset,
+                    th.bg,
+                );
                 ui.painter()
                     .galley(r.min + Vec2::new(layout::CARD_PAD, space::M), g, th.text);
                 ui.add_space(space::S);
@@ -651,7 +684,14 @@ pub fn show(
                     Vec2::new(ui.available_width(), layout::LIST_ROW_H + space::XS),
                     Sense::hover(),
                 );
-                neu::surface(ui.painter(), th, r, layout::RADIUS_CARD, Depth::InsetSm, th.bg);
+                neu::surface(
+                    ui.painter(),
+                    th,
+                    r,
+                    layout::RADIUS_CARD,
+                    Depth::InsetSm,
+                    th.bg,
+                );
                 let g = crate::ui::widgets::galley(
                     ui,
                     "No details saved for this entry yet.",
@@ -694,17 +734,20 @@ pub fn show(
                             th.text,
                         )
                         .size()
-                        .x
-                            + 2.0 * space::S
+                        .x + 2.0 * space::S
                             + space::XXS;
-                        let buttons_w = restore_w
-                            + copy_w
-                            + layout::ICON_BTN_M
-                            + 2.0 * space::XS;
+                        let buttons_w = restore_w + copy_w + layout::ICON_BTN_M + 2.0 * space::XS;
                         let text_right = w - layout::CARD_PAD - buttons_w - space::M;
                         let (r, _) = ui
                             .allocate_exact_size(Vec2::new(w, layout::LIST_ROW_H), Sense::hover());
-                        neu::surface(ui.painter(), th, r, layout::RADIUS_CTRL, Depth::InsetSm, th.bg);
+                        neu::surface(
+                            ui.painter(),
+                            th,
+                            r,
+                            layout::RADIUS_CTRL,
+                            Depth::InsetSm,
+                            th.bg,
+                        );
                         let shown = if revealed {
                             h.password.clone()
                         } else {
@@ -727,10 +770,7 @@ pub fn show(
                             ui,
                             Rect::from_min_max(
                                 Pos2::new(r.left() + layout::CARD_PAD, text_top + line_h),
-                                Pos2::new(
-                                    r.left() + text_right,
-                                    text_top + line_h + date_h,
-                                ),
+                                Pos2::new(r.left() + text_right, text_top + line_h + date_h),
                             ),
                             &format!("Changed {}", crate::platform::time::date_time(h.changed_at)),
                             sans(11.0, Weight::Regular),
@@ -761,6 +801,7 @@ pub fn show(
                             .clicked()
                         {
                             st.copied = Some((key.clone(), Instant::now()));
+                            ui.ctx().request_repaint_after(Duration::from_millis(1650));
                             action = Some(DetailAction::CopyField {
                                 spec: key.clone(),
                                 label: "Old password".into(),
@@ -778,8 +819,8 @@ pub fn show(
                         .icon_size(layout::ICON_S)
                         .size(layout::BTN_H_XS, 0.0, layout::RADIUS_S)
                         .color(th.muted)
-                            .show_at(ui, th, eye, egui::Id::unique(("hist-eye", i)))
-                            .clicked()
+                        .show_at(ui, th, eye, egui::Id::unique(("hist-eye", i)))
+                        .clicked()
                         {
                             if revealed {
                                 st.revealed.remove(&key);

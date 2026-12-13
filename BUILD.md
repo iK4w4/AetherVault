@@ -22,13 +22,25 @@ Output: `target/x86_64-pc-windows-gnu/release/AetherVault.exe`.
 
 Tests and lints (any platform):
 
+    cargo fmt --check
     cargo test --locked --release
     cargo clippy --locked --all-targets -- -D warnings
-    cargo audit
+    cargo audit --deny warnings --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
+
+The audit command is the CI policy: any advisory warning fails,
+except the three documented allowances above (`zvariant`,
+`zbus_names` and `zvariant_derive`, unmaintained as standalone
+crates since they merged into zbus 6; they enter only through
+the Linux dependency graph, never the shipped Windows exe).
+CI runs the same checks on Windows and Linux, plus a release
+build whose exe version info must match `Cargo.toml`.
 
 Nothing is downloaded at runtime. Fonts, icons, the EFF word list
 and the 2FA domain list are compiled into the exe.
 
-Never commit a vault: `vault.dat`, `vault.dat.bak` and
-`*.aevbackup` are in `.gitignore` on purpose. Keep your real vault
-out of any repository.
+Never commit a vault: `vault.dat`, `vault.dat.bak`,
+`*.aevbackup`, `vault.throttle.json`, `.vault.*.tmp`,
+`aethervault.log` and `aethervault.log.old` are in `.gitignore`
+on purpose (the frozen backup fixtures under `tests/fixtures/`
+are the one exception). Keep your real vault out of any
+repository.

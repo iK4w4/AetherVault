@@ -19,8 +19,17 @@ use crate::service::Service;
 /// inside the body own the shared pane padding/gaps (vault
 /// layout), with the compact credit strip aligned to those pane
 /// edges. Notices inset by the same pane margin (see notices).
+/// Target logical size (egui points) at any zoom: the OS
+/// window grows with the saved zoom so the layout the user
+/// picked zoom for is the layout they get — at the fresh
+/// 125 % default the sidebar still opens full and airy
+/// instead of folding to a rail. Capped so the window fits
+/// a 1080p screen; past the cap the responsive stages take
+/// over.
 const WINDOW_W: f32 = 1180.0;
-const WINDOW_H: f32 = 780.0;
+const WINDOW_H: f32 = 900.0;
+const WINDOW_MAX_W: f32 = 1500.0;
+const WINDOW_MAX_H: f32 = 1060.0;
 const WINDOW_MIN_W: f32 = 920.0;
 const WINDOW_MIN_H: f32 = 620.0;
 
@@ -79,6 +88,8 @@ impl AetherApp {
             v.wipe();
         }
         self.notices.clear_pill();
+        super::menu::close(ctx);
+        super::widgets::select::close_all(ctx);
         self.screen = Screen::Lock(Box::new(LockScreen::new(ctx, &self.svc)));
     }
 
@@ -325,11 +336,16 @@ pub fn run(started: Instant) {
         return;
     }
     let svc = Arc::new(Service::new(crate::vault::vault_path()));
+    let zoom = Prefs::load().zoom as f32;
+    let inner = [
+        (WINDOW_W * zoom).min(WINDOW_MAX_W),
+        (WINDOW_H * zoom).min(WINDOW_MAX_H),
+    ];
     let (rgba, w, h) = crate::platform::icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(super::WINDOW_TITLE)
-            .with_inner_size([WINDOW_W, WINDOW_H])
+            .with_inner_size(inner)
             .with_min_inner_size([WINDOW_MIN_W, WINDOW_MIN_H])
             .with_decorations(false)
             .with_icon(egui::IconData {

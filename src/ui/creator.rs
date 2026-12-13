@@ -1,4 +1,4 @@
-//! The credit line — "v2.0.1 · Made by iK4w4" with Telegram and
+//! The credit line — "v<version> · Made by iK4w4" with Telegram and
 //! GitHub buttons — and the always-visible support handle.
 //!
 //! One style everywhere, matching the sidebar footer's credit
@@ -183,9 +183,8 @@ pub fn credit_inline(ui: &mut Ui, th: &Theme, notices: &mut Notices) {
     let right = row.right() - layout::PANE_PAD_X;
     // Credit gets what is left after support, the icon pair
     // and the gaps between the three groups.
-    let credit_w = text_width(ui, &line, Weight::Medium, th.muted).min(
-        (right - left - support_w - ICON_PAIR_W - space::M - space::XS).max(0.0),
-    );
+    let credit_w = text_width(ui, &line, Weight::Medium, th.muted)
+        .min((right - left - support_w - ICON_PAIR_W - space::M - space::XS).max(0.0));
     super::widgets::text_in(
         ui,
         Rect::from_min_size(

@@ -125,30 +125,79 @@ pub fn import(raw: &str) -> Imported {
             };
         }
         let group = g(map.group).trim().to_string();
+        // TOTP Seed column (KeePassXC and friends) fills the
+        // TOTP slot; it must not land as a plain searchable
+        // custom field.
+        let seed = ["totp seed", "totpseed", "totp_seed", "otp seed"]
+            .into_iter()
+            .map(&g)
+            .find(|v| !v.trim().is_empty())
+            .unwrap_or_default();
+        let mut totp_value = g(map.totp);
         let mut extra = Vec::new();
-        if map.kind == Kind::KeePassXc {
-            // Extra columns are KeePassXC custom attributes; keep
-            // them as custom fields instead of dropping them. The
-            // icon column is KeePassXC's own artwork, not user data.
-            const KNOWN: &[&str] = &[
-                "group",
-                "title",
+        if totp_value.trim().is_empty() && !seed.is_empty() {
+            totp_value = seed.clone();
+        } else if !seed.is_empty() && seed.trim() != totp_value.trim() {
+            extra.push(field("TOTP Seed", seed.clone(), true));
+        }
+        // Preserve everything the mapping does not consume:
+        // unknown columns, duplicate headers (2nd+ occurrence —
+        // Columns::get only ever reads the first), and cells
+        // beyond the header row. Sensitive-looking columns are
+        // hidden so they stay out of search.
+        {
+            let mut consumed: Vec<&str> = vec![
                 "username",
                 "password",
                 "url",
-                "notes",
-                "totp",
-                "icon",
+                "timecreated",
+                "timelastused",
+                "timepasswordchanged",
                 "created",
                 "last modified",
+                "totp seed",
+                "totpseed",
+                "totp_seed",
+                "otp seed",
             ];
-            for (lower, orig) in cols.headers() {
-                if KNOWN.contains(&lower) {
+            for k in [map.title, map.notes, map.totp, map.group, map.fav] {
+                if !k.is_empty() {
+                    consumed.push(k);
+                }
+            }
+            match map.kind {
+                // Icon is KeePassXC's own artwork, not user data.
+                Kind::KeePassXc => consumed.push("icon"),
+                Kind::Firefox => consumed.extend(["httprealm", "formactionorigin"]),
+                Kind::Dashlane => consumed.extend(["username2", "username3"]),
+                _ => {}
+            }
+            let sensitive = |lower: &str| {
+                ["password", "totp", "otp", "secret", "pin", "cvv"]
+                    .iter()
+                    .any(|n| lower.contains(n))
+            };
+            let mut seen: Vec<&str> = Vec::new();
+            for (idx, (lower, orig)) in cols.headers().enumerate() {
+                let duplicate = seen.contains(&lower);
+                seen.push(lower);
+                if !duplicate && consumed.contains(&lower) {
                     continue;
                 }
-                let v = g(lower);
+                let v = r.get(idx).cloned().unwrap_or_default();
+                if v.is_empty() {
+                    continue;
+                }
+                let label = if orig.is_empty() {
+                    format!("Extra column {}", idx + 1)
+                } else {
+                    orig.to_string()
+                };
+                extra.push(field(label, v, sensitive(lower)));
+            }
+            for (idx, v) in r.iter().enumerate().skip(cols.headers().count()) {
                 if !v.is_empty() {
-                    extra.push(field(orig.to_string(), v, false));
+                    extra.push(field(format!("Extra column {}", idx + 1), v.clone(), false));
                 }
             }
         }
@@ -204,7 +253,7 @@ pub fn import(raw: &str) -> Imported {
         e.username = username;
         e.password = Some(password);
         e.url = url;
-        e.totp_secret = Some(normalize_totp(&g(map.totp)));
+        e.totp_secret = Some(normalize_totp(&totp_value));
         e.password_updated_at = Some(pw_updated);
         e.created_at = created;
         e.updated_at = updated;
@@ -358,6 +407,48 @@ mod tests {
             vec!["A Site", "B Site"]
         );
         assert_eq!(r.entries[1].password(), "bpass");
+    }
+
+    #[test]
+    fn totp_seed_column_fills_the_totp_slot() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP Seed,TOTP Settings",
+            "Web,K Site,kuser,kpass,https://k.example.com,note,JBSWY3DPEHPK3PXP,30;6",
+        ]);
+        assert_eq!(r.entries[0].totp(), "JBSWY3DPEHPK3PXP");
+        // The seed is not duplicated as a plain custom field.
+        assert!(!r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "JBSWY3DPEHPK3PXP" && !f.hidden));
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "TOTP Settings" && f.value == "30;6"));
+    }
+
+    #[test]
+    fn extra_cells_and_duplicate_headers_are_preserved() {
+        let r = run(&[
+            "name,url,username,password,note,note",
+            "C Site,https://c.example.com,cuser,cpass,first note,second note,overflow-cell",
+        ]);
+        let e = &r.entries[0];
+        assert_eq!(e.notes, "first note");
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "note" && f.value == "second note"));
+        assert!(e.custom_fields.iter().any(|f| f.value == "overflow-cell"));
+        // Unknown columns on other formats are kept too.
+        let r2 = run(&[
+            "url,username,password,extra,name,grouping,fav,Recovery Code",
+            "https://l.example.com,luser,lpass,lnote,L Site,LG,1,RC-123",
+        ]);
+        assert!(r2.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Recovery Code" && f.value == "RC-123"));
     }
 
     #[test]

@@ -10,18 +10,39 @@ use unicode_normalization::UnicodeNormalization;
 use crate::model::VaultEntry;
 
 pub fn normalize(input: &str) -> String {
-    input
-        .nfkd()
-        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
-        .map(|c| match c {
-            'ي' => 'ی',
-            'ك' => 'ک',
-            '٠'..='٩' => char::from(b'0' + (c as u32 - 0x660) as u8),
-            '۰'..='۹' => char::from(b'0' + (c as u32 - 0x6f0) as u8),
-            other => other,
-        })
-        .flat_map(char::to_lowercase)
-        .collect()
+    let mut out = String::with_capacity(input.len());
+    for c in input.nfkd() {
+        // Combining marks, Arabic vowel marks, tatweel and the
+        // zero-width joiners Persian/Arabic text is typed with
+        // (ZWNJ in می‌خواهم) carry no search meaning.
+        if ('\u{300}'..='\u{36f}').contains(&c)
+            || ('\u{64b}'..='\u{65f}').contains(&c)
+            || ('\u{6d6}'..='\u{6ed}').contains(&c)
+            || matches!(c, '\u{640}' | '\u{200c}' | '\u{200d}' | '\u{670}')
+        {
+            continue;
+        }
+        match c {
+            'ي' | 'ى' | 'ئ' => out.push('ی'),
+            'ك' => out.push('ک'),
+            // Alef variants all fold to plain alef; teh marbuta
+            // to heh; waw-with-hamza to waw.
+            'آ' | 'أ' | 'إ' | 'ٱ' => out.push('ا'),
+            'ة' => out.push('ه'),
+            'ؤ' => out.push('و'),
+            '٠'..='٩' => out.push(char::from(b'0' + (c as u32 - 0x660) as u8)),
+            '۰'..='۹' => out.push(char::from(b'0' + (c as u32 - 0x6f0) as u8)),
+            // Letters NFKD does not decompose.
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'æ' | 'Æ' => out.push_str("ae"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            'ø' | 'Ø' => out.push('o'),
+            'ł' | 'Ł' => out.push('l'),
+            'đ' | 'Đ' => out.push('d'),
+            other => out.extend(other.to_lowercase()),
+        }
+    }
+    out
 }
 
 struct Field {
@@ -62,10 +83,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // `get`, not `[..4]`: a URL starting with multi-byte characters
     // (reachable via import) has no char boundary at byte 4, and
     // slicing there panicked every frame, blanking the vault screen.
-    let url = if url
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case("www."))
-    {
+    let url = if url.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
         &url[4..]
     } else {
         url
@@ -115,10 +133,15 @@ fn score(fields: &Indexed, tokens: &[String]) -> Option<u32> {
 }
 
 pub fn tokens(query: &str) -> Vec<String> {
-    normalize(query)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect()
+    // Dedupe (order kept): "bank bank" must not double-count in
+    // the score or require the token twice.
+    let mut out: Vec<String> = Vec::new();
+    for t in normalize(query).split_whitespace() {
+        if !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
 }
 
 /// Filter + rank `candidates` (indices into `index`) for `query`.
@@ -169,6 +192,17 @@ mod tests {
     #[test]
     fn folds_arabic_indic_and_persian_digits() {
         assert_eq!(normalize("١٢٣ ۴۵۶"), "123 456");
+    }
+
+    #[test]
+    fn folds_zwnj_alef_teh_tatweel_and_latin_ligature_letters() {
+        // ZWNJ-joined Persian matches the joined spelling.
+        assert_eq!(normalize("می‌خواهم"), normalize("میخواهم"));
+        assert_eq!(normalize("أحمد إبراهيم آدم"), normalize("احمد ابراهيم ادم"));
+        assert_eq!(normalize("مدرسة"), normalize("مدرسه"));
+        assert_eq!(normalize("کتـــاب"), normalize("کتاب"));
+        assert_eq!(normalize("Straße Æsop Øya Łódź"), "strasse aesop oya lodz");
+        assert_eq!(tokens("bank Bank bank"), vec!["bank".to_string()]);
     }
 
     #[test]

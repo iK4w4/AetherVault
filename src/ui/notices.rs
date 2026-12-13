@@ -49,7 +49,16 @@ pub struct Notices {
 }
 
 impl Notices {
+    fn sticky_up(&self) -> bool {
+        self.toast.as_ref().is_some_and(|t| t.until.is_none())
+    }
+
     pub fn toast(&mut self, message: impl Into<String>) {
+        // A sticky toast (a failed save) stays until dismissed;
+        // an ordinary toast must not replace it.
+        if self.sticky_up() {
+            return;
+        }
         self.toast = Some(Toast {
             message: message.into(),
             action: None,
@@ -58,6 +67,9 @@ impl Notices {
     }
 
     pub fn toast_action(&mut self, message: impl Into<String>, label: &str, action: ToastAction) {
+        if self.sticky_up() {
+            return;
+        }
         self.toast = Some(Toast {
             message: message.into(),
             action: Some((label.to_string(), action)),
@@ -292,5 +304,30 @@ impl Notices {
             }
         }
         (action, cleared)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sticky_toast_is_not_overwritten_by_a_plain_one() {
+        let mut n = Notices::default();
+        n.sticky("save failed", Some(("Lock", ToastAction::Relock)));
+        n.toast("copied");
+        n.toast_action("moved", "Undo", ToastAction::UndoTrash("x".into()));
+        assert_eq!(n.toast.as_ref().unwrap().message, "save failed");
+        // A newer sticky may replace it.
+        n.sticky("still failing", None);
+        assert_eq!(n.toast.as_ref().unwrap().message, "still failing");
+    }
+
+    #[test]
+    fn plain_toast_replaces_plain_toast() {
+        let mut n = Notices::default();
+        n.toast("one");
+        n.toast("two");
+        assert_eq!(n.toast.as_ref().unwrap().message, "two");
     }
 }

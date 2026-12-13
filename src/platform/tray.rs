@@ -32,6 +32,19 @@ impl TrayEvents {
     }
 }
 
+/// The tray window's unique class and title. The single-instance
+/// poke (platform::instance) finds the running app by THESE —
+/// never by the bare app title, which any other window could
+/// also carry.
+#[cfg(windows)]
+pub(crate) const TRAY_CLASS: &str = "AetherVaultTrayWindow";
+#[cfg(windows)]
+pub(crate) const TRAY_TITLE: &str = "AetherVault Tray";
+/// Second instance → tray thread: show the app window
+/// (WM_APP + 5; the tray's own messages live in `win`).
+#[cfg(windows)]
+pub(crate) const WM_TRAY_POKE: u32 = 0x8000 + 5;
+
 #[cfg(windows)]
 mod win {
     use std::cell::Cell;
@@ -48,17 +61,18 @@ mod win {
     };
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
-        NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+        NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-        GetMessageW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SetMenuDefaultItem,
-        ShowWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDI_APPLICATION,
-        MF_SEPARATOR, MF_STRING, MSG, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
+        GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, KillTimer, LoadIconW,
+        LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SendMessageTimeoutW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindow,
+        TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON,
+        LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
+        WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     use super::TrayEvents;
@@ -71,6 +85,10 @@ mod win {
     const WM_TRAY_HIDE: u32 = WM_APP + 3;
     /// UI thread → tray thread: remove the icon and exit (posted).
     const WM_TRAY_QUIT: u32 = WM_APP + 4;
+    /// Second instance → tray thread: show the app window.
+    const WM_TRAY_POKE: u32 = super::WM_TRAY_POKE;
+    /// Reconcile retry timer (desired vs actual icon state).
+    const TIMER_RECONCILE: usize = 1;
 
     /// Keyboard Enter/Space on the icon (NOTIFYICON_VERSION_4).
     /// windows-sys names NIN_SELECT but not its +1 sibling.
@@ -98,6 +116,12 @@ mod win {
         /// the app falls back to minimising instead of hiding into
         /// nothing.
         failed: AtomicBool,
+        /// Desired icon visibility, set by the UI thread before
+        /// it asks. The tray thread reconciles the shell state
+        /// towards this (including on a retry timer), so a
+        /// failed NIM_ADD/NIM_DELETE or an Explorer restart
+        /// cannot leave the icon desynced from the window.
+        desired_visible: AtomicBool,
     }
 
     /// Tray-thread-only state. Reached from the window procedure via
@@ -106,6 +130,7 @@ mod win {
     struct State {
         events: Arc<TrayEvents>,
         wake: Arc<dyn Fn() + Send + Sync>,
+        shared: Arc<Shared>,
         /// Registered "TaskbarCreated" message (Explorer restart).
         taskbar_created: Cell<u32>,
         icon: Cell<HICON>,
@@ -113,6 +138,19 @@ mod win {
         /// be destroyed.
         icon_owned: Cell<bool>,
         icon_added: Cell<bool>,
+        /// NIM_SETVERSION(NOTIFYICON_VERSION_4) succeeded for the
+        /// current icon. Under VERSION_4 the shell sends
+        /// WM_CONTEXTMENU / NIN_SELECT; in legacy mode it sends
+        /// WM_RBUTTONUP / WM_LBUTTONUP. Handling both pairs
+        /// unconditionally double-fires (two menus / show+menu)
+        /// whenever the shell sends both, so exactly one pair
+        /// is honoured, chosen by this flag.
+        version4: Cell<bool>,
+        /// A popup menu is tracking; re-entrant callbacks during
+        /// its modal loop must not stack a second menu.
+        menu_open: Cell<bool>,
+        /// Reconcile-timer attempts since the last success.
+        reconcile_attempts: Cell<u32>,
     }
 
     thread_local! {
@@ -145,6 +183,7 @@ mod win {
             let shared = Arc::new(Shared {
                 hwnd: AtomicUsize::new(0),
                 failed: AtomicBool::new(false),
+                desired_visible: AtomicBool::new(false),
             });
             let thread_shared = shared.clone();
             let thread_events = events.clone();
@@ -167,6 +206,7 @@ mod win {
         /// and answers, so a failure here still lets the caller fall
         /// back to minimising instead of hiding into nothing.
         pub fn show(&mut self) -> Result<(), String> {
+            self.shared.desired_visible.store(true, Ordering::SeqCst);
             // The thread normally came up long before the first hide;
             // wait briefly in case it has not.
             let mut hwnd = self.shared.hwnd.load(Ordering::SeqCst);
@@ -178,6 +218,7 @@ mod win {
                 hwnd = self.shared.hwnd.load(Ordering::SeqCst);
             }
             if hwnd == 0 {
+                self.shared.desired_visible.store(false, Ordering::SeqCst);
                 let msg = "tray thread is not running".to_string();
                 crate::log::line(&format!("tray: show failed: {msg}"));
                 return Err(msg);
@@ -196,30 +237,64 @@ mod win {
                     &mut result,
                 )
             };
-            if sent == 0 {
-                let msg = format!("tray thread did not answer (error {})", unsafe {
-                    GetLastError()
-                });
+            if sent == 0 || result == 0 {
+                // The caller falls back to minimising, so the
+                // icon must not appear later via the reconcile
+                // timer: drop the desired state and clean up
+                // any partial add.
+                self.shared.desired_visible.store(false, Ordering::SeqCst);
+                // SAFETY: posted to our own tray window; no payload.
+                unsafe { PostMessageW(hwnd as HWND, WM_TRAY_HIDE, 0, 0) };
+                let msg = if sent == 0 {
+                    format!("tray thread did not answer (error {})", unsafe {
+                        GetLastError()
+                    })
+                } else {
+                    "tray icon could not be added".to_string()
+                };
                 crate::log::line(&format!("tray: show failed: {msg}"));
                 return Err(msg);
-            }
-            if result == 0 {
-                return Err("tray icon could not be added".to_string());
             }
             Ok(())
         }
 
         pub fn hide(&mut self) {
+            self.shared.desired_visible.store(false, Ordering::SeqCst);
             let hwnd = self.shared.hwnd.load(Ordering::SeqCst);
-            if hwnd != 0 {
-                // SAFETY: posted to our own tray window; no payload.
-                unsafe { PostMessageW(hwnd as HWND, WM_TRAY_HIDE, 0, 0) };
+            if hwnd == 0 {
+                return;
+            }
+            // Synchronous, like show: a posted hide could be
+            // overtaken by a sent show (sent messages are
+            // processed before queued posted ones), leaving the
+            // window hidden with no icon. The timeout keeps a
+            // hung tray thread from blocking the UI; the desired
+            // state + reconcile timer still converge the icon.
+            let mut result: usize = 0;
+            // SAFETY: hwnd is the tray thread's window.
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    hwnd as HWND,
+                    WM_TRAY_HIDE,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG,
+                    2000,
+                    &mut result,
+                )
+            };
+            if sent == 0 {
+                crate::log::line(&format!(
+                    "tray: hide not answered (error {}); reconcile will retry",
+                    unsafe { GetLastError() }
+                ));
             }
         }
     }
 
     impl Drop for Tray {
         fn drop(&mut self) {
+            self.shared.desired_visible.store(false, Ordering::SeqCst);
             let hwnd = self.shared.hwnd.load(Ordering::SeqCst);
             if hwnd != 0 {
                 // SAFETY: posted to our own tray window; no payload.
@@ -236,9 +311,29 @@ mod win {
         events: Arc<TrayEvents>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) {
+        // Any exit — pump end, early failure, or a panic in the
+        // window procedure — marks the tray failed, so `show`
+        // fails fast and the app minimises instead of hiding
+        // into a tray that is no longer there.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tray_thread_inner(&shared, events, wake)
+        }));
+        if result.is_err() {
+            crate::log::line("tray: thread panicked");
+        }
+        shared.hwnd.store(0, Ordering::SeqCst);
+        shared.failed.store(true, Ordering::SeqCst);
+        crate::log::line("tray: thread exited");
+    }
+
+    fn tray_thread_inner(
+        shared: &Arc<Shared>,
+        events: Arc<TrayEvents>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) {
         // SAFETY: null name = this process's executable module.
         let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
-        let class_name = wide("AetherVaultTrayWindow");
+        let class_name = wide(super::TRAY_CLASS);
         // SAFETY: zeroed WNDCLASSW with the fields below set; the
         // class name outlives the registration call.
         let atom = unsafe {
@@ -262,7 +357,7 @@ mod win {
         // needs for correct dismissal. WS_EX_TOOLWINDOW keeps it
         // out of the taskbar and Alt-Tab. The title deliberately
         // differs from the app window's, which is found by title.
-        let title = wide("AetherVault Tray");
+        let title = wide(super::TRAY_TITLE);
         // SAFETY: registered class, NUL-terminated strings, no parent.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -304,10 +399,14 @@ mod win {
             *s.borrow_mut() = Some(Rc::new(State {
                 events,
                 wake,
+                shared: shared.clone(),
                 taskbar_created: Cell::new(taskbar_created),
                 icon: Cell::new(null_mut()),
                 icon_owned: Cell::new(false),
                 icon_added: Cell::new(false),
+                version4: Cell::new(false),
+                menu_open: Cell::new(false),
+                reconcile_attempts: Cell::new(0),
             }));
         });
         shared.hwnd.store(hwnd as usize, Ordering::SeqCst);
@@ -332,9 +431,7 @@ mod win {
                 DispatchMessageW(&msg);
             }
         }
-        shared.hwnd.store(0, Ordering::SeqCst);
         STATE.with(|s| *s.borrow_mut() = None);
-        crate::log::line("tray: thread exited");
     }
 
     // Safe fn: coerces to the unsafe WNDPROC pointer type, and the
@@ -346,19 +443,43 @@ mod win {
         };
         match msg {
             WM_TRAY_CALLBACK => {
-                // NOTIFYICON_VERSION_4: the event is the low word of
-                // lParam (the high word carries the icon id).
+                // The event is the low word of lParam (the high
+                // word carries the icon id under VERSION_4).
+                // Honour exactly one click pair: under VERSION_4
+                // the shell sends WM_CONTEXTMENU / NIN_SELECT,
+                // in legacy mode WM_RBUTTONUP / WM_LBUTTONUP.
+                // Handling both pairs double-fires the menu
+                // (and show) when the shell sends both.
+                let version4 = state.version4.get();
                 match (lparam as u32) & 0xFFFF {
-                    WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => {
+                    WM_CONTEXTMENU if version4 => show_menu(&state, hwnd),
+                    WM_RBUTTONUP if !version4 => show_menu(&state, hwnd),
+                    NIN_SELECT | NIN_KEYSELECT if version4 => {
                         crate::log::line("tray: left click");
                         do_show(&state);
                     }
-                    WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(&state, hwnd),
+                    WM_LBUTTONUP if !version4 => {
+                        crate::log::line("tray: left click");
+                        do_show(&state);
+                    }
                     _ => {}
                 }
                 0
             }
+            WM_TRAY_POKE => {
+                // A second launch found us by our unique class
+                // and title and asks for the window back.
+                crate::log::line("tray: poke from second instance");
+                do_show(&state);
+                0
+            }
+            WM_TIMER if wparam == TIMER_RECONCILE => {
+                reconcile(&state, hwnd);
+                0
+            }
             WM_TRAY_SHOW => {
+                state.shared.desired_visible.store(true, Ordering::SeqCst);
+                state.reconcile_attempts.set(0);
                 if add_icon(&state, hwnd) {
                     1
                 } else {
@@ -366,8 +487,13 @@ mod win {
                 }
             }
             WM_TRAY_HIDE => {
-                remove_icon(&state, hwnd);
-                0
+                state.shared.desired_visible.store(false, Ordering::SeqCst);
+                state.reconcile_attempts.set(0);
+                if remove_icon(&state, hwnd) {
+                    1
+                } else {
+                    0
+                }
             }
             WM_TRAY_QUIT => {
                 remove_icon(&state, hwnd);
@@ -390,9 +516,13 @@ mod win {
             }
             _ if msg != 0 && msg == state.taskbar_created.get() => {
                 crate::log::line("tray: Explorer restarted (TaskbarCreated)");
-                if state.icon_added.get() {
-                    // The shell forgot the icon; add it again.
-                    state.icon_added.set(false);
+                // The shell forgot the icon (and its version).
+                state.icon_added.set(false);
+                state.version4.set(false);
+                if state.shared.desired_visible.load(Ordering::SeqCst) {
+                    state.reconcile_attempts.set(0);
+                    // add_icon schedules reconcile retries itself
+                    // if the shell is not ready yet.
                     add_icon(&state, hwnd);
                 }
                 0
@@ -418,9 +548,49 @@ mod win {
         data
     }
 
+    /// Drive the shell icon towards the desired state; called
+    /// by the retry timer after any NIM_* failure.
+    fn reconcile(state: &State, hwnd: HWND) {
+        let desired = state.shared.desired_visible.load(Ordering::SeqCst);
+        let done = if desired {
+            state.icon_added.get() || add_icon(state, hwnd)
+        } else {
+            !state.icon_added.get() || remove_icon(state, hwnd)
+        };
+        if done {
+            state.reconcile_attempts.set(0);
+            // SAFETY: our own window and timer id.
+            unsafe { KillTimer(hwnd, TIMER_RECONCILE) };
+        }
+        // On failure add_icon/remove_icon already scheduled the
+        // next attempt (or gave up after the cap).
+    }
+
+    fn schedule_reconcile(state: &State, hwnd: HWND) {
+        let attempts = state.reconcile_attempts.get() + 1;
+        state.reconcile_attempts.set(attempts);
+        if attempts > 10 {
+            crate::log::line("tray: icon state could not be reconciled; giving up");
+            // SAFETY: our own window and timer id.
+            unsafe { KillTimer(hwnd, TIMER_RECONCILE) };
+            return;
+        }
+        // SAFETY: our own window; WM_TIMER arrives in wnd_proc.
+        unsafe { SetTimer(hwnd, TIMER_RECONCILE, 1000, None) };
+    }
+
     fn add_icon(state: &State, hwnd: HWND) -> bool {
-        if state.icon_added.get() {
-            return true;
+        // Retry TaskbarCreated registration if it failed at
+        // startup: without it an Explorer restart drops the
+        // icon for good.
+        if state.taskbar_created.get() == 0 {
+            let name = wide("TaskbarCreated");
+            // SAFETY: NUL-terminated registered-message name.
+            let msg = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+            if msg != 0 {
+                state.taskbar_created.set(msg);
+                crate::log::line("tray: TaskbarCreated registration recovered");
+            }
         }
         if state.icon.get().is_null() {
             match create_icon() {
@@ -430,44 +600,85 @@ mod win {
                 }
                 None => {
                     crate::log::line("tray: no icon could be created");
+                    schedule_reconcile(state, hwnd);
                     return false;
                 }
             }
         }
         let data = notify_data(state, hwnd);
+        if state.icon_added.get() {
+            // Already up per our bookkeeping: refresh with
+            // MODIFY, which also proves the shell still has it.
+            // SAFETY: data is fully initialised.
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+                set_version(state, &data);
+                return true;
+            }
+            crate::log::line("tray: NIM_MODIFY failed; re-adding icon");
+            state.icon_added.set(false);
+            state.version4.set(false);
+        }
         // SAFETY: data is fully initialised for NIM_ADD.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
-            crate::log::line(&format!("tray: NIM_ADD failed (error {})", unsafe {
-                GetLastError()
-            }));
-            return false;
-        }
-        // SAFETY: same data; uVersion selects the v4 callback format.
-        if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) } == 0 {
-            // Not fatal: the icon is up, callbacks just use the
-            // legacy format, whose event also sits in lParam's low
-            // word for the messages handled above.
-            crate::log::line("tray: NIM_SETVERSION failed; legacy callbacks");
+            let err = unsafe { GetLastError() };
+            // Desync the other way: the shell may already hold
+            // the icon (an earlier NIM_DELETE failed, or a
+            // previous add actually landed). MODIFY adopts it.
+            // SAFETY: data is fully initialised.
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+                crate::log::line(&format!(
+                    "tray: NIM_ADD failed (error {err}) and NIM_MODIFY fallback failed"
+                ));
+                schedule_reconcile(state, hwnd);
+                return false;
+            }
+            crate::log::line("tray: NIM_ADD failed but icon adopted via NIM_MODIFY");
         }
         state.icon_added.set(true);
+        set_version(state, &data);
+        state.reconcile_attempts.set(0);
+        // SAFETY: our own window and timer id.
+        unsafe { KillTimer(hwnd, TIMER_RECONCILE) };
         crate::log::line("tray: icon shown");
         true
     }
 
-    fn remove_icon(state: &State, hwnd: HWND) {
+    /// Select the VERSION_4 callback format and remember whether
+    /// it took: the callback handler honours exactly one click
+    /// pair based on this (see WM_TRAY_CALLBACK).
+    fn set_version(state: &State, data: &NOTIFYICONDATAW) {
+        // SAFETY: data identifies our icon; uVersion is set.
+        let ok = unsafe { Shell_NotifyIconW(NIM_SETVERSION, data) } != 0;
+        if !ok {
+            crate::log::line("tray: NIM_SETVERSION failed; legacy callbacks");
+        }
+        state.version4.set(ok);
+    }
+
+    fn remove_icon(state: &State, hwnd: HWND) -> bool {
         if !state.icon_added.get() {
-            return;
+            return true;
         }
         let data = notify_data(state, hwnd);
         // SAFETY: cbSize/hWnd/uID identify the icon to remove.
         if unsafe { Shell_NotifyIconW(NIM_DELETE, &data) } == 0 {
+            // Keep icon_added set: the icon is (probably) still
+            // in the tray, and pretending otherwise desyncs
+            // every later show/hide. The reconcile timer
+            // retries the delete while hidden is desired.
             crate::log::line(&format!("tray: NIM_DELETE failed (error {})", unsafe {
                 GetLastError()
             }));
-        } else {
-            crate::log::line("tray: icon hidden");
+            schedule_reconcile(state, hwnd);
+            return false;
         }
         state.icon_added.set(false);
+        state.version4.set(false);
+        state.reconcile_attempts.set(0);
+        // SAFETY: our own window and timer id.
+        unsafe { KillTimer(hwnd, TIMER_RECONCILE) };
+        crate::log::line("tray: icon hidden");
+        true
     }
 
     /// Show: flag + wake for the app, and re-show the window right
@@ -481,22 +692,70 @@ mod win {
     }
 
     fn show_app_window() {
-        let title = wide(crate::ui::WINDOW_TITLE);
-        // SAFETY: NUL-terminated title; same lookup the
-        // single-instance poke uses (platform::instance).
-        unsafe {
-            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-            if hwnd.is_null() {
-                crate::log::line("tray: app window not found by title");
-                return;
+        // Find OUR window: title match alone could pick another
+        // app's window that happens to share the title, so the
+        // owning process must be this one.
+        struct Search {
+            title: Vec<u16>,
+            pid: u32,
+            found: HWND,
+        }
+        extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+            // SAFETY: lparam is the Search from show_app_window,
+            // alive for the whole EnumWindows call.
+            let search = unsafe { &mut *(lparam as *mut Search) };
+            let mut pid: u32 = 0;
+            // SAFETY: plain query on an enumerated window.
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid != search.pid {
+                return 1;
             }
+            let mut buf = [0u16; 256];
+            // SAFETY: buffer length passed matches the buffer.
+            let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if n > 0 && buf[..n as usize] == search.title[..search.title.len() - 1] {
+                search.found = hwnd;
+                return 0;
+            }
+            1
+        }
+        let mut search = Search {
+            title: wide(crate::ui::WINDOW_TITLE),
+            pid: std::process::id(),
+            found: null_mut(),
+        };
+        // SAFETY: enum_proc only touches `search` via lparam.
+        unsafe { EnumWindows(Some(enum_proc), &mut search as *mut Search as LPARAM) };
+        let hwnd = search.found;
+        if hwnd.is_null() {
+            crate::log::line("tray: app window not found");
+            return;
+        }
+        // SAFETY: our own process's window.
+        unsafe {
             ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
+            // Restore only a minimised window: SW_RESTORE on a
+            // maximised window would un-maximise it.
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
             SetForegroundWindow(hwnd);
         }
     }
 
     fn show_menu(state: &State, hwnd: HWND) {
+        if state.menu_open.get() {
+            // A menu is already tracking (its modal loop pumps
+            // messages, so a second right-click can re-enter
+            // here): never stack a second menu.
+            return;
+        }
+        state.menu_open.set(true);
+        show_menu_inner(state, hwnd);
+        state.menu_open.set(false);
+    }
+
+    fn show_menu_inner(state: &State, hwnd: HWND) {
         // SAFETY: menu built, tracked and destroyed on this thread;
         // every string is NUL-terminated and outlives its call.
         unsafe {
@@ -558,14 +817,40 @@ mod win {
     /// The bundled icon as an HICON, or the shared system icon as a
     /// fallback. The bool says whether we own (must destroy) it.
     fn create_icon() -> Option<(HICON, bool)> {
+        // The embedded .ico resource (id 1 in assets/app.rc) is
+        // the shipped icon at the shell's chosen size — no
+        // downscale, no alpha-format guessing. Owned: destroy
+        // it when the tray quits.
+        // SAFETY: null name = this process's executable module;
+        // resource id 1 is the ICON in app.rc.
+        // MAKEINTRESOURCE(1): the integer IS the resource id.
+        #[allow(clippy::manual_dangling_ptr)]
+        let embedded = unsafe {
+            LoadImageW(
+                GetModuleHandleW(std::ptr::null()),
+                1usize as *const u16,
+                IMAGE_ICON,
+                ICON_SIZE as i32,
+                ICON_SIZE as i32,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        if !embedded.is_null() {
+            return Some((embedded as HICON, true));
+        }
+        crate::log::line("tray: embedded icon resource failed to load; PNG fallback");
         let (rgba, size, _) = super::super::icon_rgba();
         let small = super::super::downscale(&rgba, size, ICON_SIZE);
         let expected = (ICON_SIZE * ICON_SIZE * 4) as usize;
         if small.len() == expected && small.iter().skip(3).step_by(4).any(|a| *a != 0) {
-            // RGBA → BGRA, the DIB byte order.
+            // RGBA → premultiplied BGRA: the DIB byte order,
+            // with colour scaled by alpha as icon alpha
+            // blending expects (straight alpha fringes).
             let mut bgra = Vec::with_capacity(expected);
             for px in small.as_chunks::<4>().0 {
-                bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                let a = u32::from(px[3]);
+                let premul = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
+                bgra.extend_from_slice(&[premul(px[2]), premul(px[1]), premul(px[0]), px[3]]);
             }
             if let Some(icon) = icon_from_bgra(&bgra) {
                 return Some((icon, true));

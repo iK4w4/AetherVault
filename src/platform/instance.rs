@@ -9,7 +9,7 @@ pub fn acquire(window_title: &str) -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        FindWindowW, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
     // One instance per vault folder: the name carries a hash of the
     // exe's directory, so two portable copies in different folders
@@ -25,16 +25,51 @@ pub fn acquire(window_title: &str) -> bool {
     // SAFETY: NUL-terminated name; the handle is intentionally kept
     // open for the life of the process (it IS the instance lock).
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if handle.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+    if handle.is_null() {
+        crate::log::line(&format!(
+            "single-instance mutex failed (error {}); continuing unguarded",
+            unsafe { GetLastError() }
+        ));
         return true;
     }
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return true;
+    }
+    // Poke the running instance's tray window, found by its
+    // unique class + title: it re-shows the app window from
+    // inside that process. Searching by the bare app title
+    // could find (and foreground) some other app's window.
+    let class: Vec<u16> = super::tray::TRAY_CLASS
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let tray_title: Vec<u16> = super::tray::TRAY_TITLE
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: NUL-terminated class/title; the poke carries no
+    // payload and is handled by the tray thread.
+    unsafe {
+        let tray = FindWindowW(class.as_ptr(), tray_title.as_ptr());
+        if !tray.is_null() {
+            PostMessageW(tray, super::tray::WM_TRAY_POKE, 0, 0);
+            return false;
+        }
+    }
+    // Tray thread not up (or died): fall back to the app window
+    // by title so the second launch still surfaces something.
+    crate::log::line("single-instance: tray window not found; title fallback");
     let title: Vec<u16> = window_title.encode_utf16().chain(Some(0)).collect();
     // SAFETY: plain Win32 window calls on a handle FindWindowW returned.
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
         if !hwnd.is_null() {
             ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
+            // Restore only if minimised; SW_RESTORE would
+            // un-maximise a maximised window.
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
             SetForegroundWindow(hwnd);
         }
     }

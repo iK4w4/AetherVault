@@ -68,9 +68,13 @@ pub fn downscale(rgba: &[u8], size: u32, target: u32) -> Vec<u8> {
 /// Caps Lock state, for the "Caps Lock is on" hint on password fields.
 #[cfg(windows)]
 pub fn caps_lock_on() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
-    // SAFETY: GetKeyState has no preconditions.
-    unsafe { GetKeyState(i32::from(VK_CAPITAL)) & 1 == 1 }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CAPITAL};
+    // Async state, not GetKeyState: the latter reflects this
+    // thread's message-queue snapshot, which goes stale when
+    // Caps Lock is toggled while another window has focus.
+    // For a toggle key the low bit is the toggled state.
+    // SAFETY: GetAsyncKeyState has no preconditions.
+    unsafe { GetAsyncKeyState(i32::from(VK_CAPITAL)) & 1 == 1 }
 }
 
 #[cfg(not(windows))]

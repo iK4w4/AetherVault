@@ -10,7 +10,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::import::{ImportError, Source};
-use crate::logic::strength;
+use crate::logic::strength::{self, StrengthCache};
 use crate::model::{Category, VaultEntry, VaultPayload, VaultSettings};
 use crate::platform::files;
 use crate::service::{Service, SlotInfo};
@@ -50,6 +50,23 @@ const AUTO_LOCK: [(u32, &str); 5] = [
     (30, "30 minutes"),
     (0, "Never (manual lock only)"),
 ];
+/// The options for a stored value: the standard list, plus the
+/// stored value itself when it is not one of them (a vault from
+/// another version must show what it really holds, not a
+/// neighbour). Returns (value, label) pairs and the selected row.
+fn value_options(
+    standard: &[(u32, &str)],
+    stored: u32,
+    extra_label: impl Fn(u32) -> String,
+) -> (Vec<(u32, String)>, usize) {
+    let mut opts: Vec<(u32, String)> = standard.iter().map(|(v, l)| (*v, l.to_string())).collect();
+    if !opts.iter().any(|(v, _)| *v == stored) {
+        opts.push((stored, extra_label(stored)));
+    }
+    let sel = opts.iter().position(|(v, _)| *v == stored).unwrap_or(0);
+    (opts, sel)
+}
+
 const CLIPBOARD: [(u32, &str); 4] = [
     (10, "10 seconds"),
     (20, "20 seconds (Default)"),
@@ -83,6 +100,7 @@ struct Restore {
     pw: String,
     reveal: bool,
     error: String,
+    focused: bool,
 }
 
 struct Preview {
@@ -113,7 +131,12 @@ pub struct SettingsState {
     restore_job: Job<Result<Value, String>>,
     source: usize,
     paste: Option<String>,
-    encrypted: Option<(Zeroizing<String>, String, String)>,
+    /// (export text, password, error, reveal, focused)
+    encrypted: Option<(Zeroizing<String>, String, String, bool, bool)>,
+    /// An import was handed to the vault and its save has not
+    /// reported back yet: the preview/restore form stays up
+    /// (Confirm disabled) until the vault confirms the save.
+    import_pending: bool,
     decrypt_job: Job<Result<String, String>>,
     preview: Option<Preview>,
     skip_dupes: bool,
@@ -182,7 +205,18 @@ impl SettingsState {
 
     /// The vault reports that an import could not be saved.
     pub fn import_failed(&mut self, message: &str) {
+        // The preview/restore form is still here; the user can
+        // simply try Confirm again.
+        self.import_pending = false;
         self.import_error = message.to_string();
+    }
+
+    /// The vault saved the import: now the preview may go.
+    pub fn import_succeeded(&mut self) {
+        self.import_pending = false;
+        self.preview = None;
+        self.restore = None;
+        self.import_error.clear();
     }
 }
 
@@ -247,6 +281,7 @@ pub fn show(
     entries: &[VaultEntry],
     svc: &Arc<Service>,
     via_recovery: bool,
+    cache: &StrengthCache,
 ) -> Option<SettingsAction> {
     let ctx = ui.ctx().clone();
     let mut action = poll(st);
@@ -322,7 +357,7 @@ pub fn show(
             neu::surface_shape(th, card.response.rect, RADIUS_CARD, Depth::Raised, th.bg),
         );
     });
-    if let Some(a) = dialogs_layer(&ctx, th, st, svc, via_recovery, entries) {
+    if let Some(a) = dialogs_layer(&ctx, th, st, svc, via_recovery, entries, cache) {
         action = Some(a);
     }
     action
@@ -387,23 +422,25 @@ fn security(
     crate::ui::widgets::two_columns(ui, space::M, 500.0, |col, i| {
         if i == 0 {
             field::label(col, th, "Auto-Lock When Idle");
-            let sel = AUTO_LOCK
-                .iter()
-                .position(|(v, _)| *v == settings.auto_lock_minutes)
-                .unwrap_or(1);
-            let labels: Vec<&str> = AUTO_LOCK.iter().map(|(_, l)| *l).collect();
+            let (opts, sel) = value_options(&AUTO_LOCK, settings.auto_lock_minutes, |m| {
+                if m == 1 {
+                    "1 minute".to_string()
+                } else {
+                    format!("{m} minutes")
+                }
+            });
+            let labels: Vec<&str> = opts.iter().map(|(_, l)| l.as_str()).collect();
             if let Some(i) = select(col, th, Id::unique("autolock"), &labels, sel) {
-                action = Some(SettingsAction::AutoLock(AUTO_LOCK[i].0));
+                action = Some(SettingsAction::AutoLock(opts[i].0));
             }
         } else {
             field::label(col, th, "Clear Clipboard After Copying");
-            let sel = CLIPBOARD
-                .iter()
-                .position(|(v, _)| *v == settings.clipboard_clear_seconds)
-                .unwrap_or(1);
-            let labels: Vec<&str> = CLIPBOARD.iter().map(|(_, l)| *l).collect();
+            let (opts, sel) = value_options(&CLIPBOARD, settings.clipboard_clear_seconds, |sec| {
+                format!("{sec} seconds")
+            });
+            let labels: Vec<&str> = opts.iter().map(|(_, l)| l.as_str()).collect();
             if let Some(i) = select(col, th, Id::unique("clipboard"), &labels, sel) {
-                action = Some(SettingsAction::ClipboardSeconds(CLIPBOARD[i].0));
+                action = Some(SettingsAction::ClipboardSeconds(opts[i].0));
             }
         }
     });
@@ -459,7 +496,13 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
     // Zoom: steppers, slider, reset; the value commits on release.
     let id = Id::unique("zoom-draft");
     let committed = (prefs.zoom * 100.0).round() as i32;
-    let mut draft = ui.data(|d| d.get_temp::<i32>(id)).unwrap_or(committed);
+    // A leftover draft only counts while the committed zoom is
+    // still the one it was drafted from; coming back after the
+    // zoom changed elsewhere resyncs instead of reviving it.
+    let mut draft = ui
+        .data(|d| d.get_temp::<(i32, i32)>(id))
+        .filter(|(_, base)| *base == committed)
+        .map_or(committed, |(draft, _)| draft);
     ui.horizontal(|ui| {
         inline_text(ui, "Interface Zoom", sans(14.0, Weight::Medium), th.text);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -556,10 +599,10 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
             action = Some(SettingsAction::Zoom(f64::from(draft) / 100.0));
         }
     });
-    if matches!(action, Some(SettingsAction::Zoom(_))) {
-        ui.data_mut(|d| d.remove::<i32>(id));
-    } else if draft != committed {
-        ui.data_mut(|d| d.insert_temp(id, draft));
+    if matches!(action, Some(SettingsAction::Zoom(_))) || draft == committed {
+        ui.data_mut(|d| d.remove::<(i32, i32)>(id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, (draft, committed)));
     }
     ui.add_space(space::XL);
     crate::ui::widgets::text(ui, "Color Theme", sans(14.0, Weight::Medium), th.text);
@@ -575,7 +618,7 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
         std::iter::once((CLASSIC_ID, "Classic", CLASSIC_SWATCH.to_vec()))
             .chain(PALETTES.iter().map(|p| (p.id, p.name, p.slots.to_vec())))
             .collect();
-    let cols = 4;
+    let cols = palette_columns(ui.available_width());
     let gap = space::S;
     let cw = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
     for chunk in cards.chunks(cols) {
@@ -878,6 +921,7 @@ fn pick_restore(st: &mut SettingsState) {
                 pw: String::new(),
                 reveal: false,
                 error: String::new(),
+                focused: false,
             });
         }
         Err(e) => st.import_error = e,
@@ -920,6 +964,8 @@ fn parse_import(st: &mut SettingsState, source: Source, text: &str) {
                 Zeroizing::new(text.to_string()),
                 String::new(),
                 String::new(),
+                false,
+                false,
             ));
             st.paste = None;
         }
@@ -1017,7 +1063,7 @@ fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
                     },
                     &name,
                 ) {
-                    return Some(match std::fs::write(&path, json.as_bytes()) {
+                    return Some(match files::write_atomic(&path, json.as_bytes()) {
                         Ok(()) => SettingsAction::BackupSaved,
                         Err(_) => SettingsAction::Notify("Couldn't save the backup file. Check the folder isn't read-only, then try again.".into()),
                     });
@@ -1037,7 +1083,9 @@ fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
             Ok(v) => {
                 let payload = VaultPayload::from_json(&v);
                 let n = payload.entries.len();
-                st.restore = None;
+                // Kept until the vault confirms the save
+                // (import_succeeded / import_failed).
+                st.import_pending = true;
                 return Some(SettingsAction::Import {
                     entries: payload.entries.clone(),
                     notice: format!("Restored {n} entries from your backup."),
@@ -1061,7 +1109,8 @@ fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
                 parse_import(st, Source::Bitwarden, &plain);
             }
             Err(e) => {
-                if let Some((_, pw, err)) = st.encrypted.as_mut() {
+                if let Some((_, pw, err, _, focused)) = st.encrypted.as_mut() {
+                    *focused = false;
                     *err = e;
                     wipe(pw);
                 } else {
@@ -1080,6 +1129,7 @@ fn dialogs_layer(
     svc: &Arc<Service>,
     via_recovery: bool,
     entries: &[VaultEntry],
+    cache: &StrengthCache,
 ) -> Option<SettingsAction> {
     let mut action = None;
     // Change / set master password.
@@ -1109,18 +1159,30 @@ fn dialogs_layer(
                 ui.add_space(space::S);
             }
             field::label(ui, th, "New Master Password");
-            let o = Field::new("new-pw", &mut f.new)
-                .hint("Minimum 8 characters")
-                .masked(!reveal)
-                .error(!f.new_error.is_empty())
-                .enabled(!busy)
-                .show(ui, th);
+            // In recovery mode there is no current-password field
+            // to carry the eye, so the new-password field gets it.
+            let o = if via_recovery {
+                Field::new("new-pw", &mut f.new)
+                    .hint("Minimum 8 characters")
+                    .password(&mut reveal)
+                    .error(!f.new_error.is_empty())
+                    .enabled(!busy)
+                    .show(ui, th)
+            } else {
+                Field::new("new-pw", &mut f.new)
+                    .hint("Minimum 8 characters")
+                    .masked(!reveal)
+                    .error(!f.new_error.is_empty())
+                    .enabled(!busy)
+                    .show(ui, th)
+            };
             if o.changed {
                 f.new_error.clear();
             }
             if !f.new.is_empty() {
                 ui.add_space(space::XS);
-                meter(ui, th, Some(&strength::evaluate(&f.new, &[])), false);
+                let s = cache.get(&f.new, &[]);
+                meter(ui, th, Some(&s), false);
             }
             if !f.new_error.is_empty() {
                 field::message(ui, th.danger, &f.new_error);
@@ -1274,7 +1336,8 @@ fn dialogs_layer(
                 .show(ui, th);
             if !f.new.is_empty() {
                 ui.add_space(space::XS);
-                meter(ui, th, Some(&strength::evaluate(&f.new, &[])), true);
+                let s = cache.get(&f.new, &[]);
+                meter(ui, th, Some(&s), true);
             }
             ui.add_space(space::M);
             field::label(ui, th, "Confirm Backup Password");
@@ -1338,7 +1401,7 @@ fn dialogs_layer(
     }
     // Restore (merge) from a backup.
     if let Some(rs) = st.restore.as_mut() {
-        let busy = st.restore_job.busy();
+        let busy = st.restore_job.busy() || st.import_pending;
         let mut submit = false;
         let mut cancel = false;
         let (_, esc) = dialogs::modal(ctx, th, Id::unique("restore-backup"), 460.0, |ui| {
@@ -1355,7 +1418,8 @@ fn dialogs_layer(
             ui.add_space(space::M);
             field::label(ui, th, "Backup Password");
             let mut reveal = rs.reveal;
-            let first = rs.pw.is_empty() && rs.error.is_empty();
+            let first = !rs.focused;
+            rs.focused = true;
             let o = Field::new("restore-pw", &mut rs.pw)
                 .hint("Backup password")
                 .password(&mut reveal)
@@ -1463,7 +1527,7 @@ fn dialogs_layer(
         }
     }
     // Password-protected Bitwarden export.
-    if let Some((json, pw, error)) = st.encrypted.as_mut() {
+    if let Some((json, pw, error, reveal_state, focused)) = st.encrypted.as_mut() {
         let busy = st.decrypt_job.busy();
         let mut submit = false;
         let mut cancel = false;
@@ -1477,8 +1541,9 @@ fn dialogs_layer(
             );
             crate::ui::widgets::para(ui, "Enter the password you set when you exported it from Bitwarden. It only unlocks the file on this computer. Nothing is sent anywhere.", 12.0, th.muted);
             ui.add_space(space::M);
-            let mut reveal = false;
-            let first = pw.is_empty() && error.is_empty();
+            let mut reveal = *reveal_state;
+            let first = !*focused;
+            *focused = true;
             let o = Field::new("bw-pw", pw)
                 .hint("Export password")
                 .password(&mut reveal)
@@ -1486,6 +1551,7 @@ fn dialogs_layer(
                 .enabled(!busy)
                 .focus(first)
                 .show(ui, th);
+            *reveal_state = reveal;
             if !error.is_empty() {
                 field::message(ui, th.danger, error);
             }
@@ -1588,12 +1654,16 @@ fn dialogs_layer(
             ui.add_space(space::L);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if Button::new("Confirm Import")
-                        .primary()
-                        .size(BTN_H, space::M, RADIUS_CTRL)
-                        .enabled(!p.items.is_empty())
-                        .show(ui, th)
-                        .clicked()
+                    if Button::new(if st.import_pending {
+                        "Saving..."
+                    } else {
+                        "Confirm Import"
+                    })
+                    .primary()
+                    .size(BTN_H, space::M, RADIUS_CTRL)
+                    .enabled(!p.items.is_empty() && !st.import_pending)
+                    .show(ui, th)
+                    .clicked()
                     {
                         confirm = true;
                     }
@@ -1609,11 +1679,13 @@ fn dialogs_layer(
             });
         });
         if confirm {
-            let p = st.preview.take().expect("checked above");
+            // The preview stays until the vault confirms the save;
+            // only a copy of the entries goes out for merging.
+            let p = st.preview.as_ref().expect("checked above");
             let (items, skipped, updates) = if st.skip_dupes {
-                crate::logic::entry_ops::dedupe_import(entries, p.items)
+                crate::logic::entry_ops::dedupe_import(entries, p.items.clone())
             } else {
-                (p.items, 0, 0)
+                (p.items.clone(), 0, 0)
             };
             let n = items.len();
             let notice = if n == 0 {
@@ -1636,14 +1708,55 @@ fn dialogs_layer(
                 s.push('.');
                 s
             };
+            st.import_pending = true;
             action = Some(SettingsAction::Import {
                 entries: items,
                 notice,
             });
-        } else if cancel || esc {
+        } else if (cancel || esc) && !st.import_pending {
             st.preview = None;
             st.import_error.clear();
         }
     }
     action
+}
+
+/// Palette cards per row for the width on offer: four on a wide
+/// pane, fewer when narrow or zoomed in, so names never crush.
+fn palette_columns(width: f32) -> usize {
+    if width >= 640.0 {
+        4
+    } else if width >= 460.0 {
+        3
+    } else {
+        2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_value_outside_the_list_gets_its_own_option() {
+        let (opts, sel) = value_options(&AUTO_LOCK, 10, |m| format!("{m} minutes"));
+        assert_eq!(opts[sel], (10, "10 minutes".to_string()));
+        let (opts, sel) = value_options(&CLIPBOARD, 45, |sec| format!("{sec} seconds"));
+        assert_eq!(opts[sel].0, 45);
+    }
+
+    #[test]
+    fn standard_value_selects_its_standard_row() {
+        let (opts, sel) = value_options(&AUTO_LOCK, 5, |m| format!("{m} minutes"));
+        assert_eq!(opts.len(), AUTO_LOCK.len());
+        assert_eq!(opts[sel].1, "5 minutes");
+    }
+
+    #[test]
+    fn palette_grid_narrows_with_the_pane() {
+        assert_eq!(palette_columns(760.0), 4);
+        assert_eq!(palette_columns(520.0), 3);
+        assert_eq!(palette_columns(400.0), 2);
+        assert_eq!(palette_columns(240.0), 2);
+    }
 }

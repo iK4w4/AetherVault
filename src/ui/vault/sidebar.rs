@@ -1,6 +1,7 @@
-//! The sidebar: brand + theme toggle, vault views, categories, tools,
-//! Lock Vault, Hide to Tray and the credit line. On a narrow window
-//! it folds into an icon rail with tooltips.
+//! The sidebar: brand + theme toggle, grouped-card nav
+//! (Variant B), Lock Vault, Hide to Tray and the credit line.
+//! On a narrow window it folds into an icon rail with
+//! tooltips, keeping the grouped-card language.
 
 use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
@@ -13,56 +14,92 @@ use crate::ui::notices::Notices;
 use crate::ui::style::Theme;
 use crate::ui::widgets::{button::Button, button::Kind, tooltip};
 
-pub const WIDTH: f32 = 250.0;
+/// Sidebar pane width: 250 pt of content (the mockup column)
+/// plus PANE_PAD_X each side. Fixed at every window width —
+/// wide windows give the extra room to the main pane, rows
+/// never stretch.
+pub const WIDTH: f32 = 282.0;
 pub const RAIL_WIDTH: f32 = 76.0;
 
-// Every height below is derived from `ui::layout` tokens, never
-// a magic number, and every row is painted into an exact rect:
-// no horizontal flow layout anywhere in this file, so a label
-// can never claim the row width and wrap its neighbour onto a
-// second, indented line (the old footer support row did exactly
-// that through the truncate label in `widgets::text`).
-//
-// The caller insets this pane by PANE_PAD_X / 12 pt; the XXS
-// top/bottom gaps here bring the vertical inset to PANE_PAD_Y.
-
-/// Brand row: top gap + logo/toggle row + gap + divider.
-const HEADER_H: f32 = space::XXS + layout::BTN_H_S + space::S + 1.0;
-/// Full footer: divider, Lock, Hide, divider, credit, support,
-/// bottom gap. Lock and Hide share height, width and radius.
-const FOOTER_H: f32 = 1.0
-    + space::XS
-    + layout::BTN_H_S
-    + space::XS
-    + layout::BTN_H_S
-    + space::XS
-    + 1.0
-    + space::XS
-    + layout::ICON_BTN
-    + space::XXS
-    + layout::TEXT_ROW_H
-    + space::XXS;
-/// Rail footer: divider, Lock, Hide, bottom gap (credit and
-/// support live in the window's bottom strip there).
-const FOOTER_RAIL_H: f32 =
-    1.0 + space::XS + layout::ICON_BTN_L + space::XS + layout::ICON_BTN_L + space::XXS;
-/// Section heading block: gap + one text row. The heading text
-/// sits on the nav-label column (see `LABEL_X`).
-const HEADING_H: f32 = space::XXS + layout::TEXT_ROW_H;
-// Nav content height (rows touch; the row height is the
-// pitch): XXS + 11xNAV_ROW_H + 2xHEADING_H = 456 — see the
-// fit math at the nav rect in `show`.
-/// Left inset of nav content inside the row surface.
-const NAV_PAD_X: f32 = space::S;
-/// The one label column: inset + fixed icon column + gap.
-/// Nav labels, section headings and the brand title (logo
-/// BTN_H_S + XS) all start at this x.
-const LABEL_X: f32 = NAV_PAD_X + layout::ICON_COL + space::XS;
-/// Badge right inset inside the row surface; identical on
-/// every row, so badge right edges line up.
-const BADGE_PAD_X: f32 = space::S;
+// Mockup columns, from the card's left edge: chip centre,
+// label, hairline start, badge right inset, heading label.
+// Every row is painted into exact rects (no flow layout), so
+// labels can never wrap a neighbour onto a second line.
+const NAV_CHIP_CX: f32 = 32.0;
+const NAV_LABEL_X: f32 = 54.0;
+const NAV_DIVIDER_X: f32 = 56.0;
+const NAV_BADGE_PAD: f32 = 20.0;
+const NAV_HEADING_X: f32 = 12.0;
+/// Brand title column: logo + gap.
+const TITLE_X: f32 = layout::BTN_H_S + space::XS;
 /// Telegram + GitHub pair in the credit row.
 const ICON_PAIR_W: f32 = layout::ICON_BTN + space::XS + layout::ICON_BTN;
+
+/// Footer density stages: full size normally, compressed on
+/// short windows so the nav scrolls later. Support and credit
+/// stay visible at every stage.
+#[derive(Clone, Copy)]
+struct FootMetrics {
+    height: f32,
+    btn: f32,
+    gap: f32,
+    credit_h: f32,
+    support_h: f32,
+    rail_btn: f32,
+}
+
+impl FootMetrics {
+    fn solve(pane_h: f32, compact: bool) -> Self {
+        if compact {
+            let rail_btn = if pane_h < 560.0 {
+                40.0
+            } else {
+                layout::ICON_BTN_L
+            };
+            let height = 1.0 + space::XS + rail_btn + space::XS + rail_btn + space::XXS;
+            return Self {
+                height,
+                btn: rail_btn,
+                gap: space::XS,
+                credit_h: 0.0,
+                support_h: 0.0,
+                rail_btn,
+            };
+        }
+        let (btn, gap, credit_h, support_h) = if pane_h >= 760.0 {
+            (
+                layout::BTN_H_S,
+                space::XS,
+                layout::ICON_BTN,
+                layout::TEXT_ROW_H,
+            )
+        } else if pane_h >= 520.0 {
+            (32.0, space::XXS + 2.0, 24.0, 20.0)
+        } else {
+            (30.0, space::XXS, 22.0, 18.0)
+        };
+        let height = 1.0
+            + gap
+            + btn
+            + gap
+            + btn
+            + gap
+            + 1.0
+            + gap
+            + credit_h
+            + space::XXS
+            + support_h
+            + space::XXS;
+        Self {
+            height,
+            btn,
+            gap,
+            credit_h,
+            support_h,
+            rail_btn: layout::ICON_BTN_L,
+        }
+    }
+}
 
 /// The app mark, drawn as vectors into `rect`: a raised brand
 /// tile (deep navy, violet-to-magenta A, the bundled icon's own
@@ -212,10 +249,10 @@ fn rounded_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
         (Pos2::new(rect.left() + r, rect.bottom() - r), 90.0),
         (Pos2::new(rect.left() + r, rect.top() + r), 180.0),
     ];
-    let mut pts = Vec::with_capacity(36);
+    let mut pts = Vec::with_capacity(68);
     for (c, start) in centers {
-        for i in 0..=8 {
-            let a = (start + 90.0 * i as f32 / 8.0).to_radians();
+        for i in 0..=16 {
+            let a = (start + 90.0 * i as f32 / 16.0).to_radians();
             pts.push(c + Vec2::new(a.cos(), a.sin()) * r);
         }
     }
@@ -242,140 +279,443 @@ pub enum SidebarAction {
     HideToTray,
 }
 
-fn nav_item(
+/// Responsive nav metrics — Variant B grouped cards at every
+/// window size. The geometry is solved from the height the
+/// nav actually gets, in clear stages:
+///
+/// - **Comfort** (nav ≥ ~626 pt): exact mockup geometry —
+///   46 pt pitch, 8 pt card pad, 32 pt heading blocks. Extra
+///   height first widens the heading gaps (capped), then
+///   centres the whole nav block, so tall windows stay
+///   balanced with the footer pinned — no dead gap.
+/// - **Standard / compact**: pitch, card pad and heading
+///   blocks compress together so the whole nav still fits
+///   with no scrolling; the chip steps down with the pitch.
+/// - **Tight** (pitch would go under `NAV_PITCH_MIN`): pitch
+///   floors at the minimum and the nav scrolls, with a fade
+///   at the cut edge. Scrolling is the last resort, never
+///   the first.
+///
+/// Zoom needs no special case: it shrinks the logical height,
+/// which simply moves the nav down a stage.
+#[derive(Clone, Copy)]
+struct NavMetrics {
+    pitch: f32,
+    card_pad: f32,
+    heading_h: f32,
+    top_gap: f32,
+    chip: f32,
+    content_h: f32,
+    scroll: bool,
+}
+
+impl NavMetrics {
+    fn solve(nav_h: f32, compact: bool) -> Self {
+        let (mut heading_h, card_pad, mut top_gap) = if compact {
+            (16.0, 6.0, space::XS)
+        } else if nav_h >= 560.0 {
+            (layout::NAV_HEADING_H, layout::NAV_CARD_PAD, space::S)
+        } else if nav_h >= 470.0 {
+            (28.0, 7.0, space::XS)
+        } else {
+            (24.0, 6.0, space::XS)
+        };
+        // 11 rows, 3 cards, 2 headings.
+        let fixed = top_gap + 2.0 * heading_h + 6.0 * card_pad;
+        let pitch = ((nav_h - fixed) / 11.0).clamp(layout::NAV_PITCH_MIN, layout::NAV_PITCH);
+        let mut content_h = fixed + 11.0 * pitch;
+        let scroll = content_h > nav_h + 0.5;
+        if !scroll && content_h < nav_h {
+            let mut extra = nav_h - content_h;
+            let grow = (extra / 2.0).min(24.0);
+            heading_h += grow;
+            extra -= 2.0 * grow;
+            top_gap += extra / 2.0;
+            content_h = nav_h;
+        }
+        let chip = if pitch >= 42.0 {
+            layout::NAV_CHIP
+        } else if pitch >= 37.0 {
+            layout::NAV_CHIP - 1.0
+        } else {
+            layout::NAV_CHIP - 2.0
+        };
+        Self {
+            pitch,
+            card_pad,
+            heading_h,
+            top_gap,
+            chip,
+            content_h,
+            scroll,
+        }
+    }
+
+    fn card_h(&self, rows: usize) -> f32 {
+        2.0 * self.card_pad + rows as f32 * self.pitch
+    }
+}
+
+struct NavRow {
+    section: Section,
+    icon: Icon,
+    label: &'static str,
+    badge: Option<(usize, bool)>,
+}
+
+/// Paint one nav row's contents (chip, label, badge) into its
+/// exact rect. Surfaces (card, hairlines, wash) are painted by
+/// the caller first, in that order, so the selected wash sits
+/// over the hairlines exactly like the mockup.
+#[allow(clippy::too_many_arguments)]
+fn nav_row_contents(
+    ui: &mut Ui,
+    th: &Theme,
+    m: &NavMetrics,
+    compact: bool,
+    active: bool,
+    hovered: bool,
+    pressed: bool,
+    rect: Rect,
+    row: &NavRow,
+) {
+    let chip_center = if compact {
+        rect.center()
+    } else {
+        Pos2::new(rect.left() + NAV_CHIP_CX, rect.center().y)
+    };
+    let chip = Rect::from_center_size(chip_center, Vec2::splat(m.chip));
+    let chip_radius = layout::RADIUS_S - 1.0;
+    let (glyph_color, hole) = if active {
+        neu::primary(ui.painter(), th, chip, chip_radius, th.accent, pressed);
+        (th.on_accent, th.accent)
+    } else {
+        neu::surface(ui.painter(), th, chip, chip_radius, Depth::RaisedXs, th.bg);
+        if hovered {
+            ui.painter().rect_filled(chip, chip_radius, th.accent_soft);
+            (th.accent, th.bg)
+        } else {
+            (th.muted, th.bg)
+        }
+    };
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(chip.center(), Vec2::splat(layout::ICON_BTN_GLYPH)),
+        row.icon,
+        glyph_color,
+        false,
+        hole,
+    );
+    if compact {
+        if let Some((_, danger)) = row.badge.filter(|b| b.0 > 0) {
+            let dot = Pos2::new(chip.right() - 2.0, chip.top() + 2.0);
+            ui.painter().circle_filled(dot, 4.5, th.bg);
+            ui.painter()
+                .circle_filled(dot, 3.5, if danger { th.danger } else { th.accent });
+        }
+        return;
+    }
+    let label_color = if active { th.accent } else { th.text };
+    let font = sans(
+        14.0,
+        if active {
+            Weight::SemiBold
+        } else {
+            Weight::Medium
+        },
+    );
+    let badge = row.badge.filter(|b| b.0 > 0).map(|(n, danger)| {
+        let (fg, fill) = if danger {
+            (th.on_danger, Some(th.danger))
+        } else if active {
+            (th.on_accent, Some(th.accent))
+        } else {
+            (th.muted, None)
+        };
+        let g = crate::ui::widgets::galley(ui, &n.to_string(), mono(11.0, Weight::Medium), fg);
+        let capsule_w = g.size().x + 2.0 * space::XS;
+        (g, fg, fill, capsule_w)
+    });
+    let label_right = match &badge {
+        Some((_, _, _, capsule_w)) => rect.right() - NAV_BADGE_PAD - capsule_w - space::XS,
+        None => rect.right() - NAV_BADGE_PAD,
+    };
+    crate::ui::widgets::text_in(
+        ui,
+        Rect::from_min_max(
+            Pos2::new(rect.left() + NAV_LABEL_X, rect.top()),
+            Pos2::new(label_right.max(rect.left() + NAV_LABEL_X), rect.bottom()),
+        ),
+        row.label,
+        font,
+        label_color,
+    );
+    if let Some((g, fg, fill, capsule_w)) = badge {
+        let capsule = Rect::from_center_size(
+            Pos2::new(
+                rect.right() - NAV_BADGE_PAD - capsule_w / 2.0,
+                rect.center().y,
+            ),
+            Vec2::new(capsule_w, layout::NAV_BADGE_H),
+        );
+        match fill {
+            Some(c) => neu::primary(
+                ui.painter(),
+                th,
+                capsule,
+                layout::NAV_BADGE_H / 2.0,
+                c,
+                false,
+            ),
+            None => neu::surface(
+                ui.painter(),
+                th,
+                capsule,
+                layout::NAV_BADGE_H / 2.0,
+                Depth::InsetSm,
+                th.bg,
+            ),
+        }
+        ui.painter().galley(
+            Pos2::new(
+                capsule.center().x - g.size().x / 2.0,
+                capsule.center().y - g.size().y / 2.0,
+            ),
+            g,
+            fg,
+        );
+    }
+}
+
+/// Section heading above its card: small-caps label, hairline
+/// to the card's right edge. Rail: short centred rule.
+fn heading(ui: &Ui, th: &Theme, compact: bool, rect: Rect, text: &str) {
+    if compact {
+        let rule = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.bottom() - space::XXS),
+            Vec2::new((rect.width() - 2.0 * space::S).max(0.0), 1.0),
+        );
+        ui.painter().rect_filled(rule, 0.0, th.divider);
+        return;
+    }
+    let text_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + NAV_HEADING_X, rect.bottom() - 18.0),
+        rect.max,
+    );
+    let cy = text_rect.center().y;
+    let label = text.to_uppercase();
+    let font = sans(11.0, Weight::SemiBold);
+    let label_w = crate::ui::widgets::galley(ui, &label, font.clone(), th.subtle)
+        .size()
+        .x;
+    crate::ui::widgets::text_in(ui, text_rect, &label, font, th.subtle);
+    let line_x = rect.left() + NAV_HEADING_X + label_w + space::S;
+    if line_x < rect.right() - space::S {
+        ui.painter().rect_filled(
+            Rect::from_min_max(Pos2::new(line_x, cy), Pos2::new(rect.right(), cy + 1.0)),
+            0.0,
+            th.divider,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// The whole nav column painted into `origin`'s column at the
+/// solved metrics. Returns the clicked section, if any.
+fn nav_column(
     ui: &mut Ui,
     th: &Theme,
     compact: bool,
-    active: bool,
-    icon: Icon,
-    label: &str,
-    badge: Option<(usize, bool)>,
-) -> bool {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, layout::NAV_ROW_H), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    if active {
+    active: Section,
+    c: &Counts,
+    m: &NavMetrics,
+    origin: Pos2,
+    width: f32,
+) -> Option<Section> {
+    macro_rules! row {
+        ($s:expr, $i:expr, $l:expr, $b:expr) => {
+            NavRow {
+                section: $s,
+                icon: $i,
+                label: $l,
+                badge: $b,
+            }
+        };
+    }
+    let groups: [(Option<&str>, Vec<NavRow>); 3] = [
+        (
+            None,
+            vec![
+                row!(
+                    Section::All,
+                    Icon::KeyRound,
+                    "All Items",
+                    Some((c.all, false))
+                ),
+                row!(
+                    Section::Favorites,
+                    Icon::Star,
+                    "Favorites",
+                    Some((c.favorites, false))
+                ),
+                row!(
+                    Section::Totp,
+                    Icon::ShieldCheck,
+                    "2FA Codes",
+                    Some((c.totp, false))
+                ),
+            ],
+        ),
+        (
+            Some("Categories"),
+            vec![
+                row!(
+                    Section::Login,
+                    Icon::Globe,
+                    "Logins",
+                    Some((c.login, false))
+                ),
+                row!(
+                    Section::Note,
+                    Icon::FileText,
+                    "Secure Notes",
+                    Some((c.note, false))
+                ),
+                row!(
+                    Section::Card,
+                    Icon::CreditCard,
+                    "Cards",
+                    Some((c.card, false))
+                ),
+                row!(
+                    Section::Identity,
+                    Icon::UserCheck,
+                    "Identities",
+                    Some((c.identity, false))
+                ),
+            ],
+        ),
+        (
+            Some("Tools"),
+            vec![
+                row!(
+                    Section::Audit,
+                    Icon::HeartPulse,
+                    "Health Check",
+                    Some((c.audit, true))
+                ),
+                row!(Section::Generator, Icon::WandSparkles, "Generator", None),
+                row!(Section::Settings, Icon::Settings, "Settings", None),
+                row!(Section::Trash, Icon::Trash, "Trash", Some((c.trash, false))),
+            ],
+        ),
+    ];
+
+    let mut clicked = None;
+    let mut y = origin.y + m.top_gap;
+    for (title, rows) in &groups {
+        if let Some(title) = title {
+            let hrect = Rect::from_min_size(Pos2::new(origin.x, y), Vec2::new(width, m.heading_h));
+            heading(ui, th, compact, hrect, title);
+            y += m.heading_h;
+        }
+        let card = Rect::from_min_size(
+            Pos2::new(origin.x, y),
+            Vec2::new(width, m.card_h(rows.len())),
+        );
         neu::surface(
             ui.painter(),
             th,
-            rect,
-            layout::RADIUS_CTRL,
-            Depth::RaisedSm,
+            card,
+            layout::RADIUS_CARD,
+            Depth::InsetSm,
             th.bg,
         );
-    }
-    let color = if active {
-        th.accent
-    } else if resp.hovered() {
-        th.text
-    } else {
-        th.muted
-    };
-    if compact {
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(rect.center(), Vec2::splat(layout::ICON)),
-            icon,
-            color,
-            false,
-            th.bg,
-        );
-        if let Some((_, danger)) = badge.filter(|b| b.0 > 0) {
-            // Optical dot in the row's top-right corner.
-            ui.painter().circle_filled(
-                Pos2::new(rect.right() - space::S, rect.top() + space::S),
-                3.5,
-                if danger { th.danger } else { th.subtle },
+
+        let mut states = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                Pos2::new(card.left(), card.top() + m.card_pad + i as f32 * m.pitch),
+                Vec2::new(width, m.pitch),
             );
-        }
-        tooltip::show(ui, th, &resp, label, false);
-    } else {
-        // Icon centred in the fixed ICON_COL; label on LABEL_X.
-        icons::paint(
-            ui.painter(),
-            Rect::from_center_size(
-                Pos2::new(
-                    rect.left() + NAV_PAD_X + layout::ICON_COL / 2.0,
-                    rect.center().y,
-                ),
-                Vec2::splat(layout::ICON),
-            ),
-            icon,
-            color,
-            false,
-            th.bg,
-        );
-        let font = sans(
-            14.0,
-            if active {
-                Weight::SemiBold
-            } else {
-                Weight::Medium
-            },
-        );
-        // Badge measured first so the label rect ends before it;
-        // the badge's right edge is BADGE_PAD_X from the row
-        // edge on every row.
-        let badge = badge.filter(|b| b.0 > 0).map(|(n, danger)| {
-            let c = if danger {
-                th.danger
-            } else if active {
-                th.accent
-            } else {
-                th.subtle
-            };
-            let g = crate::ui::widgets::galley(ui, &n.to_string(), mono(12.0, Weight::Regular), c);
-            (g, c)
-        });
-        let label_right = match &badge {
-            Some((g, _)) => rect.right() - BADGE_PAD_X - g.size().x - space::XS,
-            None => rect.right() - BADGE_PAD_X,
-        };
-        crate::ui::widgets::text_in(
-            ui,
-            Rect::from_min_max(
-                Pos2::new(rect.left() + LABEL_X, rect.top()),
-                Pos2::new(label_right.max(rect.left() + LABEL_X), rect.bottom()),
-            ),
-            label,
-            font,
-            color,
-        );
-        if let Some((g, c)) = badge {
-            ui.painter().galley(
-                Pos2::new(
-                    rect.right() - BADGE_PAD_X - g.size().x,
-                    rect.center().y - g.size().y / 2.0,
-                ),
-                g,
-                c,
+            let resp = ui
+                .interact(
+                    rect,
+                    egui::Id::unique(("sidebar-nav", row.label)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if compact {
+                tooltip::show(ui, th, &resp, row.label, false);
+            }
+            crate::ui::widgets::name_toggle(
+                &resp,
+                egui::Role::Tab,
+                true,
+                active == row.section,
+                row.label,
             );
+            if resp.clicked() {
+                clicked = Some(row.section);
+            }
+            states.push((rect, resp));
         }
+        if !compact {
+            for i in 1..rows.len() {
+                let ly = card.top() + m.card_pad + i as f32 * m.pitch;
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(card.left() + NAV_DIVIDER_X, ly),
+                        Pos2::new(card.right() - NAV_BADGE_PAD, ly + 1.0),
+                    ),
+                    0.0,
+                    th.divider,
+                );
+            }
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let (rect, resp) = &states[i];
+            let is_active = active == row.section;
+            let hovered = resp.hovered();
+            let pressed = resp.is_pointer_button_down_on();
+            let inset_x = if compact { 6.0 } else { space::XS };
+            let wash = Rect::from_min_max(
+                Pos2::new(rect.left() + inset_x, rect.top() + 3.0),
+                Pos2::new(rect.right() - inset_x, rect.bottom() - 3.0),
+            );
+            if is_active || pressed {
+                ui.painter()
+                    .rect_filled(wash, layout::RADIUS_CTRL, th.accent_soft);
+            } else if hovered {
+                ui.painter().rect_filled(
+                    wash,
+                    layout::RADIUS_CTRL,
+                    th.accent_soft.gamma_multiply(0.55),
+                );
+            }
+            nav_row_contents(ui, th, m, compact, is_active, hovered, pressed, *rect, row);
+            if resp.has_focus() {
+                crate::ui::widgets::focus_ring(ui, th, wash, layout::RADIUS_CTRL);
+            }
+        }
+        y += m.card_h(rows.len());
     }
-    if resp.has_focus() {
-        crate::ui::widgets::focus_ring(ui, th, rect, layout::RADIUS_CTRL);
-    }
-    crate::ui::widgets::name_toggle(&resp, eframe::egui::Role::Tab, true, active, label);
-    resp.clicked()
+    clicked
 }
 
-fn heading(ui: &mut Ui, th: &Theme, compact: bool, text: &str) {
-    let w = ui.available_width();
-    if compact {
-        ui.add_space(space::XXS);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, th.divider);
-        ui.add_space(space::XXS);
-    } else {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, HEADING_H), Sense::hover());
-        let rect = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + space::XXS), rect.max);
-        // Same left edge as the nav labels below it.
-        crate::ui::widgets::text_in(
-            ui,
-            Rect::from_min_max(Pos2::new(rect.left() + LABEL_X, rect.top()), rect.max),
-            text,
-            sans(11.0, Weight::SemiBold),
-            th.subtle,
+/// Fade strip at a cut edge of the scrolling nav, so a clipped
+/// card reads as "more below" instead of a hard crop.
+fn edge_fade(ui: &Ui, th: &Theme, rect: Rect, top: bool) {
+    let strips = 16;
+    for i in 0..strips {
+        let t = i as f32 / strips as f32;
+        let alpha = if top { 1.0 - t } else { t };
+        let h = rect.height() / strips as f32;
+        let y = rect.top() + i as f32 * h;
+        ui.painter().rect_filled(
+            Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), h + 1.0)),
+            0.0,
+            th.bg.gamma_multiply(alpha * 0.92),
         );
     }
 }
@@ -390,34 +730,35 @@ pub fn show(
 ) -> Option<SidebarAction> {
     let mut action = None;
     let full = ui.max_rect();
+    let dense = full.height() < 720.0;
+    let header_btn = if dense { 32.0 } else { layout::BTN_H_S };
+    let header_h = space::XXS + header_btn + space::S + 1.0;
+    let fm = FootMetrics::solve(full.height(), compact);
 
-    // Brand header: one exact row. Logo left edge = nav row
-    // left edge, theme toggle right edge = nav row right edge,
-    // title on the nav-label column, all vertically centred.
     let header = Rect::from_min_size(
         Pos2::new(full.left(), full.top() + space::XXS),
-        Vec2::new(full.width(), layout::BTN_H_S),
+        Vec2::new(full.width(), header_btn),
     );
     if compact {
         logo(
             ui,
             th,
-            Rect::from_center_size(header.center(), Vec2::splat(layout::BTN_H_S)),
+            Rect::from_center_size(header.center(), Vec2::splat(header_btn)),
         );
     } else {
         logo(
             ui,
             th,
-            Rect::from_min_size(header.min, Vec2::splat(layout::BTN_H_S)),
+            Rect::from_min_size(header.min, Vec2::splat(header_btn)),
         );
         let toggle = Rect::from_min_size(
-            Pos2::new(header.right() - layout::BTN_H_S, header.top()),
-            Vec2::splat(layout::BTN_H_S),
+            Pos2::new(header.right() - header_btn, header.top()),
+            Vec2::splat(header_btn),
         );
         crate::ui::widgets::text_in(
             ui,
             Rect::from_min_max(
-                Pos2::new(full.left() + LABEL_X, header.top()),
+                Pos2::new(full.left() + TITLE_X, header.top()),
                 Pos2::new(toggle.left() - space::XS, header.bottom()),
             ),
             "AetherVault",
@@ -429,8 +770,8 @@ pub fn show(
         } else {
             (Icon::Moon, "Switch to dark mode")
         };
-        if Button::icon_only(icon, layout::BTN_H_S)
-            .size(layout::BTN_H_S, 0.0, layout::RADIUS_S)
+        if Button::icon_only(icon, header_btn)
+            .size(header_btn, 0.0, layout::RADIUS_S)
             .icon_size(layout::ICON_BTN_GLYPH)
             .color(th.muted)
             .tooltip(tip)
@@ -441,115 +782,70 @@ pub fn show(
         }
     }
     let divider = Rect::from_min_size(
-        Pos2::new(full.left(), full.top() + HEADER_H - 1.0),
+        Pos2::new(full.left(), full.top() + header_h - 1.0),
         Vec2::new(full.width(), 1.0),
     );
     ui.painter().rect_filled(divider, 0.0, th.divider);
 
-    // Nav between header and footer; it scrolls instead of the
-    // footer ever crowding or clipping. At the default
-    // 1180x780 window the pane content is 680 pt tall
-    // (780 - 36 titlebar - 2x20 vault pad - 2x12 pane inset),
-    // so the nav gets 680 - HEADER_H(53) - FOOTER_H(166) = 461
-    // for 456 pt of nav content: all eleven items fit, 5 pt slack.
-    let footer_h = if compact { FOOTER_RAIL_H } else { FOOTER_H };
     let nav_rect = Rect::from_min_max(
-        Pos2::new(full.left(), full.top() + HEADER_H),
-        Pos2::new(full.right(), full.bottom() - footer_h),
+        Pos2::new(full.left(), full.top() + header_h),
+        Pos2::new(full.right(), full.bottom() - fm.height),
     );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect), |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("sidebar-scroll")
-            .show(ui, |ui| {
-                ui.add_space(space::XXS);
-                let mut item = |ui: &mut Ui,
-                                s: Section,
-                                icon: Icon,
-                                label: &str,
-                                badge: Option<(usize, bool)>| {
-                    if nav_item(ui, th, compact, active == s, icon, label, badge) {
-                        action = Some(SidebarAction::Select(s));
-                    }
-                };
-                item(
-                    ui,
-                    Section::All,
-                    Icon::KeyRound,
-                    "All Items",
-                    Some((c.all, false)),
-                );
-                item(
-                    ui,
-                    Section::Favorites,
-                    Icon::Star,
-                    "Favorites",
-                    Some((c.favorites, false)),
-                );
-                item(
-                    ui,
-                    Section::Totp,
-                    Icon::ShieldCheck,
-                    "2FA Codes",
-                    Some((c.totp, false)),
-                );
-                heading(ui, th, compact, "Categories");
-                item(
-                    ui,
-                    Section::Login,
-                    Icon::Globe,
-                    "Logins",
-                    Some((c.login, false)),
-                );
-                item(
-                    ui,
-                    Section::Note,
-                    Icon::FileText,
-                    "Secure Notes",
-                    Some((c.note, false)),
-                );
-                item(
-                    ui,
-                    Section::Card,
-                    Icon::CreditCard,
-                    "Cards",
-                    Some((c.card, false)),
-                );
-                item(
-                    ui,
-                    Section::Identity,
-                    Icon::UserCheck,
-                    "Identities",
-                    Some((c.identity, false)),
-                );
-                heading(ui, th, compact, "Tools");
-                item(
-                    ui,
-                    Section::Audit,
-                    Icon::HeartPulse,
-                    "Health Check",
-                    Some((c.audit, true)),
-                );
-                item(
-                    ui,
-                    Section::Generator,
-                    Icon::WandSparkles,
-                    "Generator",
-                    None,
-                );
-                item(ui, Section::Settings, Icon::Settings, "Settings", None);
-                item(
-                    ui,
-                    Section::Trash,
-                    Icon::Trash,
-                    "Trash",
-                    Some((c.trash, false)),
-                );
-            });
-    });
+    let m = NavMetrics::solve(nav_rect.height(), compact);
+    let mut picked = None;
+    if m.scroll {
+        let out = ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("sidebar-scroll")
+                .show(ui, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(nav_rect.width(), m.content_h),
+                        Sense::hover(),
+                    );
+                    picked = nav_column(ui, th, compact, active, c, &m, rect.min, rect.width());
+                })
+        });
+        let offset = out.inner.state.clamped_offset().y;
+        let max_off = (m.content_h - nav_rect.height()).max(0.0);
+        if offset > 1.0 {
+            edge_fade(
+                ui,
+                th,
+                Rect::from_min_size(nav_rect.min, Vec2::new(nav_rect.width(), 24.0)),
+                true,
+            );
+        }
+        if offset < max_off - 1.0 {
+            edge_fade(
+                ui,
+                th,
+                Rect::from_min_max(
+                    Pos2::new(nav_rect.left(), nav_rect.bottom() - 24.0),
+                    nav_rect.max,
+                ),
+                false,
+            );
+        }
+    } else {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect), |ui| {
+            picked = nav_column(
+                ui,
+                th,
+                compact,
+                active,
+                c,
+                &m,
+                nav_rect.min,
+                nav_rect.width(),
+            );
+        });
+    }
+    if let Some(s) = picked {
+        action = Some(SidebarAction::Select(s));
+    }
 
-    // Footer in its exact rect at the pane bottom.
-    let foot = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - footer_h), full.max);
-    if let Some(a) = footer(ui, th, compact, foot, notices) {
+    let foot = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - fm.height), full.max);
+    if let Some(a) = footer(ui, th, compact, foot, &fm, notices) {
         action = Some(a);
     }
     action
@@ -575,6 +871,7 @@ fn footer(
     th: &Theme,
     compact: bool,
     foot: Rect,
+    fm: &FootMetrics,
     notices: &mut Notices,
 ) -> Option<SidebarAction> {
     let mut action = None;
@@ -587,7 +884,7 @@ fn footer(
         );
     };
     divider(ui, y);
-    y += 1.0 + space::XS;
+    y += 1.0 + fm.gap;
 
     if compact {
         // Rail actions centred in the rail, same size.
@@ -601,11 +898,11 @@ fn footer(
             ),
         ] {
             let rect = Rect::from_center_size(
-                Pos2::new(foot.center().x, y + layout::ICON_BTN_L / 2.0),
-                Vec2::splat(layout::ICON_BTN_L),
+                Pos2::new(foot.center().x, y + fm.rail_btn / 2.0),
+                Vec2::splat(fm.rail_btn),
             );
-            let mut b = Button::icon_only(icon, layout::ICON_BTN_L)
-                .size(layout::ICON_BTN_L, 0.0, layout::RADIUS_CTRL)
+            let mut b = Button::icon_only(icon, fm.rail_btn)
+                .size(fm.rail_btn, 0.0, layout::RADIUS_CTRL)
                 .icon_size(layout::ICON)
                 .tooltip(tip);
             b = if primary {
@@ -618,21 +915,18 @@ fn footer(
             {
                 action = Some(act);
             }
-            y += layout::ICON_BTN_L + space::XS;
+            y += fm.rail_btn + space::XS;
         }
         return action;
     }
 
     // 1. Actions: one width, one height, one radius.
-    let lock = Rect::from_min_size(
-        Pos2::new(foot.left(), y),
-        Vec2::new(foot.width(), layout::BTN_H_S),
-    );
+    let lock = Rect::from_min_size(Pos2::new(foot.left(), y), Vec2::new(foot.width(), fm.btn));
     if Button::new("Lock Vault")
         .icon(Icon::Lock)
         .icon_size(layout::ICON_BTN_GLYPH)
         .primary()
-        .size(layout::BTN_H_S, 0.0, layout::RADIUS_CTRL)
+        .size(fm.btn, 0.0, layout::RADIUS_CTRL)
         .font(sans(13.0, Weight::SemiBold))
         .tooltip("Ctrl+L")
         .show_at(ui, th, lock, egui::Id::unique("sidebar-lock"))
@@ -640,31 +934,28 @@ fn footer(
     {
         action = Some(SidebarAction::Lock);
     }
-    y += layout::BTN_H_S + space::XS;
-    let hide = Rect::from_min_size(
-        Pos2::new(foot.left(), y),
-        Vec2::new(foot.width(), layout::BTN_H_S),
-    );
+    y += fm.btn + fm.gap;
+    let hide = Rect::from_min_size(Pos2::new(foot.left(), y), Vec2::new(foot.width(), fm.btn));
     if Button::new("Hide to Tray")
         .icon(Icon::Minimize)
         .icon_size(layout::ICON_BTN_GLYPH)
         .color(th.muted)
-        .size(layout::BTN_H_S, 0.0, layout::RADIUS_CTRL)
+        .size(fm.btn, 0.0, layout::RADIUS_CTRL)
         .font(sans(13.0, Weight::Medium))
         .show_at(ui, th, hide, egui::Id::unique("sidebar-hide"))
         .clicked()
     {
         action = Some(SidebarAction::HideToTray);
     }
-    y += layout::BTN_H_S + space::XS;
+    y += fm.btn + fm.gap;
     divider(ui, y);
-    y += 1.0 + space::XS;
+    y += 1.0 + fm.gap;
 
     // 2. Credit row: text on the left edge (measured, clipped
     // before the icon pair), icon buttons on the right edge.
     let credit = Rect::from_min_size(
         Pos2::new(foot.left(), y),
-        Vec2::new(foot.width(), layout::ICON_BTN),
+        Vec2::new(foot.width(), fm.credit_h),
     );
     let line = format!("v{} · Made by iK4w4", crate::ui::VERSION);
     let font = sans(11.0, Weight::Medium);
@@ -685,15 +976,19 @@ fn footer(
             "Telegram: @iK4w4",
             crate::ui::creator::TELEGRAM_URL,
         ),
-        (Icon::Github, "GitHub: iK4w4", crate::ui::creator::GITHUB_URL),
+        (
+            Icon::Github,
+            "GitHub: iK4w4",
+            crate::ui::creator::GITHUB_URL,
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         // i=0 Telegram, i=1 GitHub ending flush right.
         let x = foot.right() - ICON_PAIR_W + i as f32 * (layout::ICON_BTN + space::XS);
-        let rect = Rect::from_min_size(
-            Pos2::new(x, credit.top()),
+        let rect = Rect::from_center_size(
+            Pos2::new(x + layout::ICON_BTN / 2.0, credit.center().y),
             Vec2::splat(layout::ICON_BTN),
         );
         if Button::icon_only(icon, layout::ICON_BTN)
@@ -707,7 +1002,7 @@ fn footer(
             crate::ui::creator::open(url, notices);
         }
     }
-    y += layout::ICON_BTN + space::XXS;
+    y += fm.credit_h + space::XXS;
 
     // 3. Support row: label and handle measured and placed on
     // one exact row, label on the credit row's left edge. The
@@ -716,7 +1011,7 @@ fn footer(
     // the glyph exactly after the label gap.
     let support = Rect::from_min_size(
         Pos2::new(foot.left(), y),
-        Vec2::new(foot.width(), layout::TEXT_ROW_H),
+        Vec2::new(foot.width(), fm.support_h),
     );
     let label_font = sans(11.0, Weight::Medium);
     let label_w = crate::ui::widgets::galley(ui, "Support:", label_font.clone(), th.muted)
@@ -730,17 +1025,21 @@ fn footer(
         th.muted,
     );
     let handle_font = sans(11.0, Weight::SemiBold);
-    let handle_w =
-        crate::ui::widgets::galley(ui, crate::ui::creator::SUPPORT_HANDLE, handle_font.clone(), th.accent)
-            .size()
-            .x;
+    let handle_w = crate::ui::widgets::galley(
+        ui,
+        crate::ui::creator::SUPPORT_HANDLE,
+        handle_font.clone(),
+        th.accent,
+    )
+    .size()
+    .x;
     let handle = Rect::from_min_size(
         Pos2::new(support.left() + label_w, support.top()),
         Vec2::new(handle_w + 2.0 * space::XXS, support.height()),
     );
     if Button::new(crate::ui::creator::SUPPORT_HANDLE)
         .kind(Kind::Link)
-        .size(layout::TEXT_ROW_H, 0.0, layout::RADIUS_S)
+        .size(fm.support_h, 0.0, layout::RADIUS_S)
         .font(handle_font)
         .tooltip("Open the support bot on Telegram")
         .show_at(ui, th, handle, egui::Id::unique("sidebar-support"))
@@ -749,4 +1048,70 @@ fn footer(
         crate::ui::creator::open(crate::ui::creator::SUPPORT_URL, notices);
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f32, b: f32) {
+        assert!((a - b).abs() < 0.01, "{a} != {b}");
+    }
+
+    #[test]
+    fn nav_comfort_keeps_mockup_pitch_and_centres_surplus() {
+        let m = NavMetrics::solve(700.0, false);
+        close(m.pitch, layout::NAV_PITCH);
+        close(m.card_pad, layout::NAV_CARD_PAD);
+        close(m.chip, layout::NAV_CHIP);
+        assert!(!m.scroll);
+        close(m.content_h, 700.0);
+        // Surplus widened the heading gaps (capped) and the
+        // rest split above/below: painted height leaves the
+        // same gap at the bottom as top_gap added at the top.
+        let painted = m.top_gap + 2.0 * m.heading_h + 6.0 * m.card_pad + 11.0 * m.pitch;
+        close(700.0 - painted, m.top_gap - space::S);
+    }
+
+    #[test]
+    fn nav_compresses_before_it_scrolls() {
+        for h in [560.0, 500.0, 470.0] {
+            let m = NavMetrics::solve(h, false);
+            assert!(!m.scroll, "h={h}");
+            close(m.content_h, h);
+            assert!(m.pitch >= layout::NAV_PITCH_MIN && m.pitch < layout::NAV_PITCH);
+        }
+        let tight = NavMetrics::solve(400.0, false);
+        assert!(tight.scroll);
+        close(tight.pitch, layout::NAV_PITCH_MIN);
+        assert!(tight.content_h > 400.0);
+    }
+
+    #[test]
+    fn nav_rail_uses_compact_metrics_and_scrolls_when_tight() {
+        let m = NavMetrics::solve(500.0, true);
+        assert!(!m.scroll);
+        close(m.heading_h, 16.0);
+        close(m.card_pad, 6.0);
+        close(m.content_h, 500.0);
+        let tight = NavMetrics::solve(300.0, true);
+        assert!(tight.scroll);
+        close(tight.pitch, layout::NAV_PITCH_MIN);
+    }
+
+    #[test]
+    fn footer_density_stages_keep_credit_and_support() {
+        let full = FootMetrics::solve(800.0, false);
+        close(full.height, 166.0);
+        close(full.btn, layout::BTN_H_S);
+        let mid = FootMetrics::solve(600.0, false);
+        close(mid.height, 142.0);
+        let short = FootMetrics::solve(400.0, false);
+        close(short.height, 126.0);
+        for fm in [full, mid, short] {
+            assert!(fm.credit_h > 0.0 && fm.support_h > 0.0);
+        }
+        close(FootMetrics::solve(800.0, true).height, 109.0);
+        close(FootMetrics::solve(500.0, true).height, 101.0);
+    }
 }

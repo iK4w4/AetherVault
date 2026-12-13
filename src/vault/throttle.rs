@@ -60,13 +60,37 @@ impl ThrottleState {
 pub struct ThrottleStore {
     path: PathBuf,
     lockout_secs: u64,
+    /// In-memory fallback (M7): the last state this process
+    /// recorded, kept when the sidecar cannot be written
+    /// (read-only folder, locked file). Without it, a folder
+    /// the app cannot write to silently disabled the lockout
+    /// for the whole session — every failure evaporated.
+    /// `authoritative` means the disk copy is known stale
+    /// (a save/reset failed to land), so memory wins over
+    /// whatever older state the file still holds.
+    memory: std::sync::Mutex<MemoryState>,
 }
+
+#[derive(Default)]
+struct MemoryState {
+    state: Option<ThrottleState>,
+    authoritative: bool,
+}
+
+/// Sidecar size cap on load: a real sidecar is ~80 bytes. A
+/// bloated or hostile file must not be read whole into memory.
+const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
+/// Sanity caps for crafted counts: escalation factors already
+/// cap the duration, but absurd counts must not persist or
+/// overflow arithmetic downstream.
+const MAX_SANE_COUNT: u32 = 1_000;
 
 impl ThrottleStore {
     pub fn with_lockout(vault_path: &Path, lockout_secs: u64) -> Self {
         Self {
             path: throttle_path(vault_path),
             lockout_secs,
+            memory: std::sync::Mutex::new(MemoryState::default()),
         }
     }
 
@@ -78,10 +102,28 @@ impl ThrottleStore {
     /// file is treated as fresh too (it holds no secrets, and a
     /// corrupt sidecar must never cause a lockout).
     pub fn load(&self) -> ThrottleState {
-        let Ok(text) = std::fs::read_to_string(&self.path) else {
-            return ThrottleState::default();
-        };
-        serde_json::from_str(&text).unwrap_or_default()
+        let memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        if memory.authoritative {
+            if let Some(state) = memory.state {
+                return state;
+            }
+        }
+        let from_disk = std::fs::metadata(&self.path)
+            .ok()
+            .filter(|m| m.len() <= MAX_SIDECAR_BYTES)
+            .and_then(|_| std::fs::read_to_string(&self.path).ok())
+            .and_then(|text| serde_json::from_str::<ThrottleState>(&text).ok());
+        match from_disk {
+            Some(mut state) => {
+                state.failed_attempts = state.failed_attempts.min(MAX_SANE_COUNT);
+                state.lockout_count = state.lockout_count.min(MAX_SANE_COUNT);
+                state
+            }
+            // Missing / corrupt / oversized / unreadable sidecar:
+            // the in-memory record (if any) is better than
+            // pretending no failures ever happened.
+            None => memory.state.unwrap_or_default(),
+        }
     }
 
     /// Effective state: an expired lockout reads as a fresh count,
@@ -99,47 +141,82 @@ impl ThrottleStore {
     }
 
     pub fn effective(&self, now_unix: i64) -> ThrottleState {
+        self.effective_clamped(now_unix).0
+    }
+
+    /// Effective state plus whether a clock-back / crafted
+    /// deadline had to be clamped, so callers on a write path
+    /// (`check`, `record_failure`) can PERSIST the clamped
+    /// deadline (L8): an unpersisted clamp re-derives from the
+    /// raw far-future value on every load, and if the clock
+    /// later jumps forward past the clamp but not the raw
+    /// value, the lockout stretches again.
+    fn effective_clamped(&self, now_unix: i64) -> (ThrottleState, bool) {
         let state = self.load();
         if state.locked_until_unix != 0 && state.locked_until_unix <= now_unix {
             // Expired: fresh failure count, but the escalation
             // level survives — otherwise every lockout would be
             // the short first one again.
-            ThrottleState {
-                lockout_count: state.lockout_count,
-                ..ThrottleState::default()
-            }
+            (
+                ThrottleState {
+                    lockout_count: state.lockout_count,
+                    ..ThrottleState::default()
+                },
+                false,
+            )
         } else if state.locked_until_unix
             > now_unix.saturating_add(self.lockout_duration(state.lockout_count.max(1)) as i64)
         {
-            ThrottleState {
-                locked_until_unix: now_unix
-                    .saturating_add(self.lockout_duration(state.lockout_count.max(1)) as i64),
-                ..state
-            }
+            (
+                ThrottleState {
+                    locked_until_unix: now_unix
+                        .saturating_add(self.lockout_duration(state.lockout_count.max(1)) as i64),
+                    ..state
+                },
+                true,
+            )
         } else {
-            state
+            (state, false)
         }
     }
 
     fn save(&self, state: &ThrottleState) {
-        // Best-effort: a throttle write failure must never block an
-        // unlock or a save. The in-memory path is unaffected.
+        // Best-effort on disk, exact in memory: a throttle write
+        // failure must never block an unlock, but it must not
+        // silently disable the lockout either — the in-memory
+        // copy becomes authoritative until a write lands again.
         // Atomic temp+rename (same as vault writes) so a crash
         // mid-write can't leave a torn sidecar.
-        if let Ok(text) = serde_json::to_string(state) {
-            let _ = super::atomic_write(&self.path, text.as_bytes());
-        }
+        let landed = serde_json::to_string(state)
+            .map(|text| super::atomic_write(&self.path, text.as_bytes()).is_ok())
+            .unwrap_or(false);
+        let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        memory.state = Some(*state);
+        memory.authoritative = !landed;
     }
 
     fn remove(&self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Reset is authoritative in memory even if the file
+        // cannot be removed: a stale sidecar must not resurrect
+        // a lockout the owner already cleared by unlocking.
+        let landed = match std::fs::remove_file(&self.path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        memory.state = Some(ThrottleState::default());
+        memory.authoritative = !landed;
     }
 
     /// Refuse the attempt while locked out, with the seconds left
     /// in the message (the UI shows the wait instead of a bare
     /// failure).
     pub fn check(&self, now_unix: i64) -> Result<()> {
-        let state = self.effective(now_unix);
+        let (state, clamped) = self.effective_clamped(now_unix);
+        if clamped {
+            self.save(&state);
+        }
         if state.is_locked_out(now_unix) {
             return Err(VaultError::Validation(format!(
                 "Too many failed unlock attempts — try again in {} seconds.",
@@ -154,15 +231,17 @@ impl ThrottleStore {
     /// alone (no lockout extension — the deadline is fixed from
     /// the 5th failure).
     pub fn record_failure(&self, now_unix: i64) {
-        let mut state = self.effective(now_unix);
+        let (mut state, clamped) = self.effective_clamped(now_unix);
         if state.is_locked_out(now_unix) {
+            if clamped {
+                self.save(&state);
+            }
             return;
         }
         state.failed_attempts = state.failed_attempts.saturating_add(1);
         if state.failed_attempts >= MAX_FAILED_UNLOCKS {
             state.lockout_count = state.lockout_count.saturating_add(1);
-            state.locked_until_unix =
-                now_unix + self.lockout_duration(state.lockout_count) as i64;
+            state.locked_until_unix = now_unix + self.lockout_duration(state.lockout_count) as i64;
         }
         self.save(&state);
     }
@@ -186,8 +265,10 @@ mod tests {
     use super::*;
 
     fn temp_store(name: &str, lockout_secs: u64) -> (ThrottleStore, PathBuf) {
-        let dir = std::env::temp_dir()
-            .join(format!("aethervault-test-{}-throttle-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "aethervault-test-{}-throttle-{name}",
+            std::process::id()
+        ));
         let _ = std::fs::create_dir_all(&dir);
         let vault = dir.join("vault.dat");
         (ThrottleStore::with_lockout(&vault, lockout_secs), dir)
@@ -204,10 +285,8 @@ mod tests {
         assert_eq!(store.effective(now).failed_attempts, 4);
         assert!(!store.effective(now).is_locked_out(now));
         // A fresh store object reading the same sidecar sees it.
-        let reloaded = ThrottleStore::with_lockout(
-            &store.path().parent().unwrap().join("vault.dat"),
-            30,
-        );
+        let reloaded =
+            ThrottleStore::with_lockout(&store.path().parent().unwrap().join("vault.dat"), 30);
         assert_eq!(reloaded.effective(now).failed_attempts, 4);
         // 5th failure locks out for 30 s.
         store.record_failure(now);
@@ -232,5 +311,74 @@ mod tests {
         std::fs::write(dir.join("vault.throttle.json"), "{not json").expect("write");
         assert_eq!(store.effective(1_700_000_000).failed_attempts, 0);
         assert!(store.check(1_700_000_000).is_ok());
+    }
+    #[test]
+    fn unwritable_sidecar_falls_back_to_memory() {
+        // Vault path inside a directory that does not exist:
+        // every sidecar write fails, so the lockout must live
+        // in memory instead of evaporating (M7).
+        let dir = std::env::temp_dir().join(format!(
+            "aethervault-test-{}-throttle-nowhere",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ThrottleStore::with_lockout(&dir.join("vault.dat"), 30);
+        let now = 1_700_000_000i64;
+        for _ in 0..5 {
+            store.record_failure(now);
+        }
+        assert!(!store.path().exists(), "sidecar never landed");
+        let state = store.effective(now);
+        assert_eq!(state.failed_attempts, 5);
+        assert!(state.is_locked_out(now));
+        assert!(store.check(now).is_err());
+        // Reset also holds in memory.
+        store.reset();
+        assert_eq!(store.effective(now).failed_attempts, 0);
+        assert!(store.check(now).is_ok());
+    }
+
+    #[test]
+    fn oversized_sidecar_is_not_read() {
+        let (store, dir) = temp_store("oversized", 30);
+        let big = " ".repeat((MAX_SIDECAR_BYTES + 1) as usize);
+        std::fs::write(dir.join("vault.throttle.json"), big).expect("write");
+        assert_eq!(store.effective(1_700_000_000).failed_attempts, 0);
+        assert!(store.check(1_700_000_000).is_ok());
+    }
+
+    #[test]
+    fn clock_back_deadline_is_clamped_and_persisted() {
+        let (store, dir) = temp_store("clock-back", 30);
+        let now = 1_700_000_000i64;
+        // Deadline an hour out (clock was ahead when written,
+        // or the sidecar was crafted): effective remaining is
+        // one lockout length, and check() persists the clamp.
+        std::fs::write(
+            dir.join("vault.throttle.json"),
+            format!(
+                "{{\"failed_attempts\":5,\"locked_until_unix\":{},\"lockout_count\":1}}",
+                now + 3600
+            ),
+        )
+        .expect("write sidecar");
+        assert_eq!(store.effective(now).remaining_secs(now), 30);
+        assert!(store.check(now).is_err());
+        let on_disk: ThrottleState =
+            serde_json::from_str(&std::fs::read_to_string(store.path()).expect("read"))
+                .expect("parse");
+        assert_eq!(on_disk.locked_until_unix, now + 30);
+        // Crafted absurd counts are sanity-capped on load.
+        std::fs::write(
+            dir.join("vault.throttle.json"),
+            "{\"failed_attempts\":4000000000,\"locked_until_unix\":0,\"lockout_count\":4000000000}",
+        )
+        .expect("write crafted");
+        // A fresh store: the first store's memory is
+        // authoritative after its persisted clamp.
+        let fresh = ThrottleStore::with_lockout(&dir.join("vault.dat"), 30);
+        let state = fresh.effective(now);
+        assert!(state.failed_attempts <= MAX_SANE_COUNT);
+        assert!(state.lockout_count <= MAX_SANE_COUNT);
     }
 }

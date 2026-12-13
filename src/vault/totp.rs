@@ -10,6 +10,7 @@
 use totp_rs::{Algorithm, Secret, TOTP};
 
 use crate::errors::{Result, VaultError};
+use crate::logic::totp_input::{looks_like_padded_base32, valid_digits, valid_period, OtpUri};
 
 /// TOTP validity period in seconds (RFC default).
 pub const TOTP_PERIOD: u64 = 30;
@@ -63,13 +64,20 @@ pub fn parse_algorithm(raw: &str) -> Result<Algorithm> {
 
 /// Clean a user-typed base32 secret at PARSE time only (stored
 /// bytes are never rewritten): uppercase, drop whitespace and
-/// hyphens, and map the classic confusables 0→O, 1→L, 8→B the
-/// way peer authenticators do — one mistyped character should
-/// not silently produce wrong codes forever. Anything else
-/// outside the base32 alphabet still fails decoding below.
+/// hyphens, strip `=` padding (issuers that pad to whole groups
+/// of 8 are common; the validator already accepted them), and
+/// map the classic confusables 0→O, 1→L, 8→B the way peer
+/// authenticators do — one mistyped character should not
+/// silently produce wrong codes forever. Anything else outside
+/// the base32 alphabet still fails decoding below.
 pub fn sanitize_secret(raw: &str) -> String {
-    raw.chars()
+    let compact: String = raw
+        .chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    compact
+        .trim_end_matches('=')
+        .chars()
         .map(|c| match c.to_ascii_uppercase() {
             '0' => 'O',
             '1' => 'L',
@@ -80,11 +88,13 @@ pub fn sanitize_secret(raw: &str) -> String {
 }
 
 fn decode_secret(cleaned: &str) -> Result<Vec<u8>> {
-    let secret = Secret::Encoded(cleaned.to_string()).to_bytes().map_err(|_| {
-        VaultError::InvalidTotpSecret(
-            "not valid base32 (check for typos — the secret itself is never shown)".into(),
-        )
-    })?;
+    let secret = Secret::Encoded(cleaned.to_string())
+        .to_bytes()
+        .map_err(|_| {
+            VaultError::InvalidTotpSecret(
+                "not valid base32 (check for typos — the secret itself is never shown)".into(),
+            )
+        })?;
     if secret.len() < 10 {
         return Err(VaultError::InvalidTotpSecret(format!(
             "TOTP secret is only {} bytes — at least 10 bytes (80 bits) are required",
@@ -106,6 +116,14 @@ fn decode_steam_secret(raw: &str) -> Result<Vec<u8>> {
     }
     use base64::Engine as _;
     let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    // Padded base32 that failed base32 decoding (bad length, too
+    // short) must not fall through to base64: that silently
+    // produced different bytes — and wrong Steam codes.
+    if looks_like_padded_base32(&compact.replace('-', "")) {
+        return Err(VaultError::InvalidTotpSecret(
+            "not valid base32 (check for typos — the secret itself is never shown)".into(),
+        ));
+    }
     let engine = base64::engine::general_purpose::STANDARD;
     let decoded = engine.decode(&compact).or_else(|_| {
         // Tolerate missing padding, like the frontend validator.
@@ -152,7 +170,15 @@ pub fn code_with_params(
         // Steam Guard: the whole remainder is the secret (base32,
         // or base64 as Steam itself issues it).
         let secret = decode_steam_secret(&field["steam://".len()..])?;
-        TOTP::new_unchecked(Algorithm::Steam, 5, 1, TOTP_PERIOD, secret, None, "Steam".to_string())
+        TOTP::new_unchecked(
+            Algorithm::Steam,
+            5,
+            1,
+            TOTP_PERIOD,
+            secret,
+            None,
+            "Steam".to_string(),
+        )
     } else if lower.starts_with("otpauth://") {
         build_from_uri_with_params(field, period, digits, algorithm)?
     } else {
@@ -181,84 +207,28 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Minimal `otpauth://` query parsing (no `url` crate in the tree):
-/// returns (secret, period?, digits?, algorithm?) with the raw
-/// query values still unclamped; clamping happens in the caller.
-fn parse_otpauth_query(uri: &str) -> (String, Option<String>, Option<String>, Option<String>) {
-    let query = uri.split_once('?').map(|x| x.1).unwrap_or("");
-    let mut secret = String::new();
-    let mut period = None;
-    let mut digits = None;
-    let mut algorithm = None;
-    for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        // Percent-decode the few escapes a QR-scanned URI can carry
-        // (+ is a space in query strings; %XX is a raw byte).
-        let v = percent_decode(v);
-        match k.to_lowercase().as_str() {
-            "secret" => secret = v,
-            "period" => period = Some(v),
-            "digits" => digits = Some(v),
-            "algorithm" => algorithm = Some(v),
-            _ => {}
-        }
-    }
-    (secret, period, digits, algorithm)
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
-                    i += 3;
-                    continue;
-                }
-                out.push(bytes[i]);
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn build_from_uri_with_params(
     uri: &str,
     period: u32,
     digits: u32,
     algorithm: &str,
 ) -> Result<TOTP> {
-    // Host part between "otpauth://" and the next '/': "hotp" is a
-    // different (counter-based) scheme — reject, don't silently
-    // treat it as TOTP.
-    let after_scheme = uri.split_once("://").map(|x| x.1).unwrap_or("");
-    let host = after_scheme.split('/').next().unwrap_or("");
-    if host.eq_ignore_ascii_case("hotp") {
+    // The one shared otpauth parser (logic::totp_input): host,
+    // fragment, duplicate params, percent/case keys and the
+    // no-label form all split exactly as validation sees them.
+    let parsed = OtpUri::parse(uri)
+        .ok_or_else(|| VaultError::InvalidTotpSecret("not an otpauth://totp URI".into()))?;
+    if parsed.host == "hotp" {
         return Err(VaultError::InvalidTotpSecret(
             "HOTP (counter-based) URIs are not supported — only TOTP.".into(),
         ));
     }
-    let (secret_raw, uri_period, uri_digits, uri_algo) = parse_otpauth_query(uri);
+    let secret_raw = parsed.get("secret").unwrap_or("");
     if secret_raw.trim().is_empty() {
         return Err(VaultError::InvalidTotpSecret("missing secret".into()));
     }
-    if host.eq_ignore_ascii_case("steam") {
-        let secret = decode_steam_secret(&secret_raw)?;
+    if parsed.host == "steam" {
+        let secret = decode_steam_secret(secret_raw)?;
         return Ok(TOTP::new_unchecked(
             Algorithm::Steam,
             5,
@@ -269,48 +239,46 @@ fn build_from_uri_with_params(
             "Steam".to_string(),
         ));
     }
-    if !host.eq_ignore_ascii_case("totp") {
+    if parsed.host != "totp" {
         return Err(VaultError::InvalidTotpSecret(
             "not an otpauth://totp URI".into(),
         ));
     }
-    let secret = decode_secret(&sanitize_secret(&secret_raw))?;
+    let secret = decode_secret(&sanitize_secret(secret_raw))?;
     // URI params win when present, but they are VALIDATED, not
     // silently clamped: a pasted URI saying digits=7.5 or
     // period=0 is broken input, and quietly substituting other
     // values would produce wrong codes with no explanation.
     // Absent params fall back to the caller's (clamped) values.
-    let step = match uri_period.as_deref() {
-        Some(p) => p
-            .parse::<u32>()
-            .ok()
-            .filter(|v| (1..=86_400).contains(v))
-            .map(|v| v as u64)
-            .ok_or_else(|| {
-                VaultError::InvalidTotpSecret(
-                    "the URI's period must be a whole number of seconds (1–86400)".into(),
-                )
-            })?,
+    let step = match parsed.get("period") {
+        Some(p) => valid_period(p).map(u64::from).ok_or_else(|| {
+            VaultError::InvalidTotpSecret(
+                "the URI's period must be a whole number of seconds (1–86400)".into(),
+            )
+        })?,
         None => clamp_period(period),
     };
-    let dig = match uri_digits.as_deref() {
-        Some(d) => d
-            .parse::<u32>()
-            .ok()
-            .filter(|v| (6..=8).contains(v))
-            .map(|v| v as usize)
-            .ok_or_else(|| {
-                VaultError::InvalidTotpSecret(
-                    "the URI's digits must be a whole number from 6 to 8".into(),
-                )
-            })?,
+    let dig = match parsed.get("digits") {
+        Some(d) => valid_digits(d).map(|v| v as usize).ok_or_else(|| {
+            VaultError::InvalidTotpSecret(
+                "the URI's digits must be a whole number from 6 to 8".into(),
+            )
+        })?,
         None => clamp_digits(digits),
     };
-    let algo = match uri_algo.as_deref() {
+    let algo = match parsed.get("algorithm") {
         Some(a) => parse_algorithm(a)?,
         None => parse_algorithm(algorithm)?,
     };
-    Ok(TOTP::new_unchecked(algo, dig, 1, step, secret, None, "AetherVault".to_string()))
+    Ok(TOTP::new_unchecked(
+        algo,
+        dig,
+        1,
+        step,
+        secret,
+        None,
+        "AetherVault".to_string(),
+    ))
 }
 
 #[cfg(test)]
@@ -354,7 +322,12 @@ mod tests {
         let uri = "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&issuer=Example";
         let (code, _, _) = code_with_params(uri, 30, 6, "SHA1").expect("code from uri");
         assert_eq!(code.len(), 6);
-        assert_eq!(code, code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("bare").0);
+        assert_eq!(
+            code,
+            code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1")
+                .expect("bare")
+                .0
+        );
     }
 
     #[test]
@@ -369,13 +342,9 @@ mod tests {
             "SHA1"
         )
         .is_err());
-        assert!(code_with_params(
-            "otpauth://totp/Example:alice?issuer=Example",
-            30,
-            6,
-            "SHA1"
-        )
-        .is_err());
+        assert!(
+            code_with_params("otpauth://totp/Example:alice?issuer=Example", 30, 6, "SHA1").is_err()
+        );
     }
 
     #[test]
@@ -415,8 +384,7 @@ mod tests {
     #[test]
     fn rfc6238_sha256_and_sha512_vectors() {
         // RFC 6238 Appendix B, 8-digit codes.
-        let sha256_b32 =
-            "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA";
+        let sha256_b32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA";
         let sha512_b32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA";
         let mk = |algo: Algorithm, b32: &str| {
             TOTP::new(
@@ -546,8 +514,8 @@ mod tests {
         let unpadded = b64.trim_end_matches('=');
         assert_eq!(decode_steam_secret(unpadded).expect("unpadded"), bytes);
         // And through the public path it yields a Steam code.
-        let (code, _, _) = code_with_params(&format!("steam://{b64}"), 30, 6, "SHA1")
-            .expect("steam base64 code");
+        let (code, _, _) =
+            code_with_params(&format!("steam://{b64}"), 30, 6, "SHA1").expect("steam base64 code");
         assert_eq!(code.len(), 5);
         // Garbage that is neither base32 nor base64 still fails.
         assert!(decode_steam_secret("!!!not-a-secret!!!").is_err());
@@ -603,6 +571,51 @@ mod tests {
         )
         .expect_err("hotp");
         assert!(err.to_string().contains("HOTP"), "got: {err}");
+    }
+
+    #[test]
+    fn padded_base32_generates_the_same_code() {
+        // Issuers that pad to whole groups of 8: sanitize strips
+        // the padding instead of failing (or, for Steam, falling
+        // through to a wrong base64 decode).
+        let bare = code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("bare");
+        let padded = code_with_params("JBSWY3DPEHPK3PXP====", 30, 6, "SHA1").expect("padded");
+        assert_eq!(bare.0, padded.0);
+        assert_eq!(sanitize_secret("jbswy3dp-ehpk3pxp===="), "JBSWY3DPEHPK3PXP");
+        let steam_bare =
+            code_with_params("steam://63BEDWCQZKTQWPESARIERL5DTTQFCJTK", 30, 6, "SHA1")
+                .expect("steam bare");
+        let steam_padded = code_with_params(
+            "steam://63BEDWCQZKTQWPESARIERL5DTTQFCJTK====",
+            30,
+            6,
+            "SHA1",
+        )
+        .expect("steam padded");
+        assert_eq!(steam_bare.0, steam_padded.0);
+        // Padded but invalid base32 (14-char body) is rejected,
+        // not base64-decoded into different bytes.
+        assert!(decode_steam_secret("JBSWY3DPEHPK3P==").is_err());
+        assert!(code_with_params("steam://JBSWY3DPEHPK3P==", 30, 6, "SHA1").is_err());
+    }
+
+    #[test]
+    fn uri_shapes_match_the_validator() {
+        // No label, fragment, duplicate params (first wins),
+        // percent-encoded / upper-case keys.
+        let bare = code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("bare");
+        for uri in [
+            "otpauth://totp?secret=JBSWY3DPEHPK3PXP",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP#frag",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&secret=AAAAAAAAAAAAAAAA",
+            "otpauth://totp/X?%73ECRET=JBSWY3DPEHPK3PXP",
+        ] {
+            assert_eq!(
+                code_with_params(uri, 30, 6, "SHA1").expect(uri).0,
+                bare.0,
+                "{uri}"
+            );
+        }
     }
 
     #[test]

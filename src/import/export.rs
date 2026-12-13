@@ -1,10 +1,20 @@
 //! Plaintext export in the Bitwarden CSV column layout, every cell
 //! formula-sanitised (see `csv::sanitize_cell`).
+//!
+//! Two columns extend the Bitwarden layout so nothing is lost on
+//! re-import here: `card_pin` (Bitwarden CSV has no PIN column)
+//! and `tags` (a JSON array of every tag; `folder` still carries
+//! the first tag for Bitwarden). Their presence is also the
+//! own-export marker the importer uses before applying the
+//! formula-unsanitize inverse. Custom fields stay in Bitwarden's
+//! `label: value` lines when that is lossless; a hidden field, a
+//! label with a colon, or a value with a newline switches the
+//! cell to a JSON array, which the importer reads back exactly.
 
 use super::csv::escape;
-use crate::model::{Category, VaultEntry};
+use crate::model::{Category, CustomField, VaultEntry};
 
-const HEADERS: [&str; 29] = [
+const HEADERS: [&str; 31] = [
     "folder",
     "favorite",
     "type",
@@ -22,6 +32,7 @@ const HEADERS: [&str; 29] = [
     "card_expmonth",
     "card_expyear",
     "card_code",
+    "card_pin",
     "identity_title",
     "identity_firstname",
     "identity_lastname",
@@ -34,7 +45,84 @@ const HEADERS: [&str; 29] = [
     "identity_postalcode",
     "identity_ssn",
     "identity_passportnumber",
+    "tags",
 ];
+
+/// The `fields` cell for `fields` (see module docs).
+fn encode_fields(fields: &[CustomField]) -> String {
+    let plain_safe = fields.iter().all(|f| {
+        !f.hidden
+            && !f.label.is_empty()
+            && f.label.trim() == f.label
+            && !f.label.contains([':', '\n', '\r'])
+            && !f.value.contains(['\n', '\r'])
+    });
+    if plain_safe {
+        fields
+            .iter()
+            .map(|f| format!("{}: {}", f.label, f.value))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        serde_json::to_string(
+            &fields
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "label": f.label, "value": f.value, "hidden": f.hidden
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_default()
+    }
+}
+
+/// Inverse of `encode_fields`, also reading genuine Bitwarden
+/// `label: value` lines. A line with no `: ` is kept as a value
+/// rather than dropped.
+pub(crate) fn decode_fields_cell(raw: &str) -> Vec<CustomField> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(serde_json::Value::Array(items)) =
+            serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            let parsed: Option<Vec<CustomField>> = items
+                .iter()
+                .map(|f| {
+                    Some(super::field(
+                        f.get("label")?.as_str()?.to_string(),
+                        f.get("value")?.as_str()?.to_string(),
+                        f.get("hidden").and_then(|h| h.as_bool()).unwrap_or(false),
+                    ))
+                })
+                .collect();
+            if let Some(fields) = parsed {
+                return fields;
+            }
+        }
+    }
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.split('\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            match line.find(": ") {
+                Some(sep) => {
+                    let label = line[..sep].trim();
+                    super::field(
+                        if label.is_empty() { "Field" } else { label },
+                        &line[sep + 2..],
+                        false,
+                    )
+                }
+                None => super::field("Field", line, false),
+            }
+        })
+        .collect()
+}
 
 fn is_ssn_shaped(v: &str) -> bool {
     let s = v.trim();
@@ -83,12 +171,7 @@ pub fn bitwarden_csv(entries: &[VaultEntry]) -> String {
             Category::Identity => "identity",
             Category::Note => "note",
         };
-        let fields = e
-            .custom_fields
-            .iter()
-            .map(|f| format!("{}: {}", f.label, f.value))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let fields = encode_fields(&e.custom_fields);
         let (month, year) = split_expiry(e.card_expiry.as_deref().unwrap_or(""));
         let ssn = is_ssn_shaped(&e.id_number);
         let cell = |h: &str| -> String {
@@ -109,6 +192,8 @@ pub fn bitwarden_csv(entries: &[VaultEntry]) -> String {
                 "card_expmonth" => month.clone(),
                 "card_expyear" => year.clone(),
                 "card_code" => e.card_cvv.clone().unwrap_or_default(),
+                "card_pin" => e.card_pin.clone().unwrap_or_default(),
+                "tags" => serde_json::to_string(&e.tags).unwrap_or_default(),
                 "identity_firstname" => e.full_name.clone(),
                 "identity_email" => e.email.clone(),
                 "identity_phone" => e.phone.clone(),
@@ -211,6 +296,47 @@ mod tests {
         assert_eq!(at("identity_ssn"), "123-45-6789");
         assert_eq!(at("identity_passportnumber"), "");
         assert_eq!(reimport(&csv)[0].id_number, "123-45-6789");
+    }
+
+    #[test]
+    fn round_trips_pin_all_tags_hidden_fields_and_comma_url() {
+        let mut card = VaultEntry::new(Category::Card, 1);
+        card.title = "Card".into();
+        card.card_number = "4111111111111111".into();
+        card.card_cvv = Some("321".into());
+        card.card_pin = Some("9876".into());
+        card.tags = vec!["bank".into(), "travel;eu".into(), "a,b".into()];
+        let back = reimport(&bitwarden_csv(&[card]));
+        assert_eq!(back[0].card_pin.as_deref(), Some("9876"));
+        assert_eq!(back[0].tags, vec!["bank", "travel;eu", "a,b"]);
+
+        let mut e = login("Fields", "pw");
+        e.url = "https://example.com/path?a=1,2&b=x,y".into();
+        e.custom_fields = vec![
+            CustomField {
+                id: "1".into(),
+                label: "Recovery: codes".into(),
+                value: "line one\nline two".into(),
+                hidden: true,
+                rest: Default::default(),
+            },
+            CustomField {
+                id: "2".into(),
+                label: "Plain".into(),
+                value: "visible".into(),
+                hidden: false,
+                rest: Default::default(),
+            },
+        ];
+        let back = reimport(&bitwarden_csv(&[e]));
+        assert_eq!(back[0].url, "https://example.com/path?a=1,2&b=x,y");
+        let f = &back[0].custom_fields;
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].label, "Recovery: codes");
+        assert_eq!(f[0].value, "line one\nline two");
+        assert!(f[0].hidden);
+        assert_eq!(f[1].value, "visible");
+        assert!(!f[1].hidden);
     }
 
     #[test]

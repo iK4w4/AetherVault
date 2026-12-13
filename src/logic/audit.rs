@@ -6,9 +6,15 @@
 //! entry stores none). Site checks run over every active login,
 //! passwordless ones included. Each entry is charged once at its
 //! worst finding (weak 12, reused 9, no-2FA 5, insecure 3); score =
-//! 100·(1 − charged / (12·logins)). Muted entries are reported
-//! separately and leave the score and its denominator.
-//! Duplicates: by normalised domain, else by title+username.
+//! 100·(1 − charged / max-chargeable), where an entry's maximum is
+//! 12 with a password and 5 without one (a passwordless login can
+//! only be charged for site findings, so it must not dilute the
+//! denominator as if it could be weak). Muted entries are reported
+//! separately and leave the score, its denominator and the
+//! TOTP-protected count. A stored TOTP secret only counts when it
+//! actually validates. Duplicates: by normalised domain+username,
+//! else by title+username (two accounts on one site are not
+//! duplicates of each other).
 
 use std::collections::{HashMap, HashSet};
 
@@ -56,7 +62,6 @@ impl IssueKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
-    Critical,
     High,
     Medium,
 }
@@ -141,13 +146,15 @@ pub fn normalize_domain(raw_url: &str) -> Option<String> {
         }
     };
     let host = host.to_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    // A trailing dot is the same host ("github.com." == "github.com").
+    let host = host.trim_end_matches('.').to_string();
     (!host.is_empty()).then_some(host)
 }
 
 /// True when `domain` or any parent domain supports TOTP.
 pub fn domain_supports_totp(domain: &str) -> bool {
-    let mut d = domain.to_lowercase();
+    let mut d = domain.to_lowercase().trim_end_matches('.').to_string();
     loop {
         if TWOFA_DOMAINS.binary_search(&d.as_str()).is_ok() {
             return true;
@@ -159,10 +166,19 @@ pub fn domain_supports_totp(domain: &str) -> bool {
     }
 }
 
+/// A TOTP secret only protects the entry when it validates —
+/// a stored typo is not 2FA.
+fn has_valid_totp(e: &VaultEntry) -> bool {
+    !e.totp().trim().is_empty() && super::totp_input::is_valid(e.totp())
+}
+
 struct Collector {
     issues: Vec<Issue>,
     muted: Vec<Issue>,
-    worst: HashMap<String, u32>,
+    /// Worst charge per entry INSTANCE (pointer identity): two
+    /// entries sharing an id (damaged/merged vault) are charged
+    /// separately, matching the denominator that counts both.
+    worst: HashMap<usize, u32>,
     used_ids: HashSet<String>,
 }
 
@@ -203,7 +219,10 @@ impl Collector {
             self.muted.push(issue);
         } else {
             self.issues.push(issue);
-            let w = self.worst.entry(e.id.clone()).or_insert(0);
+            let w = self
+                .worst
+                .entry(std::ptr::from_ref(e) as usize)
+                .or_insert(0);
             *w = (*w).max(kind.weight());
         }
     }
@@ -302,7 +321,7 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
             );
         }
         if let Some(domain) = normalize_domain(&e.url) {
-            if !e.has_totp() && domain_supports_totp(&domain) {
+            if !has_valid_totp(e) && domain_supports_totp(&domain) {
                 c.push(
                     e,
                     IssueKind::NoTwoFactor,
@@ -323,7 +342,7 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
             continue;
         }
         let key = match &domain {
-            Some(d) => format!("domain:{d}"),
+            Some(d) => format!("domain:{d}|{}", e.username.trim().to_lowercase()),
             None => format!(
                 "account:{}|{}",
                 e.title.trim().to_lowercase(),
@@ -336,7 +355,7 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
             title: e.title.clone(),
             username: e.username.clone(),
             updated_at: e.updated_at,
-            has_totp: e.has_totp(),
+            has_totp: has_valid_totp(e),
             password_length: e
                 .password
                 .as_ref()
@@ -371,9 +390,15 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
     c.muted.sort_by(by_risk);
 
     let count = |k: IssueKind| c.issues.iter().filter(|i| i.kind == k).count();
-    let score = if total > 0 {
+    // Denominator: each counted entry's maximum possible charge.
+    let max_chargeable: u32 = active
+        .iter()
+        .filter(|e| e.audit_muted != Some(true))
+        .map(|e| if e.password().is_empty() { 5 } else { 12 })
+        .sum();
+    let score = if max_chargeable > 0 {
         let charged: u32 = c.worst.values().sum();
-        let s = (100.0 * (1.0 - f64::from(charged) / (12.0 * total as f64))).round();
+        let s = (100.0 * (1.0 - f64::from(charged) / f64::from(max_chargeable))).round();
         s.clamp(0.0, 100.0) as u32
     } else {
         100
@@ -385,7 +410,12 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
         reused_count: count(IssueKind::Reused),
         insecure_url_count: count(IssueKind::InsecureUrl),
         no_two_factor_count: count(IssueKind::NoTwoFactor),
-        totp_protected: active.iter().filter(|e| e.has_totp()).count(),
+        // Same population as total_logins (non-muted), so the
+        // protected/total pair can never read e.g. 3/2.
+        totp_protected: active
+            .iter()
+            .filter(|e| e.audit_muted != Some(true) && has_valid_totp(e))
+            .count(),
         issues: c.issues,
         muted_issues: c.muted,
         duplicates,
@@ -602,7 +632,75 @@ mod tests {
         assert_eq!(r.insecure_url_count, 1);
         assert_eq!(r.no_two_factor_count, 1);
         assert_eq!(r.weak_count, 0);
-        assert_eq!(f64::from(r.score), (100.0 * (1.0 - 5.0 / 12.0_f64)).round());
+        // Charged at its worst (no-2FA, 5) out of a passwordless
+        // entry's maximum charge (5), not diluted by 12.
+        assert_eq!(r.score, 0);
+    }
+
+    #[test]
+    fn duplicates_need_the_same_username_on_the_same_domain() {
+        let r = audit(&[
+            login(|e| {
+                e.title = "GH alice".into();
+                e.username = "alice".into();
+                e.url = "https://github.com".into();
+            }),
+            login(|e| {
+                e.title = "GH bob".into();
+                e.username = "bob".into();
+                e.url = "https://github.com".into();
+            }),
+            login(|e| {
+                e.title = "GH alice 2".into();
+                e.username = "Alice".into();
+                e.url = "https://www.github.com./".into();
+            }),
+        ]);
+        assert_eq!(r.duplicates.len(), 1);
+        assert_eq!(r.duplicates[0].members.len(), 2);
+        assert_eq!(
+            normalize_domain("https://github.com./x").as_deref(),
+            Some("github.com")
+        );
+        assert!(domain_supports_totp("github.com."));
+    }
+
+    #[test]
+    fn invalid_totp_secret_is_not_protection_and_counts_are_consistent() {
+        let r = audit(&[
+            login(|e| {
+                e.title = "Typo 2FA".into();
+                e.url = "https://github.com".into();
+                e.totp_secret = Some("not-a-secret!!".into());
+            }),
+            login(|e| {
+                e.title = "Muted 2FA".into();
+                e.url = "https://github.com".into();
+                e.totp_secret = Some("JBSWY3DPEHPK3PXP".into());
+                e.audit_muted = Some(true);
+            }),
+        ]);
+        assert_eq!(r.total_logins, 1);
+        assert_eq!(r.totp_protected, 0);
+        assert_eq!(r.no_two_factor_count, 1);
+    }
+
+    #[test]
+    fn duplicate_ids_are_each_charged_in_the_score() {
+        let mut a = login(|e| {
+            e.title = "A".into();
+            e.password = Some("password".into());
+        });
+        let mut b = login(|e| {
+            e.title = "B".into();
+            e.password = Some("password".into());
+        });
+        a.id = "same-id".into();
+        b.id = "same-id".into();
+        let r = audit(&[a, b]);
+        assert_eq!(r.weak_count, 2);
+        // Both charged 12 of 24, not one collapsed charge of 12.
+        assert_eq!(r.score, 0);
     }
 
     #[test]

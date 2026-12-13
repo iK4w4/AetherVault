@@ -26,7 +26,9 @@ pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("That Proton Pass export is empty. Export it again and pick the new file.".into());
+        return Err(
+            "That Proton Pass export is empty. Export it again and pick the new file.".into(),
+        );
     }
     let data: Value = serde_json::from_str(trimmed).map_err(|_| {
         ImportError::from(
@@ -133,19 +135,32 @@ pub fn import(raw: &str) -> Imported {
                     .unwrap_or_default();
                 let mut fields = extra_url_fields(urls.get(1..).unwrap_or(&[]));
                 fields.extend(extra);
-                e.custom_fields = fields;
-                e.username = first_nonempty(&[
-                    s(c.get("itemUsername")),
-                    s(c.get("username")),
-                    s(c.get("itemEmail")),
-                    s(c.get("email")),
-                ]);
+                // Username and email are separate Proton fields:
+                // when both exist and differ, the email is kept
+                // as a field instead of being shadowed.
+                let username = first_nonempty(&[s(c.get("itemUsername")), s(c.get("username"))]);
+                let email = first_nonempty(&[s(c.get("itemEmail")), s(c.get("email"))]);
+                e.username = if username.is_empty() {
+                    email.clone()
+                } else {
+                    if !email.is_empty() && email != username {
+                        fields.push(field("Email", email, false));
+                    }
+                    username
+                };
                 e.password = Some(s(c.get("password")));
                 e.url = urls.first().cloned().unwrap_or_default();
-                e.totp_secret = Some(normalize_totp(&first_nonempty(&[
-                    s(c.get("totpUri")),
-                    proton_totp,
-                ])));
+                let chosen_totp =
+                    normalize_totp(&first_nonempty(&[s(c.get("totpUri")), proton_totp.clone()]));
+                // Extra TOTP fields beyond the chosen secret are
+                // kept hidden, not dropped.
+                for f in hidden_totp {
+                    if f.value != chosen_totp {
+                        fields.push(f);
+                    }
+                }
+                e.custom_fields = fields;
+                e.totp_secret = Some(chosen_totp);
                 e.password_updated_at = Some(updated);
             }
             Some("note") => {
@@ -264,6 +279,34 @@ mod tests {
             .collect();
         assert!(labels.contains(&"SSN=123-45-6789".to_string()));
         assert!(labels.contains(&"License Number=LIC-42".to_string()));
+    }
+
+    #[test]
+    fn login_keeps_distinct_email_and_extra_totp_fields() {
+        let data = json!({"items": [{"data": {"type": "login",
+        "metadata": {"name": "P", "note": ""},
+        "content": {"itemUsername": "alice", "itemEmail": "alice@example.com",
+                    "password": "pp", "urls": [],
+                    "totpUri": "otpauth://totp/P?secret=JBSWY3DPEHPK3PXP"},
+        "extraFields": [
+            {"type": "totp", "name": "Backup 2FA", "data": {"content": "GEZDGNBVGY3TQOJQ"}},
+            {"type": "totp", "name": "Third 2FA", "data": {"content": "JBSWY3DPEHPK3PXQ"}}
+        ]}}]});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.username, "alice");
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Email" && f.value == "alice@example.com"));
+        for secret in ["GEZDGNBVGY3TQOJQ", "JBSWY3DPEHPK3PXQ"] {
+            assert!(
+                e.custom_fields
+                    .iter()
+                    .any(|f| f.value == secret && f.hidden),
+                "{secret}"
+            );
+        }
     }
 
     #[test]

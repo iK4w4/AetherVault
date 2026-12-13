@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.2
+
+### Added
+
+- **Grouped sidebar.** Navigation now sits in soft grouped cards — your views, Categories, and Tools — with clear rows, counts, and a calm selected state. It adapts to any window size: roomy on tall windows, tighter on short ones, and a grouped icon rail on narrow windows, with Lock Vault and support always in reach.
+
+### Changed
+
+- **Fresh start look.** A new install opens in light mode on the violet theme at 125 % zoom, sized so the whole layout fits comfortably. Your saved theme, palette, and zoom are never changed by an update, and everything stays changeable in Settings.
+
+### Fixed
+
+- **Tray and locking.** The tray menu no longer opens twice on right-click, auto-lock no longer wipes a recovery key you are still reading, and several lockout and guessing protections that could be bypassed or silently disabled now hold.
+- **Password and recovery changes.** Changing your password or recovery key no longer leaves the old one alive in the backup copy of the vault file, and a save that landed can no longer report that nothing changed.
+- **Imports and exports.** Imports no longer skip a newer entry just because the password matches, and no longer drop fields silently in any format. CSV export keeps card PINs, tags, and hidden fields, and everything round-trips cleanly. Two-factor secrets that validated but failed — including Steam codes that came out wrong — now work.
+- **Duplicates, erase, and health check.** Merging duplicates can no longer lose passwords or two-factor codes, erase verifies that files are really gone (and works on a damaged vault), and health-check counts are honest.
+- **Clipboard and everyday controls.** Copied secrets clear reliably, dead toggles and reveal buttons work, the editor asks before discarding unsaved changes, keyboard focus can always move on, and messages say what happened in plain words.
+
 ## 2.0.1
 
 A cleaner, calmer interface — same vault, same security, everything lined up and written in plain words.
