@@ -1,5 +1,5 @@
 //! JavaScript-style coercions for reading payloads written by the
-//! 1.1.0 frontend (or a damaged/foreign file): `String(v)`,
+//! 1.1.0 interface (or a damaged/foreign file): `String(v)`,
 //! `Number(v)` and truthiness, exactly as `normalizeEntry` applied
 //! them, so one malformed entry can never break the app.
 
@@ -64,6 +64,26 @@ pub fn js_truthy(v: Option<&Value>) -> bool {
         Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
         Some(Value::String(s)) => !s.is_empty(),
         Some(_) => true,
+    }
+}
+
+/// A boolean field as a foreign/damaged file may write it:
+/// real booleans as-is, the strings `"true"/"1"/"yes"` and
+/// `"false"/"0"/"no"/""` (trimmed, any case) as written,
+/// numbers by non-zero, anything else by JS truthiness. Plain
+/// `js_truthy` read `"false"` as true — a non-empty string —
+/// flipping favorites on and hiding visible custom fields,
+/// permanently once written back.
+pub fn js_bool(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => match s.trim().to_lowercase().as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" | "" => false,
+            _ => js_truthy(v),
+        },
+        Some(Value::Number(_)) => js_num(v) != 0,
+        other => js_truthy(other),
     }
 }
 

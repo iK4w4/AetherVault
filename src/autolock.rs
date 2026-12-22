@@ -9,13 +9,54 @@
 //! clipboard secret, and wakes the UI so it can catch up.
 
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
+
+use zeroize::Zeroizing;
 
 use crate::service::Service;
 use crate::vault::clipboard;
 
 static MINUTES: AtomicU32 = AtomicU32::new(0);
 static LAST_ACTIVITY_MS: AtomicI64 = AtomicI64::new(0);
+
+/// The only copy of a freshly rotated recovery key, held from
+/// the moment rotation commits until the user confirms they
+/// saved it. Rotation invalidates the old key in the backend
+/// before the UI can show the new one, so the key must survive
+/// everything short of process exit: auto-lock, tray Lock, the
+/// window hidden/minimised with no UI frames to poll the rotate
+/// job, and the vault screen being wiped. It is parked here by
+/// the service the instant rotation commits (under the session
+/// guard, so a lock cannot slip between commit and park), the
+/// vault screen re-presents it on every unlock while held, and
+/// quitting is refused while held (see `ui::app`). Cleared only
+/// by the user's "I've saved it", an erase, or a fresh create.
+static RECOVERY_HOLD: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
+
+pub fn hold_recovery_key(key: &str) {
+    let mut hold = RECOVERY_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    *hold = Some(Zeroizing::new(key.to_string()));
+}
+
+/// A copy for display; the hold itself stays until acknowledged,
+/// so locking again before confirming still loses nothing.
+pub fn held_recovery_key() -> Option<Zeroizing<String>> {
+    let hold = RECOVERY_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    hold.as_ref().map(|k| Zeroizing::new(k.to_string()))
+}
+
+pub fn recovery_key_held() -> bool {
+    RECOVERY_HOLD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+pub fn clear_recovery_hold() {
+    let mut hold = RECOVERY_HOLD.lock().unwrap_or_else(|e| e.into_inner());
+    *hold = None;
+}
 
 fn monotonic_ms() -> i64 {
     // Monotonic, not wall-clock: a system clock jump (NTP sync,
@@ -98,5 +139,26 @@ mod tests {
         assert!(!due(1_000_000 + 4 * 60_000, 5, 1_000_000));
         assert!(due(1_000_000 + 5 * 60_000, 5, 1_000_000));
         assert!(due(1_000_000 + 6 * 60_000, 5, 1_000_000));
+    }
+
+    #[test]
+    fn recovery_hold_survives_peeks_until_acknowledged() {
+        clear_recovery_hold();
+        assert!(!recovery_key_held());
+        hold_recovery_key("AEV-TEST-KEY");
+        assert!(recovery_key_held());
+        // Peeking for display (each unlock) must not consume it:
+        // locking again before confirming loses nothing.
+        assert_eq!(
+            held_recovery_key().as_deref().map(String::as_str),
+            Some("AEV-TEST-KEY")
+        );
+        assert_eq!(
+            held_recovery_key().as_deref().map(String::as_str),
+            Some("AEV-TEST-KEY")
+        );
+        clear_recovery_hold();
+        assert!(!recovery_key_held());
+        assert!(held_recovery_key().is_none());
     }
 }

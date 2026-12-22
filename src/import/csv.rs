@@ -111,7 +111,7 @@ pub fn parse_rows(raw: &str, unsanitize: bool) -> Vec<Vec<String>> {
     parsed
         .rows
         .into_iter()
-        .filter(|r| r.iter().any(|c| !c.trim().is_empty()))
+        .filter(|r| r.iter().any(|c| !c.is_empty()) && !(r.len() == 1 && r[0].trim().is_empty()))
         .map(|r| {
             if unsanitize {
                 r.into_iter().map(|c| unsanitize_cell(&c)).collect()

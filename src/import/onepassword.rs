@@ -9,8 +9,8 @@ use super::{
     check_size, field, normalize_expiry, normalize_totp, ImportError, ImportResult, Imported,
 };
 use crate::logic::ids::{new_id, now_ms};
-use crate::model::json::{js_str, js_truthy};
-use crate::model::{Category, VaultEntry};
+use crate::model::json::{js_bool, js_str, js_truthy};
+use crate::model::{Category, HistoryItem, VaultEntry};
 
 fn text_or(v: Option<&Value>, fallback: &str) -> String {
     if js_truthy(v) {
@@ -42,7 +42,7 @@ fn entry(
 
 pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(
             "That 1Password export is empty. Export it again and pick the new file.".into(),
@@ -114,6 +114,14 @@ fn import_json(data: &Value) -> Imported {
             overview.get("title"),
             &text_or(item.get("title"), "Imported Item"),
         );
+        // Trashed items must not come back live: skip
+        // and report, like the Bitwarden/Proton importers.
+        if js_bool(item.get("trashed")) {
+            skipped.push(format!(
+                "Skipped \"{title}\" — it was in the trash in 1Password."
+            ));
+            continue;
+        }
         // Every URL the item carries: overview/item `url` plus
         // the `urls[]` list ({label, href} objects or strings).
         // The first is the entry URL, the rest are kept as
@@ -151,6 +159,9 @@ fn import_json(data: &Value) -> Imported {
         )
         .to_uppercase();
         let (mut username, mut password, mut totp) = (String::new(), String::new(), String::new());
+        // Non-designated and duplicate login fields are real
+        // data: keep them as custom fields, never drop them.
+        let mut login_field_extras: Vec<(String, String, bool)> = Vec::new();
         for f in details
             .get("loginFields")
             .and_then(Value::as_array)
@@ -158,12 +169,43 @@ fn import_json(data: &Value) -> Imported {
             .flatten()
             .filter(|f| f.is_object())
         {
+            let value = text_or(f.get("value"), "");
+            if value.is_empty() {
+                continue;
+            }
+            let label = text_or(f.get("name"), &text_or(f.get("designation"), "Field"));
+            let hidden = text_or(f.get("type"), "").eq_ignore_ascii_case("concealed")
+                || label.to_lowercase().contains("password");
             match f.get("designation").and_then(Value::as_str) {
-                Some("username") => username = text_or(f.get("value"), ""),
-                Some("password") => password = text_or(f.get("value"), ""),
-                _ => {}
+                Some("username") if username.is_empty() => username = value,
+                Some("password") if password.is_empty() => password = value,
+                _ => login_field_extras.push((label, value, hidden)),
             }
         }
+        let password_history: Vec<HistoryItem> = details
+            .get("passwordHistory")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|h| {
+                        let value = text_or(h.get("value"), &text_or(h.get("password"), ""));
+                        if value.is_empty() {
+                            return None;
+                        }
+                        Some(HistoryItem {
+                            password: value,
+                            changed_at: parse_imported_time(
+                                h.get("time")
+                                    .or_else(|| h.get("changedAt"))
+                                    .or_else(|| h.get("lastUsedDate")),
+                            )
+                            .unwrap_or(now),
+                            rest: Default::default(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let created = parse_imported_time(item.get("createdAt")).unwrap_or(now);
         let updated = parse_imported_time(item.get("updatedAt")).unwrap_or(created);
         let (mut card_number, mut cardholder, mut expiry, mut cvv, mut card_pin) = (
@@ -220,7 +262,21 @@ fn import_json(data: &Value) -> Imported {
                 let date_ms = vget("date")
                     .filter(|d| d.is_number())
                     .and_then(|d| parse_imported_time(Some(d)));
-                let val = ["string", "concealed", "email", "url", "phone", "menu"]
+                // `monthYear` is how 1Password encodes a card
+                // expiry (a YYYYMM number or string);
+                // normalize_expiry turns it into MM/YY when it
+                // lands in the expiry slot.
+                let known = [
+                    "string",
+                    "concealed",
+                    "email",
+                    "url",
+                    "phone",
+                    "menu",
+                    "monthYear",
+                ];
+                let mut unknown_scalar = false;
+                let val = known
                     .iter()
                     .map(|k| text_or(vget(k), ""))
                     .find(|v| !v.is_empty())
@@ -229,10 +285,30 @@ fn import_json(data: &Value) -> Imported {
                             crate::vault::backup::iso8601_utc(ms.div_euclid(1000))[..10].to_string()
                         })
                     })
+                    .or_else(|| {
+                        // Any other scalar value type (gender,
+                        // creditCardType, reference, …) is kept
+                        // rather than silently dropped. Objects
+                        // and arrays (address, SSH key material
+                        // shapes) are not stringified into junk.
+                        let obj = value.and_then(Value::as_object)?;
+                        obj.iter()
+                            .filter(|(k, _)| {
+                                !known.contains(&k.as_str()) && *k != "totp" && *k != "date"
+                            })
+                            .find_map(|(_, v)| match v {
+                                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                                Value::Number(_) | Value::Bool(_) => Some(js_str(Some(v))),
+                                _ => None,
+                            })
+                            .inspect(|_| unknown_scalar = true)
+                    })
                     .unwrap_or_default();
                 // A concealed value imports as a hidden custom
                 // field, never as plain text (notes are searched).
-                let hidden = js_truthy(vget("concealed"));
+                // An unknown value type is hidden too: it may be
+                // a secret shape this version doesn't recognise.
+                let hidden = js_truthy(vget("concealed")) || unknown_scalar;
                 let slot = if lower.contains("card number") || id == "ccnum" {
                     Some(&mut card_number)
                 } else if lower.contains("cardholder") || id == "cardholder" {
@@ -246,9 +322,14 @@ fn import_json(data: &Value) -> Imported {
                 } else {
                     None
                 };
-                let consumed = slot.is_some();
+                let mut consumed = false;
                 if let Some(slot) = slot {
-                    *slot = val.clone();
+                    if slot.is_empty() || *slot == val {
+                        *slot = val.clone();
+                        consumed = true;
+                    }
+                    // A second different value for the same slot
+                    // stays as a custom field below.
                 }
                 if !val.is_empty() {
                     all_fields.push((
@@ -261,6 +342,47 @@ fn import_json(data: &Value) -> Imported {
                         hidden,
                         consumed,
                     ));
+                } else if let Some(obj) = value.and_then(Value::as_object) {
+                    // Object-shaped values (address, SSH key,
+                    // document metadata): keep scalar leaves as
+                    // hidden fields instead of dropping them.
+                    fn collect(prefix: &str, value: &Value, out: &mut Vec<(String, String)>) {
+                        match value {
+                            Value::String(text) if !text.is_empty() => {
+                                out.push((prefix.to_string(), text.clone()))
+                            }
+                            Value::Number(_) | Value::Bool(_) => {
+                                out.push((prefix.to_string(), js_str(Some(value))))
+                            }
+                            Value::Object(map) => {
+                                for (key, child) in map {
+                                    collect(&format!("{prefix} {key}"), child, out);
+                                }
+                            }
+                            Value::Array(list) => {
+                                for (index, child) in list.iter().enumerate() {
+                                    collect(&format!("{prefix} {}", index + 1), child, out);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut leaves = Vec::new();
+                    for (key, child) in obj {
+                        if !known.contains(&key.as_str()) && key != "totp" && key != "date" {
+                            collect(
+                                &format!(
+                                    "{} {key}",
+                                    if ftitle.is_empty() { "Field" } else { &ftitle }
+                                ),
+                                child,
+                                &mut leaves,
+                            );
+                        }
+                    }
+                    for (label, leaf) in leaves {
+                        all_fields.push((label, leaf, true, false));
+                    }
                 }
             }
         }
@@ -283,8 +405,16 @@ fn import_json(data: &Value) -> Imported {
                 .map(|(_, v, _, _)| v.clone())
                 .unwrap_or_default()
         };
-        let favorite = js_truthy(overview.get("favorite"))
+        let favorite = js_bool(overview.get("favorite"))
             || item.get("favIndex").and_then(Value::as_f64) == Some(1.0);
+        if cat_hint == "005" && password.is_empty() {
+            if let Some((_, value, _, _)) = all_fields
+                .iter()
+                .find(|(label, _, hidden, _)| *hidden && label.to_lowercase().contains("password"))
+            {
+                password = value.clone();
+            }
+        }
         let notes = text_or(details.get("notesPlain"), "");
         let as_fields = |skip_card_slots: bool| {
             all_fields
@@ -309,6 +439,7 @@ fn import_json(data: &Value) -> Imported {
             for (label, secret) in totp_fields.iter().skip(1) {
                 extras.push((label.clone(), secret.clone(), true));
             }
+            extras.extend(login_field_extras.iter().cloned());
             for (label, value, hidden) in extras {
                 if !value.is_empty() && !fields.iter().any(|f| f.label == label && f.value == value)
                 {
@@ -392,7 +523,10 @@ fn import_json(data: &Value) -> Imported {
                 "license number",
             ]);
             entries.push(e);
-        } else if cat_hint == "002" || cat_hint.contains("CREDIT_CARD") || !card_number.is_empty() {
+        } else if cat_hint == "002"
+            || cat_hint.contains("CREDIT_CARD")
+            || (!card_number.is_empty() && username.is_empty() && password.is_empty())
+        {
             let mut e = entry(
                 Category::Card,
                 &title,
@@ -423,6 +557,10 @@ fn import_json(data: &Value) -> Imported {
                 updated,
             );
             e.custom_fields = as_fields(false);
+            for (label, value, hidden) in &login_field_extras {
+                e.custom_fields
+                    .push(field(label.clone(), value.clone(), *hidden));
+            }
             e.custom_fields.extend(super::extra_url_fields(&extra_urls));
             for (label, secret) in totp_fields.iter().skip(1) {
                 if *secret != totp {
@@ -436,6 +574,11 @@ fn import_json(data: &Value) -> Imported {
             e.totp_secret = Some(totp);
             e.password_updated_at = Some(updated);
             entries.push(e);
+        }
+        if let Some(last) = entries.last_mut() {
+            if last.password_history.is_empty() {
+                last.password_history = password_history.clone();
+            }
         }
     }
     Ok(ImportResult { entries, skipped })
@@ -481,28 +624,86 @@ fn import_csv(raw: &str) -> Imported {
             .collect();
         let notes = g("notes");
         let type_col = g("type").to_lowercase();
-        let fav = g("favorite").to_lowercase() == "true";
-        if (type_col.contains("credit")
-            || type_col.contains("card")
-            || type_col.contains("identity"))
-            && username.is_empty()
-            && password.is_empty()
-        {
-            skipped.push(format!(
-                "\"{title}\" — {}; 1Password CSV doesn't include its details. Import the 1Password JSON export to keep them.",
-                if type_col.contains("identity") { "an identity row" } else { "a card row" }
-            ));
-        } else if type_col.contains("note") && username.is_empty() && password.is_empty() {
-            entries.push(entry(Category::Note, &title, fav, tags, notes, now, now));
-        } else {
-            let mut e = entry(Category::Login, &title, fav, tags, notes, now, now);
-            e.username = username;
-            e.password = Some(password);
-            e.url = url;
-            e.totp_secret = Some(totp);
-            e.password_updated_at = Some(now);
-            entries.push(e);
+        let fav = matches!(
+            g("favorite").trim().to_lowercase().as_str(),
+            "true" | "yes" | "1"
+        );
+        // Preserve unknown/duplicate/overflow columns.
+        let consumed = [
+            "title",
+            "url",
+            "website",
+            "username",
+            "password",
+            "otpauth",
+            "one-time password",
+            "tags",
+            "notes",
+            "type",
+            "favorite",
+            "trashed",
+            "archived",
+        ];
+        let mut extra_fields = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for (idx, (lower, orig)) in cols.headers().enumerate() {
+            let duplicate = seen.contains(&lower);
+            seen.push(lower);
+            if !duplicate && consumed.contains(&lower) {
+                continue;
+            }
+            let value = r.get(idx).cloned().unwrap_or_default();
+            if !value.is_empty() {
+                let sensitive = [
+                    "password", "secret", "token", "key", "pin", "cvv", "card", "recovery",
+                ]
+                .iter()
+                .any(|n| lower.contains(n));
+                extra_fields.push(field(
+                    if orig.is_empty() {
+                        format!("Extra column {}", idx + 1)
+                    } else {
+                        orig.to_string()
+                    },
+                    value,
+                    sensitive,
+                ));
+            }
         }
+        for (idx, value) in r.iter().enumerate().skip(cols.headers().count()) {
+            if !value.is_empty() {
+                extra_fields.push(field(
+                    format!("Extra column {}", idx + 1),
+                    value.clone(),
+                    true,
+                ));
+            }
+        }
+        // A trashed/archived row must not come back live.
+        let flagged = |k: &str| matches!(g(k).trim().to_lowercase().as_str(), "true" | "yes" | "1");
+        if flagged("trashed") || flagged("archived") {
+            skipped.push(format!(
+                "Skipped \"{title}\" — it was in the trash or archived in 1Password."
+            ));
+            continue;
+        }
+        let category = if type_col.contains("identity") {
+            Category::Identity
+        } else if type_col.contains("credit") || type_col.contains("card") {
+            Category::Card
+        } else if type_col.contains("note") && username.is_empty() && password.is_empty() {
+            Category::Note
+        } else {
+            Category::Login
+        };
+        let mut e = entry(category, &title, fav, tags, notes, now, now);
+        e.username = username;
+        e.password = Some(password);
+        e.url = url;
+        e.totp_secret = Some(totp);
+        e.password_updated_at = Some(now);
+        e.custom_fields = extra_fields;
+        entries.push(e);
     }
     Ok(ImportResult { entries, skipped })
 }
@@ -525,6 +726,31 @@ mod tests {
         assert_eq!(r.entries.len(), 1);
         assert_eq!(r.entries[0].username, "onep-user");
         assert!(r.entries[0].custom_fields.iter().any(|f| f.value == "nick"));
+    }
+
+    #[test]
+    fn login_field_extras_and_password_history_survive() {
+        let data = json!({"items": [{"categoryUuid": "001",
+        "overview": {"title": "Site"},
+        "details": {
+            "loginFields": [
+                {"designation": "username", "name": "username", "value": "first"},
+                {"designation": "username", "name": "second username", "value": "second"},
+                {"name": "PIN", "type": "concealed", "value": "1234"},
+                {"designation": "password", "name": "password", "value": "current"}
+            ],
+            "passwordHistory": [{"value": "old-pass", "time": 1700000000}]
+        }}]});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.username, "first");
+        assert!(e.custom_fields.iter().any(|f| f.value == "second"));
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "PIN" && f.value == "1234" && f.hidden));
+        assert_eq!(e.password_history.len(), 1);
+        assert_eq!(e.password_history[0].password, "old-pass");
     }
 
     #[test]
@@ -658,6 +884,57 @@ mod tests {
         assert_eq!(e.full_name, "Ada Lovelace");
         assert_eq!(e.email, "ada@example.com");
         assert_eq!(e.address, "");
+    }
+
+    #[test]
+    fn month_year_expiry_imports_numeric_and_string() {
+        // real 1Password card expiry is a monthYear
+        // value (YYYYMM), not a string field.
+        for value in [json!(203012), json!("203012")] {
+            let data = json!({"items": [{"categoryUuid": "002", "overview": {"title": "Card"},
+                "details": {"sections": [{"fields": [
+                    {"id": "ccnum", "title": "Card Number", "value": {"string": "4111111111111111"}},
+                    {"id": "expiry", "title": "Expiry", "value": {"monthYear": value}}]}]}}]});
+            let r = import(&data.to_string()).unwrap();
+            assert_eq!(r.entries[0].card_expiry.as_deref(), Some("12/30"));
+        }
+    }
+
+    #[test]
+    fn trashed_items_are_skipped_and_reported_not_live() {
+        let data = json!({"items": [
+            {"categoryUuid": "001", "trashed": true, "overview": {"title": "Gone"},
+             "details": {"loginFields": [{"designation": "username", "value": "u"}]}},
+            {"categoryUuid": "001", "overview": {"title": "Kept"},
+             "details": {"loginFields": [{"designation": "username", "value": "u"}]}}
+        ]});
+        let r = import(&data.to_string()).unwrap();
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].title, "Kept");
+        assert_eq!(r.skipped.len(), 1);
+        assert!(r.skipped[0].contains("Gone"), "{}", r.skipped[0]);
+        // CSV rows flagged trashed/archived likewise.
+        let csv = "title,url,username,password,notes,otpauth,tags,type,favorite,trashed\n\
+                   Gone,,u,p,,,,login,,true\n\
+                   Kept,,u,p,,,,login,,false\n";
+        let r = import(csv).unwrap();
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].title, "Kept");
+        assert_eq!(r.skipped.len(), 1);
+    }
+
+    #[test]
+    fn unknown_scalar_value_types_are_kept_hidden() {
+        let data = json!({"items": [{"categoryUuid": "001", "overview": {"title": "Login"},
+        "details": {"loginFields": [{"designation": "username", "value": "u"}],
+                    "sections": [{"fields": [
+                        {"title": "Card type", "value": {"creditCardType": "visa"}}
+                    ]}]}}]});
+        let r = import(&data.to_string()).unwrap();
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Card type" && f.value == "visa" && f.hidden));
     }
 
     #[test]

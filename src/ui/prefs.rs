@@ -42,9 +42,21 @@ fn path() -> std::path::PathBuf {
 
 impl Prefs {
     pub fn load() -> Self {
-        std::fs::read_to_string(path())
-            .map(|s| Self::parse(&s))
-            .unwrap_or_default()
+        // Cap while reading: a bloated or hostile prefs file
+        // must not hang startup or be preserved forever.
+        const MAX_PREFS_BYTES: u64 = 64 * 1024;
+        let text = std::fs::File::open(path()).ok().and_then(|file| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.take(MAX_PREFS_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() as u64 > MAX_PREFS_BYTES {
+                return None;
+            }
+            String::from_utf8(bytes).ok()
+        });
+        text.map(|s| Self::parse(&s)).unwrap_or_default()
     }
 
     /// Per-field tolerant: one bad value costs only that field,

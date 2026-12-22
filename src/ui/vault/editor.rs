@@ -53,6 +53,10 @@ pub struct Editor {
     totp: TotpView,
     copied_pw: Option<Instant>,
     focus_title: bool,
+    /// Undo history from a previous entry (same static field ids)
+    /// is cleared on this editor's first frame, before any field
+    /// renders: Ctrl+Z must never resurrect another entry's secret.
+    undo_cleared: bool,
     /// Discard confirmation is up (only ever for a dirty draft).
     confirm_discard: bool,
     discard_state: dialogs::ConfirmState,
@@ -124,6 +128,7 @@ impl Editor {
             totp: TotpView::default(),
             copied_pw: None,
             focus_title: true,
+            undo_cleared: false,
             confirm_discard: false,
             discard_state: dialogs::ConfirmState::default(),
         }
@@ -176,7 +181,14 @@ impl Editor {
     }
 
     /// The write failed: keep the prompt open with the reason.
+    /// The verified entry was handed to the caller and rolled
+    /// back there, so rebuild `pending` from the (unchanged)
+    /// draft: without it the retry's correct password could
+    /// never produce a save.
     pub fn save_failed(&mut self, message: &str) {
+        if self.pending.is_none() {
+            self.pending = Some(self.build(crate::logic::ids::now_ms()));
+        }
         let mut st = CredentialState {
             error: message.to_string(),
             ..CredentialState::default()
@@ -339,6 +351,41 @@ impl Editor {
         (e, previous)
     }
 
+    /// A credential check finished. `pending` is taken ONLY on
+    /// success: a wrong password (or a worker error, handled by
+    /// the caller) leaves it in place so the retry the prompt
+    /// invites can still save. Taking it unconditionally bricked
+    /// every retry with a misleading "isn't right" error.
+    fn apply_verify(&mut self, ok: bool) -> Option<EditorOutcome> {
+        if ok {
+            if let Some((entry, previous)) = self.pending.take() {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.busy = false;
+                    wipe(&mut p.secret);
+                }
+                self.prompt = None;
+                return Some(EditorOutcome::Save {
+                    entry,
+                    previous_password: previous,
+                });
+            }
+        }
+        if let Some(p) = self.prompt.as_mut() {
+            p.busy = false;
+            p.error = if !ok && p.use_recovery {
+                "That recovery key isn't right. Check it and try again.".into()
+            } else if !ok {
+                "That master password isn't right. Check it and try again.".into()
+            } else {
+                // Verified, but nothing was waiting (should not
+                // happen): say that, not "password isn't right".
+                "Nothing is waiting to save. Close this and press Save Entry again.".into()
+            };
+            wipe(&mut p.secret);
+        }
+        None
+    }
+
     pub fn show(
         &mut self,
         ctx: &Context,
@@ -347,39 +394,25 @@ impl Editor {
         via_recovery: bool,
         cache: &StrengthCache,
     ) -> EditorOutcome {
+        if !self.undo_cleared {
+            self.undo_cleared = true;
+            field::clear_all_undoers(ctx);
+        }
         match self.verify_job.poll() {
             Some(Err(e)) => {
                 // Worker failure is not a wrong password; say so.
+                // `pending` stays for the retry.
                 if let Some(p) = self.prompt.as_mut() {
                     p.busy = false;
                     p.error = e;
                     wipe(&mut p.secret);
                 }
             }
-            Some(Ok(ok)) => match (ok, self.pending.take()) {
-                (true, Some((entry, previous))) => {
-                    if let Some(p) = self.prompt.as_mut() {
-                        p.busy = false;
-                        wipe(&mut p.secret);
-                    }
-                    self.prompt = None;
-                    return EditorOutcome::Save {
-                        entry,
-                        previous_password: previous,
-                    };
+            Some(Ok(ok)) => {
+                if let Some(outcome) = self.apply_verify(ok) {
+                    return outcome;
                 }
-                _ => {
-                    if let Some(p) = self.prompt.as_mut() {
-                        p.busy = false;
-                        p.error = if p.use_recovery {
-                            "That recovery key isn't right. Check it and try again.".into()
-                        } else {
-                            "That master password isn't right. Check it and try again.".into()
-                        };
-                        wipe(&mut p.secret);
-                    }
-                }
-            },
+            }
             None => {}
         }
         let mut outcome = EditorOutcome::None;
@@ -1175,5 +1208,45 @@ mod tests {
         assert!(!ed.dirty());
         ed.draft.username = "me".into();
         assert!(ed.dirty());
+    }
+
+    fn editor_awaiting_verify() -> Editor {
+        let mut ed = Editor::new(None, Category::Login, None);
+        ed.draft.title = "GitHub".into();
+        ed.request_save();
+        assert!(ed.pending.is_some() && ed.prompt.is_some());
+        ed
+    }
+
+    #[test]
+    fn wrong_password_then_right_still_saves() {
+        let mut ed = editor_awaiting_verify();
+        assert!(ed.apply_verify(false).is_none());
+        assert!(
+            ed.pending.is_some(),
+            "pending must survive a wrong password"
+        );
+        assert!(matches!(
+            ed.apply_verify(true),
+            Some(EditorOutcome::Save { .. })
+        ));
+    }
+
+    #[test]
+    fn failed_write_then_right_still_saves_again() {
+        let mut ed = editor_awaiting_verify();
+        assert!(matches!(
+            ed.apply_verify(true),
+            Some(EditorOutcome::Save { .. })
+        ));
+        // The caller rolled the entry back and reports the
+        // failed write; the retry must be able to save again.
+        ed.save_failed("couldn't write");
+        assert!(ed.pending.is_some() && ed.prompt.is_some());
+        assert!(ed.apply_verify(false).is_none());
+        assert!(matches!(
+            ed.apply_verify(true),
+            Some(EditorOutcome::Save { .. })
+        ));
     }
 }

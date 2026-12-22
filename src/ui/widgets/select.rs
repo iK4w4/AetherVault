@@ -17,6 +17,23 @@ fn any_open_id() -> Id {
     Id::unique("select-any-open")
 }
 
+fn rects_id() -> Id {
+    Id::unique("select-open-rects")
+}
+
+/// Pre-pass (app `logic`, before the screen renders): a press
+/// outside the open list (and its field) closes it AND is
+/// consumed, so the control underneath never sees the
+/// dismissing click.
+pub fn dismiss_on_outside_press(ctx: &egui::Context) {
+    let Some((list, field)) = ctx.data(|d| d.get_temp::<(Rect, Rect)>(rects_id())) else {
+        return;
+    };
+    if super::super::consume_press_outside(ctx, &[list, field]) {
+        close_all(ctx);
+    }
+}
+
 /// Whether any dropdown is open (its list owns Escape and the
 /// keyboard until it closes).
 pub fn any_open(ctx: &egui::Context) -> bool {
@@ -29,6 +46,7 @@ pub fn close_all(ctx: &egui::Context) {
         ctx.data_mut(|d| d.remove::<bool>(id.with("open")));
         ctx.data_mut(|d| d.remove::<Id>(any_open_id()));
     }
+    ctx.data_mut(|d| d.remove::<(Rect, Rect)>(rects_id()));
 }
 
 /// Returns the newly chosen index, if any.
@@ -39,6 +57,11 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
     let open_id = id.with("open");
     let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     if resp.clicked() {
+        if !open {
+            // Only one dropdown at a time, keyboard included:
+            // opening this one closes whichever was open.
+            close_all(ui.ctx());
+        }
         open = !open;
     }
     neu::surface(ui.painter(), th, rect, RADIUS_CTRL, Depth::Inset, th.bg);
@@ -170,6 +193,7 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
                     }
                 }
             });
+        ui.data_mut(|d| d.insert_temp(rects_id(), (area.response.rect, rect)));
         let clicked_outside = ui.input(|i| i.pointer.any_pressed())
             && !area
                 .response
@@ -189,6 +213,7 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
         ui.data_mut(|d| d.insert_temp(any_open_id(), id));
     } else if ui.data(|d| d.get_temp::<Id>(any_open_id())) == Some(id) {
         ui.data_mut(|d| d.remove::<Id>(any_open_id()));
+        ui.data_mut(|d| d.remove::<(Rect, Rect)>(rects_id()));
     }
     chosen
 }

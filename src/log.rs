@@ -51,7 +51,7 @@ fn sanitize(message: &str) -> String {
 }
 
 /// Append one sanitized line to `path`, rotating at
-/// `MAX_LOG_BYTES`. Rotation failure is BOUNDED (L10): if the
+/// `MAX_LOG_BYTES`. Rotation failure is BOUNDED: if the
 /// rename cannot land (the .old file locked by another
 /// process), the log is truncated in place instead of growing
 /// without limit; if even that fails, the line is dropped

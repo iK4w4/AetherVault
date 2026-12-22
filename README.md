@@ -13,7 +13,7 @@
   <a href="https://github.com/iK4w4/AetherVault/releases/latest"><img src="https://img.shields.io/github/v/release/iK4w4/AetherVault" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~11.5_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~11.7_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -57,7 +57,7 @@ be able to open it.
 | **TOTP codes** | Authenticator codes (6, 7, or 8 digits) and Steam Guard codes, computed in Rust |
 | **Generator** | Random passwords and passphrases (from the full 7,776-word EFF list), made fully offline |
 | **Health audit** | Finds weak, reused, and duplicate passwords, insecure http:// sites, and missing 2FA across the vault; findings can be muted per entry |
-| **Clipboard** | Copied entry secrets clear themselves after a delay you set. The master password and recovery key are copied as persistent copies instead (no auto-clear, kept out of cloud sync) so you can paste them where you need them — clear them from Windows clipboard history (Win+V) when done |
+| **Clipboard** | Copied entry secrets and the master password clear themselves after a delay you set and stay out of clipboard history and cloud sync. Only the recovery key is copied as a persistent copy (no auto-clear, kept out of cloud sync) so you can paste it where you need it — clear it from Windows clipboard history (Win+V) when done |
 | **Imports** | Bitwarden (incl. encrypted exports), 1Password, Proton, LastPass, KeePassXC, Chrome, Firefox, Safari / Apple Passwords, Dashlane, and generic CSV |
 | **Backups** | Encrypted backup export and import (`.aevbackup`), plus a recovery key |
 | **Appearance** | 17 color palettes (Classic plus 16), each in light and dark, plus interface zoom (80–150%) |
@@ -104,7 +104,7 @@ cargo build --locked --release    # -> target/release/AetherVault.exe
 ```
 
 Cross-building from Linux and running the tests: see [BUILD.md](BUILD.md).
-What changed since 1.1.0: [CHANGELOG.md](CHANGELOG.md).
+What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 

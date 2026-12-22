@@ -60,6 +60,36 @@ pub fn segmented(
     let inner = rect.shrink(pad);
     let mut x = inner.left();
     let each = (inner.width() - gap * (items.len() as f32 - 1.0)) / items.len() as f32;
+    // Paint-only smoothing: the raised chip slides to the newly
+    // selected option. Hit rects and selection change instantly.
+    let widths: Vec<f32> = (0..items.len())
+        .map(|i| if fill { each } else { natural[i] })
+        .collect();
+    let target_x = inner.left()
+        + widths[..selected.min(widths.len().saturating_sub(1))]
+            .iter()
+            .sum::<f32>()
+        + gap * selected.min(widths.len().saturating_sub(1)) as f32;
+    let target_w = widths.get(selected).copied().unwrap_or(each).max(0.0);
+    let chip_x = ui
+        .ctx()
+        .animate_value_with_time(id.with("chip-x"), target_x, 0.18);
+    let chip_w = ui
+        .ctx()
+        .animate_value_with_time(id.with("chip-w"), target_w, 0.18);
+    if chip_w > 0.0 {
+        neu::surface(
+            ui.painter(),
+            th,
+            Rect::from_min_size(
+                Pos2::new(chip_x, inner.top()),
+                Vec2::new(chip_w, inner.height()),
+            ),
+            RADIUS_S,
+            Depth::RaisedXs,
+            th.bg,
+        );
+    }
     let mut clicked = None;
     for (i, seg) in items.iter().enumerate() {
         let w = if fill { each } else { natural[i] };
@@ -69,9 +99,6 @@ pub fn segmented(
             .interact(r, id.with(i), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let active = i == selected;
-        if active {
-            neu::surface(ui.painter(), th, r, RADIUS_S, Depth::RaisedXs, th.bg);
-        }
         let color = if active {
             th.accent
         } else if resp.hovered() {

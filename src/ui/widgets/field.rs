@@ -41,6 +41,61 @@ pub struct FieldOutput {
     pub submitted: bool,
 }
 
+fn registry_id() -> Id {
+    Id::unique("field-undo-registry")
+}
+
+/// Every field that renders registers its id here, so the undo
+/// history egui keeps per id (snapshots of the full text,
+/// secrets included) can be cleared wholesale at the moments
+/// the app wipes its own buffers: lock, unlock, a new editor
+/// (entry switch), a credential prompt opening. Without this,
+/// Ctrl+Z in a reopened field — same static id — resurrects
+/// the previous entry's password, or the master password on
+/// the lock screen itself.
+pub fn clear_all_undoers(ctx: &egui::Context) {
+    let ids: Vec<(Id, u64)> = ctx
+        .data(|d| d.get_temp::<Vec<(Id, u64)>>(registry_id()))
+        .unwrap_or_default();
+    for (id, _) in ids {
+        clear_undoer(ctx, id);
+    }
+}
+
+fn clear_undoer(ctx: &egui::Context, id: Id) {
+    if let Some(mut st) = egui::text_edit::TextEditState::load(ctx, id) {
+        st.clear_undoer();
+        st.store(ctx, id);
+    }
+}
+
+/// A field that was absent for at least one full frame and
+/// comes back is a new opening (dialog reopened, another
+/// entry, tab switch): its old undo snapshots belong to
+/// whatever the field held before, so they go. Undo within a
+/// continuous editing session is untouched.
+fn stale(last_seen: u64, now: u64) -> bool {
+    now > last_seen + 1
+}
+
+fn register(ctx: &egui::Context, id: Id) {
+    let now = ctx.cumulative_frame_nr();
+    let mut clear = false;
+    ctx.data_mut(|d| {
+        let ids = d.get_temp_mut_or_default::<Vec<(Id, u64)>>(registry_id());
+        match ids.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, last_seen)) => {
+                clear = stale(*last_seen, now);
+                *last_seen = now;
+            }
+            None => ids.push((id, now)),
+        }
+    });
+    if clear {
+        clear_undoer(ctx, id);
+    }
+}
+
 impl<'a> Field<'a> {
     pub fn new(id: impl std::hash::Hash + std::fmt::Debug, buf: &'a mut String) -> Self {
         Self {
@@ -121,6 +176,7 @@ impl<'a> Field<'a> {
     }
 
     pub fn show(self, ui: &mut Ui, th: &Theme) -> FieldOutput {
+        register(ui.ctx(), self.id);
         let width = self.width.unwrap_or_else(|| ui.available_width()).max(0.0);
         let line_h = self.font_size * 1.45;
         let height = if self.rows > 1 {
@@ -246,10 +302,25 @@ impl<'a> Field<'a> {
                 egui::pos2(rect.right() - space::XS - ICON_BTN_M / 2.0, rect.center().y),
                 Vec2::splat(ICON_BTN_M),
             );
-            let b = ui
-                .interact(r, self.id.with("eye"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let color = if b.hovered() { th.text } else { th.muted };
+            let b = ui.interact(
+                r,
+                self.id.with("eye"),
+                if self.enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let b = if self.enabled {
+                b.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                b
+            };
+            let color = if self.enabled && b.hovered() {
+                th.text
+            } else {
+                th.muted
+            };
             icons::paint(
                 ui.painter(),
                 Rect::from_center_size(r.center(), Vec2::splat(ICON_BTN_GLYPH)),
@@ -264,10 +335,10 @@ impl<'a> Field<'a> {
             super::name_widget(
                 &b,
                 egui::Role::Button,
-                true,
+                self.enabled,
                 if *reveal { "Hide" } else { "Show" },
             );
-            if b.clicked() {
+            if self.enabled && b.clicked() {
                 *reveal = !*reveal;
             }
         } else if self.clear_button && !self.buf.is_empty() {
@@ -275,10 +346,25 @@ impl<'a> Field<'a> {
                 egui::pos2(rect.right() - space::XS - ICON_BTN / 2.0, rect.center().y),
                 Vec2::splat(ICON_BTN),
             );
-            let b = ui
-                .interact(r, self.id.with("clear"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let color = if b.hovered() { th.text } else { th.muted };
+            let b = ui.interact(
+                r,
+                self.id.with("clear"),
+                if self.enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let b = if self.enabled {
+                b.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                b
+            };
+            let color = if self.enabled && b.hovered() {
+                th.text
+            } else {
+                th.muted
+            };
             icons::paint(
                 ui.painter(),
                 Rect::from_center_size(r.center(), Vec2::splat(ICON_S)),
@@ -290,8 +376,8 @@ impl<'a> Field<'a> {
             if b.has_focus() {
                 super::focus_ring(ui, th, r, RADIUS_S);
             }
-            super::name_widget(&b, egui::Role::Button, true, "Clear");
-            if b.clicked() {
+            super::name_widget(&b, egui::Role::Button, self.enabled, "Clear");
+            if self.enabled && b.clicked() {
                 crate::ui::wipe(self.buf);
             }
         }
@@ -336,4 +422,51 @@ pub fn message(ui: &mut Ui, color: Color32, text: &str) {
         )
         .wrap(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_all_undoers_drops_seeded_secret_history() {
+        let ctx = egui::Context::default();
+        let id = Id::unique("unlock-password");
+        register(&ctx, id);
+        // Seed the undo history the way typing a master
+        // password would, then wipe the field buffer.
+        let mut st = egui::text_edit::TextEditState::default();
+        let mut undoer = st.undoer();
+        let snapshot = (
+            egui::text::CCursorRange::one(egui::text::CCursor::new(6)),
+            "secret".to_string(),
+        );
+        undoer.add_undo(&snapshot);
+        st.set_undoer(undoer);
+        st.store(&ctx, id);
+        let empty = (
+            egui::text::CCursorRange::one(egui::text::CCursor::new(0)),
+            String::new(),
+        );
+        assert!(
+            egui::text_edit::TextEditState::load(&ctx, id)
+                .unwrap()
+                .undoer()
+                .has_undo(&empty),
+            "seeded history must be undoable before the clear"
+        );
+        clear_all_undoers(&ctx);
+        let mut after = egui::text_edit::TextEditState::load(&ctx, id)
+            .unwrap()
+            .undoer();
+        assert!(!after.has_undo(&empty));
+        assert!(after.undo(&empty).is_none(), "Ctrl+Z must restore nothing");
+    }
+
+    #[test]
+    fn reappearing_field_is_stale_continuous_field_is_not() {
+        assert!(!stale(10, 10));
+        assert!(!stale(10, 11));
+        assert!(stale(10, 12));
+    }
 }

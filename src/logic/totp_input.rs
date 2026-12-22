@@ -97,7 +97,11 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => out.push(b' '),
+            // No `+`-as-space: the otpauth query is not
+            // form-encoded, and `+` is a real character in a
+            // Steam base64 secret. Translating it to a space
+            // (then filtering whitespace) silently changed the
+            // secret. Real spaces arrive percent-encoded.
             b'%' if i + 2 < bytes.len() => match s
                 .get(i + 1..i + 3)
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
@@ -244,7 +248,11 @@ fn raw_steam_secret(input: &str) -> Option<String> {
     None
 }
 
-fn is_valid_base32_secret(secret: &str) -> bool {
+/// The one canonical base32 shape, shared with the engine
+/// (`vault::totp`): alphabet A–Z2–7, a length that can encode
+/// whole bytes (remainder 1/3/6 mod 8 cannot — the base32
+/// decoder would silently truncate those), at least 10 bytes.
+pub(crate) fn is_valid_base32_secret(secret: &str) -> bool {
     if secret.is_empty() || !secret.chars().all(|c| matches!(c, 'A'..='Z' | '2'..='7')) {
         return false;
     }
@@ -269,20 +277,70 @@ pub(crate) fn looks_like_padded_base32(compact: &str) -> bool {
             .all(|c| c.is_ascii_alphabetic() || matches!(c, '2'..='7'))
 }
 
+/// Padding that can only be base64's: one or two `=` where the
+/// total length is not a whole group of 8. Canonical padded
+/// base32 always totals a multiple of 8 (its padding is 1, 3, 4
+/// or 6), so e.g. a 20-byte Steam shared secret (28 base64 chars,
+/// one `=`) or a 13-byte one (20 chars, `==`) must be read as
+/// base64 even when the body also fits the base32 alphabet and
+/// a canonical base32 length. Excess padding (3+) keeps the
+/// historical base32 leniency. Shared with the engine.
+pub(crate) fn steam_padding_is_base64(compact: &str) -> bool {
+    let body = compact.trim_end_matches('=');
+    let padding = compact.len() - body.len();
+    (1..=2).contains(&padding) && !compact.len().is_multiple_of(8)
+}
+
+/// Canonical base64 trailing bits: the final body character of
+/// an unpadded/padded encoding carries zero bits in its unused
+/// low positions. The engine's decoder rejects non-zero ones,
+/// so validation must too — otherwise a secret validates here
+/// and generates nothing there.
+fn base64_trailing_bits_ok(body: &str, padding: usize) -> bool {
+    let value = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let Some(last) = body.bytes().last().and_then(value) else {
+        return false;
+    };
+    // Body remainder 2 (one byte in the last group, padding 2
+    // when present): low 4 bits unused. Remainder 3 (two bytes,
+    // padding 1): low 2 bits unused. Remainder 0: none unused.
+    let unused = match (body.len() % 4, padding) {
+        (2, 0 | 2) => 4,
+        (3, 0 | 1) => 2,
+        (0, 0) => 0,
+        _ => return false,
+    };
+    last & ((1u8 << unused) - 1) == 0
+}
+
 pub fn is_valid(input: &str) -> bool {
     let parsed = parse(input);
     if parsed.counter_based || parsed.malformed {
         return false;
     }
     if parsed.steam {
-        if is_valid_base32_secret(&parsed.secret) {
-            return true;
-        }
         let raw: String = raw_steam_secret(input)
             .unwrap_or_default()
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
+        // Base64 padding wins over a base32-looking body: the
+        // engine decodes it as base64 (see
+        // `steam_padding_is_base64`), so validating it as
+        // base32 would bless different bytes than generate.
+        if !steam_padding_is_base64(&raw.replace('-', "")) && is_valid_base32_secret(&parsed.secret)
+        {
+            return true;
+        }
         if looks_like_padded_base32(&raw.replace('-', "")) {
             return false;
         }
@@ -293,9 +351,10 @@ pub fn is_valid(input: &str) -> bool {
             && body
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
-            && raw.len() % 4 != 1;
+            && raw.len() % 4 != 1
+            && base64_trailing_bits_ok(body, padding);
         if shape_ok {
-            let bytes = (raw.len() * 3 / 4) as i64 - padding as i64;
+            let bytes = (body.len() * 3 / 4) as i64;
             return bytes >= 10;
         }
         return false;
@@ -380,6 +439,29 @@ mod tests {
         let shared = "AAECAwQFBgcICQoLDA0ODxAREhM=";
         assert!(is_valid(&format!("steam://{shared}")));
         assert!(is_valid(&format!("otpauth://steam/Steam?secret={shared}")));
+    }
+
+    #[test]
+    fn steam_base64_plus_and_padding_shapes_validate_as_base64() {
+        // Unencoded `+` in an otpauth query is a base64
+        // character, not a space (H2); the %2B form agrees.
+        let shared = "9sJB2FDKpws8kgRQSK+jnOBRJmo=";
+        assert!(is_valid(&format!("steam://{shared}")));
+        assert!(is_valid(&format!("otpauth://steam/Steam?secret={shared}")));
+        assert!(is_valid(
+            "otpauth://steam/Steam?secret=9sJB2FDKpws8kgRQSK%2BjnOBRJmo="
+        ));
+        // `==` padding on a body that is also canonical-length
+        // base32 is base64 (13 bytes), not base32.
+        assert!(is_valid("steam://AAECAwQFBgcICQoLDA=="));
+        // Non-canonical base64 trailing bits: the engine's
+        // decoder rejects these, so validation must too.
+        assert!(!is_valid("steam://AAECAwQFBgcICQoLDA0ODxAREhN="));
+        // `digits=+7` still parses (the `+` is now literal and
+        // the number parser accepts a leading plus).
+        assert!(is_valid(
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP&digits=+7&period=+30"
+        ));
     }
 
     #[test]

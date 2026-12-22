@@ -56,25 +56,26 @@ pub fn switch_row(
         Pos2::new(rect.right() - PANE_PAD_X - groove_w / 2.0, rect.center().y),
         Vec2::new(groove_w, 28.0),
     );
+    // Paint-only smoothing: the knob glides, the state itself
+    // flips the instant the row is clicked.
+    let t = ui
+        .ctx()
+        .animate_bool_responsive(resp.id.with("switch"), *on);
+    let groove_fill = th.bg.lerp_to_gamma(over(th.accent_soft, th.bg), t);
     neu::surface(
         &painter,
         th,
         groove,
         RADIUS_CTRL,
         Depth::InsetSm,
-        if *on {
-            over(th.accent_soft, th.bg)
-        } else {
-            th.bg
-        },
+        groove_fill,
     );
-    let knob_x = if *on {
-        groove.right() - space::XXS - 10.0
-    } else {
-        groove.left() + space::XXS + 10.0
-    };
+    let knob_x = egui::lerp(
+        (groove.left() + space::XXS + 10.0)..=(groove.right() - space::XXS - 10.0),
+        t,
+    );
     let knob = Rect::from_center_size(Pos2::new(knob_x, groove.center().y), Vec2::splat(20.0));
-    if *on {
+    if t > 0.5 {
         neu::primary(&painter, th, knob, 10.0, th.accent, false);
         painter.circle_filled(knob.center(), 3.0, egui::Color32::from_white_alpha(242));
     } else {
@@ -115,24 +116,23 @@ pub fn checkbox(ui: &mut Ui, th: &Theme, on: &mut bool, label: &str) -> Response
         Pos2::new(rect.left() + box_size / 2.0, first_line_cy),
         Vec2::splat(box_size),
     );
+    let t = ui
+        .ctx()
+        .animate_bool_responsive(resp.id.with("checkbox"), *on);
     neu::surface(
         ui.painter(),
         th,
         boxr,
         7.0,
         Depth::InsetSm,
-        if *on {
-            over(th.accent_soft, th.bg)
-        } else {
-            th.bg
-        },
+        th.bg.lerp_to_gamma(over(th.accent_soft, th.bg), t),
     );
-    if *on {
+    if t > 0.01 {
         icons::paint(
             ui.painter(),
-            boxr.shrink(3.0),
+            boxr.shrink(3.0 + (1.0 - t) * 2.0),
             Icon::Check,
-            th.accent,
+            th.accent.gamma_multiply(t),
             false,
             th.bg,
         );

@@ -60,7 +60,7 @@ impl ThrottleState {
 pub struct ThrottleStore {
     path: PathBuf,
     lockout_secs: u64,
-    /// In-memory fallback (M7): the last state this process
+    /// In-memory fallback: the last state this process
     /// recorded, kept when the sidecar cannot be written
     /// (read-only folder, locked file). Without it, a folder
     /// the app cannot write to silently disabled the lockout
@@ -108,10 +108,21 @@ impl ThrottleStore {
                 return state;
             }
         }
-        let from_disk = std::fs::metadata(&self.path)
+        // Cap while reading: metadata can lie (pipe/device) or
+        // the file can grow between check and read.
+        let from_disk = std::fs::File::open(&self.path)
             .ok()
-            .filter(|m| m.len() <= MAX_SIDECAR_BYTES)
-            .and_then(|_| std::fs::read_to_string(&self.path).ok())
+            .and_then(|file| {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                file.take(MAX_SIDECAR_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+                    return None;
+                }
+                String::from_utf8(bytes).ok()
+            })
             .and_then(|text| serde_json::from_str::<ThrottleState>(&text).ok());
         match from_disk {
             Some(mut state) => {
@@ -147,7 +158,7 @@ impl ThrottleStore {
     /// Effective state plus whether a clock-back / crafted
     /// deadline had to be clamped, so callers on a write path
     /// (`check`, `record_failure`) can PERSIST the clamped
-    /// deadline (L8): an unpersisted clamp re-derives from the
+    /// deadline: an unpersisted clamp re-derives from the
     /// raw far-future value on every load, and if the clock
     /// later jumps forward past the clamp but not the raw
     /// value, the lockout stretches again.
@@ -316,7 +327,7 @@ mod tests {
     fn unwritable_sidecar_falls_back_to_memory() {
         // Vault path inside a directory that does not exist:
         // every sidecar write fails, so the lockout must live
-        // in memory instead of evaporating (M7).
+        // in memory instead of evaporating.
         let dir = std::env::temp_dir().join(format!(
             "aethervault-test-{}-throttle-nowhere",
             std::process::id()

@@ -174,9 +174,12 @@ pub fn merge_duplicates(
     now: i64,
 ) -> Option<usize> {
     let primary = entries.iter().find(|e| e.id == primary_id)?.clone();
+    // The primary is never its own secondary: merging it into
+    // itself duplicated its notes and custom fields and
+    // double-counted the merge.
     let secondaries: Vec<VaultEntry> = entries
         .iter()
-        .filter(|e| secondary_ids.contains(&e.id))
+        .filter(|e| e.id != primary_id && secondary_ids.contains(&e.id))
         .cloned()
         .collect();
     let mut merged = primary.clone();
@@ -325,6 +328,13 @@ pub fn merge_duplicates(
     history.extend(rest);
     history.truncate(MAX_HISTORY);
     merged.password_history = history;
+    // A carried password is a password change: the primary's
+    // audit mute was about its old (empty) password state and
+    // must not mute findings on the newly current password.
+    // Every other password-change path clears it the same way.
+    if merged.password() != primary.password() {
+        merged.audit_muted = Some(false);
+    }
     merged.updated_at = now;
     for e in entries.iter_mut() {
         if e.id == primary_id {
@@ -381,6 +391,54 @@ pub fn import_merge(entries: &mut Vec<VaultEntry>, imported: Vec<VaultEntry>, no
     }
 }
 
+/// What a restore-merge will actually do, for an honest notice
+///: counts mirror `import_merge` exactly — new id =
+/// added, strictly newer `updated_at` = updated, anything else
+/// (older/equal, duplicate id later in the same backup) =
+/// unchanged. Also returns how many added entries land in Trash,
+/// so they are not counted as if they appeared in the vault list.
+pub fn restore_counts(
+    existing: &[VaultEntry],
+    incoming: &[VaultEntry],
+    now: i64,
+) -> (usize, usize, usize, usize) {
+    let mut updated_at: HashMap<&str, i64> = existing
+        .iter()
+        .map(|e| (e.id.as_str(), e.updated_at))
+        .collect();
+    let (mut added, mut updated, mut unchanged, mut added_trashed) = (0, 0, 0, 0);
+    for item in incoming {
+        // sanitize_imported: a zero timestamp becomes `now`.
+        let stamp = if item.updated_at == 0 {
+            now
+        } else {
+            item.updated_at
+        };
+        if item.id.is_empty() {
+            added += 1;
+            if item.is_trashed() {
+                added_trashed += 1;
+            }
+            continue;
+        }
+        match updated_at.get(item.id.as_str()) {
+            None => {
+                added += 1;
+                if item.is_trashed() {
+                    added_trashed += 1;
+                }
+                updated_at.insert(item.id.as_str(), stamp);
+            }
+            Some(&local) if stamp > local => {
+                updated += 1;
+                updated_at.insert(item.id.as_str(), stamp);
+            }
+            Some(_) => unchanged += 1,
+        }
+    }
+    (added, updated, unchanged, added_trashed)
+}
+
 /// The "skip exact duplicates" filter of the import preview. Returns
 /// the entries to import, the skipped count, and how many look like
 /// updated versions of existing entries (imported as new entries).
@@ -412,11 +470,26 @@ pub fn dedupe_import(
             v.sort();
             v
         }
+        // Unknown (`rest`) data counts too: a copy that
+        // differs only there, in the audit mute, or in an
+        // unknown category is not exact, and skipping it would
+        // drop that data.
+        let rest = |r: &serde_json::Map<String, serde_json::Value>| {
+            serde_json::to_string(r).unwrap_or_default()
+        };
         let fields = |e: &VaultEntry| {
             sorted(
                 e.custom_fields
                     .iter()
-                    .map(|f| format!("{}\u{1}{}\u{1}{}", f.label, f.value, f.hidden))
+                    .map(|f| {
+                        format!(
+                            "{}\u{1}{}\u{1}{}\u{1}{}",
+                            f.label,
+                            f.value,
+                            f.hidden,
+                            rest(&f.rest)
+                        )
+                    })
                     .collect(),
             )
         };
@@ -424,11 +497,14 @@ pub fn dedupe_import(
             sorted(
                 e.password_history
                     .iter()
-                    .map(|h| h.password.clone())
+                    .map(|h| format!("{}\u{1}{}\u{1}{}", h.password, h.changed_at, rest(&h.rest)))
                     .collect(),
             )
         };
         m.category == item.category
+            && m.unknown_category == item.unknown_category
+            && m.audit_muted == item.audit_muted
+            && m.rest == item.rest
             && m.title == item.title
             && m.favorite == item.favorite
             && sorted(m.tags.clone()) == sorted(item.tags.clone())
@@ -562,6 +638,37 @@ mod tests {
     }
 
     #[test]
+    fn merge_carried_password_clears_mute_and_self_merge_is_ignored() {
+        // muted passwordless primary + weak secondary — the
+        // carried password must not stay muted.
+        let mut a = login("a", "");
+        a.password = None;
+        a.audit_muted = Some(true);
+        a.notes = "note a".into();
+        let mut b = login("b", "weak");
+        b.notes = "note b".into();
+        let mut entries = vec![a, b];
+        assert_eq!(
+            merge_duplicates(&mut entries, "a", &["a".into(), "b".into()], 7),
+            Some(2)
+        );
+        let m = &entries[0];
+        assert_eq!(m.password(), "weak");
+        assert_eq!(m.audit_muted, Some(false));
+        // The primary was not merged into itself.
+        assert!(!m.notes.contains("[Merged from a]"), "{}", m.notes);
+        assert!(m.notes.contains("[Merged from b]"));
+        assert_eq!(entries[1].trashed_at, Some(7));
+        // No password change, no mute change.
+        let mut c = login("c", "same");
+        c.audit_muted = Some(true);
+        let d = login("d", "other");
+        let mut entries = vec![c, d];
+        merge_duplicates(&mut entries, "c", &["d".into()], 7);
+        assert_eq!(entries[0].audit_muted, Some(true));
+    }
+
+    #[test]
     fn dedupe_skips_exact_and_counts_updates() {
         let mut existing = login("x", "same");
         existing.title = "Site".into();
@@ -598,6 +705,32 @@ mod tests {
             }),
             Box::new(|e| e.card_pin = Some("9876".into())),
             Box::new(|e| e.favorite = true),
+            // unknown data, the mute and an unknown
+            // category are meaningful too.
+            Box::new(|e| {
+                e.rest
+                    .insert("future".into(), serde_json::json!({"kept": true}));
+            }),
+            Box::new(|e| e.audit_muted = Some(true)),
+            Box::new(|e| e.unknown_category = Some(serde_json::json!("spaceship"))),
+            Box::new(|e| {
+                e.custom_fields.push(crate::model::CustomField {
+                    id: "f".into(),
+                    label: "L".into(),
+                    value: "V".into(),
+                    hidden: false,
+                    rest: [("future".to_string(), serde_json::json!(1))]
+                        .into_iter()
+                        .collect(),
+                })
+            }),
+            Box::new(|e| {
+                e.password_history.push(HistoryItem {
+                    password: "old".into(),
+                    changed_at: 42,
+                    rest: Default::default(),
+                })
+            }),
         ];
         for (i, mutate) in variants.into_iter().enumerate() {
             let mut item = login("y", "same");
@@ -722,5 +855,103 @@ mod tests {
         let prev = apply_password_change(&mut draft, Some(&original), 5);
         assert_eq!(prev.as_deref(), Some(""));
         assert_eq!(draft.audit_muted, Some(false));
+    }
+
+    #[test]
+    fn dedupe_exact_includes_history_and_field_rest() {
+        // same history password, different
+        // changed_at / rest; same field, different field rest.
+        let mut existing = login("x", "same");
+        existing.title = "Site".into();
+        existing.password_history = vec![HistoryItem {
+            password: "old".into(),
+            changed_at: 1,
+            rest: Default::default(),
+        }];
+        existing.custom_fields = vec![crate::model::CustomField {
+            id: "f".into(),
+            label: "L".into(),
+            value: "V".into(),
+            hidden: false,
+            rest: Default::default(),
+        }];
+        for mutate in [
+            |e: &mut VaultEntry| e.password_history[0].changed_at = 2,
+            |e: &mut VaultEntry| {
+                e.password_history[0]
+                    .rest
+                    .insert("future".into(), serde_json::json!(1));
+            },
+            |e: &mut VaultEntry| {
+                e.custom_fields[0]
+                    .rest
+                    .insert("future".into(), serde_json::json!(1));
+            },
+        ] {
+            let mut item = existing.clone();
+            item.id = "y".into();
+            mutate(&mut item);
+            let (kept, skipped, _) = dedupe_import(std::slice::from_ref(&existing), vec![item]);
+            assert_eq!((kept.len(), skipped), (1, 0));
+        }
+        // Truly identical (bar id) still skips.
+        let mut item = existing.clone();
+        item.id = "y".into();
+        let (kept, skipped, _) = dedupe_import(std::slice::from_ref(&existing), vec![item]);
+        assert_eq!((kept.len(), skipped), (0, 1));
+    }
+
+    #[test]
+    fn restore_counts_mirror_import_merge() {
+        let mut local = login("a", "local");
+        local.updated_at = 100;
+        let mut older = login("a", "older");
+        older.updated_at = 50;
+        let mut newer = login("a", "newer");
+        newer.updated_at = 150;
+        let mut added = login("b", "new");
+        added.updated_at = 10;
+        let mut added_trashed = login("c", "gone");
+        added_trashed.updated_at = 10;
+        added_trashed.trashed_at = Some(5);
+        // Older backup: nothing changes, counts say so.
+        assert_eq!(
+            restore_counts(std::slice::from_ref(&local), &[older.clone()], 200),
+            (0, 0, 1, 0)
+        );
+        assert_eq!(
+            restore_counts(
+                std::slice::from_ref(&local),
+                &[newer, added, added_trashed, older],
+                200
+            ),
+            (2, 1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn import_retry_after_rolled_back_save_reimports() {
+        // confirm dedupes, merges, the save
+        // fails and the vault rolls entries back to the
+        // snapshot; the retry must see the items as new again,
+        // not as exact duplicates of an unsaved in-memory merge.
+        let mut existing = login("x", "same");
+        existing.title = "Site".into();
+        let mut item = login("y", "imported");
+        item.title = "Other".into();
+        let preview = vec![item];
+        let mut entries = vec![existing];
+        let (items, skipped, _) = dedupe_import(&entries, preview.clone());
+        assert_eq!((items.len(), skipped), (1, 0));
+        let snapshot = entries.clone();
+        import_merge(&mut entries, items, 200);
+        assert_eq!(entries.len(), 2);
+        // Save failed: rollback.
+        entries = snapshot;
+        let (items, skipped, _) = dedupe_import(&entries, preview);
+        assert_eq!((items.len(), skipped), (1, 0));
+        import_merge(&mut entries, items, 300);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].password(), "imported");
     }
 }

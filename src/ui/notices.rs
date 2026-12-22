@@ -112,107 +112,125 @@ impl Notices {
         }
         let mut cleared = false;
         let mut action = None;
+        // A modal owns the bottom-right corner while it is open:
+        // the pill and ordinary toasts would paint and click over
+        // its footer. A sticky failure toast stays visible.
+        let modal_open = ctx.memory(|m| m.top_modal_layer().is_some());
         let screen = ctx.content_rect();
         let mut bottom = screen.bottom() - EDGE;
         if let Some(p) = &self.pill {
-            let left = p
-                .total
-                .saturating_sub(now.duration_since(p.started).as_secs());
-            if left == 0 {
-                self.pill = None;
+            if modal_open {
+                // Keep the countdown state; just do not paint or
+                // take clicks over the modal this frame.
             } else {
-                let label = p.label.clone();
-                let pill_w = PILL_W.min((screen.width() - 2.0 * EDGE).max(200.0));
-                let resp = Area::new(Id::unique("clip-pill"))
-                    .order(Order::Foreground)
-                    .fixed_pos(Pos2::new(screen.right() - EDGE - pill_w, bottom - PILL_H))
-                    .show(ctx, |ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(pill_w, PILL_H), Sense::hover());
-                        neu::surface(
-                            ui.painter(),
-                            th,
-                            rect,
-                            layout::RADIUS_CTRL,
-                            Depth::Raised,
-                            th.bg,
-                        );
-                        // Fixed icon column: M pad, ICON_COL, XS,
-                        // then text — the same column rhythm as
-                        // menu/nav rows.
-                        let icon_col = egui::Rect::from_min_size(
-                            Pos2::new(rect.left() + space::M, rect.top()),
-                            Vec2::new(layout::ICON_COL, rect.height()),
-                        );
-                        icons::paint(
-                            ui.painter(),
-                            egui::Rect::from_center_size(
-                                icon_col.center(),
-                                Vec2::splat(layout::ICON),
-                            ),
-                            Icon::ClipboardCheck,
-                            th.accent,
-                            false,
-                            th.bg,
-                        );
-                        let text_x = icon_col.right() + space::XS;
-                        // Clear button measured from its label,
-                        // S inset from the right edge, BTN_H_XS.
-                        let clear_w = super::widgets::galley(
-                            ui,
-                            "Clear",
-                            sans(11.0, Weight::SemiBold),
-                            th.text,
-                        )
-                        .size()
-                        .x + 2.0 * space::S
-                            + 4.0;
-                        let br = egui::Rect::from_min_size(
-                            Pos2::new(
-                                rect.right() - space::S - clear_w,
-                                rect.center().y - layout::BTN_H_XS / 2.0,
-                            ),
-                            Vec2::new(clear_w, layout::BTN_H_XS),
-                        );
-                        let text = format!("{label} copied · Clears in ");
-                        let g =
-                            super::widgets::galley(ui, &text, sans(12.0, Weight::Medium), th.text);
-                        let gw = g.size().x;
-                        let ty = rect.center().y - g.size().y / 2.0;
-                        // Label + countdown clip before the Clear
-                        // button; a long entry title used to paint
-                        // straight under it. Both galleys share
-                        // the same baseline (ty).
-                        let clip = egui::Rect::from_min_max(
-                            Pos2::new(text_x, rect.top()),
-                            Pos2::new(br.left() - space::XS, rect.bottom()),
-                        );
-                        ui.painter()
-                            .with_clip_rect(clip)
-                            .galley(Pos2::new(text_x, ty), g, th.text);
-                        let n = super::widgets::galley(
-                            ui,
-                            &format!("{left}s"),
-                            mono(12.0, Weight::SemiBold),
-                            th.text,
-                        );
-                        ui.painter().with_clip_rect(clip).galley(
-                            Pos2::new(text_x + gw, ty),
-                            n,
-                            th.text,
-                        );
-                        Button::new("Clear")
-                            .size(layout::BTN_H_XS, space::S, layout::RADIUS_S)
-                            .font(sans(11.0, Weight::SemiBold))
-                            .show_at(ui, th, br, Id::unique("pill-clear"))
-                            .clicked()
-                    });
-                cleared = resp.inner;
-                bottom -= PILL_H + space::S;
-                ctx.request_repaint_after(Duration::from_millis(250));
+                let left = p
+                    .total
+                    .saturating_sub(now.duration_since(p.started).as_secs());
+                if left == 0 {
+                    self.pill = None;
+                } else {
+                    let label = p.label.clone();
+                    let pill_w = PILL_W.min((screen.width() - 2.0 * EDGE).max(200.0));
+                    let resp = Area::new(Id::unique("clip-pill"))
+                        .order(Order::Foreground)
+                        .fixed_pos(Pos2::new(screen.right() - EDGE - pill_w, bottom - PILL_H))
+                        .show(ctx, |ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(pill_w, PILL_H), Sense::hover());
+                            neu::surface(
+                                ui.painter(),
+                                th,
+                                rect,
+                                layout::RADIUS_CTRL,
+                                Depth::Raised,
+                                th.bg,
+                            );
+                            // Fixed icon column: M pad, ICON_COL, XS,
+                            // then text — the same column rhythm as
+                            // menu/nav rows.
+                            let icon_col = egui::Rect::from_min_size(
+                                Pos2::new(rect.left() + space::M, rect.top()),
+                                Vec2::new(layout::ICON_COL, rect.height()),
+                            );
+                            icons::paint(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    icon_col.center(),
+                                    Vec2::splat(layout::ICON),
+                                ),
+                                Icon::ClipboardCheck,
+                                th.accent,
+                                false,
+                                th.bg,
+                            );
+                            let text_x = icon_col.right() + space::XS;
+                            // Clear button measured from its label,
+                            // S inset from the right edge, BTN_H_XS.
+                            let clear_w = super::widgets::galley(
+                                ui,
+                                "Clear",
+                                sans(11.0, Weight::SemiBold),
+                                th.text,
+                            )
+                            .size()
+                            .x + 2.0 * space::S
+                                + 4.0;
+                            let br = egui::Rect::from_min_size(
+                                Pos2::new(
+                                    rect.right() - space::S - clear_w,
+                                    rect.center().y - layout::BTN_H_XS / 2.0,
+                                ),
+                                Vec2::new(clear_w, layout::BTN_H_XS),
+                            );
+                            let text = format!("{label} copied · Clears in ");
+                            let g = super::widgets::galley(
+                                ui,
+                                &text,
+                                sans(12.0, Weight::Medium),
+                                th.text,
+                            );
+                            let gw = g.size().x;
+                            let ty = rect.center().y - g.size().y / 2.0;
+                            // Label + countdown clip before the Clear
+                            // button; a long entry title used to paint
+                            // straight under it. Both galleys share
+                            // the same baseline (ty).
+                            let clip = egui::Rect::from_min_max(
+                                Pos2::new(text_x, rect.top()),
+                                Pos2::new(br.left() - space::XS, rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(clip).galley(
+                                Pos2::new(text_x, ty),
+                                g,
+                                th.text,
+                            );
+                            let n = super::widgets::galley(
+                                ui,
+                                &format!("{left}s"),
+                                mono(12.0, Weight::SemiBold),
+                                th.text,
+                            );
+                            ui.painter().with_clip_rect(clip).galley(
+                                Pos2::new(text_x + gw, ty),
+                                n,
+                                th.text,
+                            );
+                            Button::new("Clear")
+                                .size(layout::BTN_H_XS, space::S, layout::RADIUS_S)
+                                .font(sans(11.0, Weight::SemiBold))
+                                .show_at(ui, th, br, Id::unique("pill-clear"))
+                                .clicked()
+                        });
+                    cleared = resp.inner;
+                    bottom -= PILL_H + space::S;
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
             }
         }
         if let Some(t) = &self.toast {
+            if modal_open && t.until.is_some() {
+                return (action, cleared);
+            }
             let width = TOAST_W.min((screen.width() - 2.0 * EDGE).max(200.0));
             let msg = t.message.clone();
             let act = t.action.clone();

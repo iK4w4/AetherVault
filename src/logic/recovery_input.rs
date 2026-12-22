@@ -1,11 +1,19 @@
 //! Live formatting of a typed recovery key into `AEV-XXXX-…`,
 //! the same rule 1.1.0's `formatRecoveryKeyInput` applied.
+//!
+//! The formatter's output replaces the field, so it must never
+//! invent or drop characters: filtering is ASCII-only before
+//! uppercasing (full Unicode uppercase turned ß into SS and
+//! ﬀ into FF, characters `try_normalize_recovery_key` would
+//! have dropped), and an overlong body is shown overlong
+//! instead of silently truncated into a well-formed wrong key.
 
 pub fn format_input(raw: &str) -> String {
-    let upper = raw.to_uppercase();
-    let clean: String = upper
+    // ASCII first, exactly like `try_normalize_recovery_key`.
+    let clean: String = raw
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
         .collect();
     if clean.is_empty() {
         return String::new();
@@ -13,25 +21,39 @@ pub fn format_input(raw: &str) -> String {
     if clean == "A" || clean == "AE" || clean == "AEV" {
         return clean;
     }
-    let has_prefix = upper.trim_start().starts_with("AEV-")
-        || clean.len() > 24
-        || (clean.starts_with("AEV") && clean.len() != 24);
-    let body = if has_prefix && clean.starts_with("AEV") {
+    let explicit_prefix = raw
+        .trim_start()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("AEV-"));
+    // A bare 24 characters starting with AEV is what
+    // normalisation rejects as a truncated full key, so it is
+    // grouped as typed — never dressed up with an added `AEV-`
+    // prefix that makes it look like a complete key.
+    if !explicit_prefix && clean.len() == 24 && clean.starts_with("AEV") {
+        return group(&clean);
+    }
+    // The AEV prefix is stripped when it was typed explicitly,
+    // or when the length rules out a bare 24-char body (typing
+    // a full key without dashes, partial or overlong). At
+    // exactly 24 without an explicit prefix the bare-body
+    // reading wins — handled above for the AEV-starting case.
+    let body = if clean.starts_with("AEV") && (explicit_prefix || clean.len() != 24) {
         &clean[3..]
     } else {
         &clean[..]
     };
-    let body: String = body.chars().take(24).collect();
-    let chunks: Vec<&str> = body
-        .as_bytes()
+    if body.is_empty() {
+        return "AEV".to_string();
+    }
+    format!("AEV-{}", group(body))
+}
+
+fn group(body: &str) -> String {
+    body.as_bytes()
         .chunks(4)
         .map(|c| std::str::from_utf8(c).unwrap_or(""))
-        .collect();
-    if chunks.is_empty() {
-        String::new()
-    } else {
-        format!("AEV-{}", chunks.join("-"))
-    }
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 #[cfg(test)]
@@ -50,5 +72,40 @@ mod tests {
             format_input("2U9MDRN54LHADK8U836YECTG"),
             "AEV-2U9M-DRN5-4LHA-DK8U-836Y-ECTG"
         );
+    }
+
+    #[test]
+    fn unicode_uppercase_expansions_are_dropped_not_kept() {
+        // ß→SS, ﬀ→FF, ſ→S, ı→I under full Unicode
+        // uppercase; normalisation drops all of them.
+        assert_eq!(format_input("ß"), "");
+        assert_eq!(format_input("ﬀ"), "");
+        assert_eq!(format_input("ſı"), "");
+        assert_eq!(format_input("aev-ß2u9m"), "AEV-2U9M");
+    }
+
+    #[test]
+    fn overlong_input_is_shown_not_truncated() {
+        // 30-char body: every character survives formatting, so
+        // the length error at submit is about what was pasted.
+        let body = "2U9MDRN54LHADK8U836YECTGABCD12";
+        assert_eq!(body.len(), 30);
+        let formatted = format_input(body);
+        assert_eq!(formatted, "AEV-2U9M-DRN5-4LHA-DK8U-836Y-ECTG-ABCD-12");
+        assert_eq!(format_input(&formatted), formatted);
+        let prefixed = format_input(&format!("AEV-{body}"));
+        assert_eq!(prefixed, formatted);
+    }
+
+    #[test]
+    fn bare_24_starting_with_aev_is_not_dressed_as_complete() {
+        // Normalisation rejects this as a truncated full key;
+        // the preview must not add the prefix that would make
+        // it look complete.
+        let bare = "AEV2U9MDRN54LHADK8U836YE";
+        assert_eq!(bare.len(), 24);
+        let formatted = format_input(bare);
+        assert_eq!(formatted, "AEV2-U9MD-RN54-LHAD-K8U8-36YE");
+        assert_eq!(format_input(&formatted), formatted);
     }
 }

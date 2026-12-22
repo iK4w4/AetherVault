@@ -50,6 +50,13 @@ struct Field {
     weight: u32,
 }
 
+impl Drop for Field {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.text.zeroize();
+    }
+}
+
 /// One entry's searchable text, built once per vault change.
 pub struct Indexed(Vec<Field>);
 
@@ -79,7 +86,15 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     };
     add(&e.title, 5);
     add(&e.username, 3);
+    // Host only: userinfo, path, query and fragment can all
+    // carry secrets (reset links put tokens in the path), and
+    // this index never holds what the UI keeps masked.
     let url = strip_scheme(&e.url);
+    let authority = url.split(['/', '?', '#']).next().unwrap_or("");
+    let url = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
     // `get`, not `[..4]`: a URL starting with multi-byte characters
     // (reachable via import) has no char boundary at byte 4, and
     // slicing there panicked every frame, blanking the vault screen.
@@ -99,7 +114,9 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     add(&e.address, 1);
     add(&e.notes, 1);
     let digits: String = e.card_number.chars().filter(char::is_ascii_digit).collect();
-    if digits.len() >= 4 {
+    // Last 4 only, and only when there is more than that to
+    // hide: a 4–5 digit "card number" would be indexed whole.
+    if digits.len() >= 6 {
         add(&digits[digits.len() - 4..], 2);
     }
     for f in &e.custom_fields {
@@ -259,6 +276,34 @@ mod tests {
         });
         assert!(run(std::slice::from_ref(&e), "https").is_empty());
         assert_eq!(run(std::slice::from_ref(&e), "github").len(), 1);
+    }
+
+    #[test]
+    fn does_not_index_url_userinfo_query_or_fragment() {
+        // A URL-embedded password/token is a secret; only the
+        // host is searchable.
+        let e = entry(|e| {
+            e.title = "Site".into();
+            e.url = "https://user:sekrit@h.example/login?t=tok123#frag456".into();
+        });
+        for secret in ["sekrit", "tok123", "frag456", "user"] {
+            assert!(run(std::slice::from_ref(&e), secret).is_empty(), "{secret}");
+        }
+        assert_eq!(run(std::slice::from_ref(&e), "h.example").len(), 1);
+        assert!(run(std::slice::from_ref(&e), "login").is_empty());
+        let reset = entry(|e| {
+            e.title = "Site".into();
+            e.url = "https://x.example/reset/SECRETTOKEN123".into();
+        });
+        assert!(run(std::slice::from_ref(&reset), "secrettoken123").is_empty());
+        assert_eq!(run(std::slice::from_ref(&reset), "x.example").len(), 1);
+        // A short card number is not indexed whole as "last 4".
+        let short = entry(|e| {
+            e.category = Category::Card;
+            e.title = "Card".into();
+            e.card_number = "12345".into();
+        });
+        assert!(run(std::slice::from_ref(&short), "2345").is_empty());
     }
 
     #[test]

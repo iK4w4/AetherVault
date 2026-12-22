@@ -284,7 +284,7 @@ pub fn show(
     cache: &StrengthCache,
 ) -> Option<SettingsAction> {
     let ctx = ui.ctx().clone();
-    let mut action = poll(st);
+    let mut action = poll(st, entries, svc);
     if st.slot_info.is_none() {
         st.slot_info = svc.slot_info();
     }
@@ -459,7 +459,6 @@ fn security(
             if let Some(r) = &s.recovery_slot {
                 t.push_str(&format!(" · Recovery key: {r}"));
             }
-            t.push_str(&format!(" · Vault format v{}", s.format_version));
             t
         },
     );
@@ -856,7 +855,7 @@ fn backup(
         neu::surface_shape(th, r.response.rect, RADIUS_CARD, Depth::InsetSm, th.bg),
     );
     ui.add_space(space::S);
-    row(ui, th, Icon::FileText, "Export as Plain CSV (Not Protected)", "Saves every entry to a CSV file that anyone can read, with no password on it. Only use it to move to another app, then delete the file. Card PINs and old passwords aren't included, and only the first tag on each entry is kept.", 116.0, |ui| {
+    row(ui, th, Icon::FileText, "Export as Plain CSV (Not Protected)", "Saves your entries to a CSV file that anyone can read, with no password on it. It includes card PINs and all tags. Entries in Trash and old passwords aren't included. Only use it to move to another app, then delete the file.", 116.0, |ui| {
         if Button::new("Export CSV…").size(BTN_H_S, space::M, RADIUS_CTRL).show(ui, th).clicked() {
             st.verify = Some((Verify::Csv, CredentialState::default()));
         }
@@ -973,7 +972,7 @@ fn parse_import(st: &mut SettingsState, source: Source, text: &str) {
     }
 }
 
-fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
+fn poll(st: &mut SettingsState, entries: &[VaultEntry], svc: &Service) -> Option<SettingsAction> {
     // Worker failures flatten into each job's own error slot (or
     // a toast when its form is already gone): never silence.
     if let Some(r) = st.pw_job.poll().map(|r| r.and_then(|x| x)) {
@@ -1063,6 +1062,14 @@ fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
                     },
                     &name,
                 ) {
+                    // The native dialog blocked the UI while
+                    // auto-lock kept running: if the vault
+                    // locked meanwhile, write nothing.
+                    if !svc.is_unlocked() {
+                        return Some(SettingsAction::Notify(
+                            "Your vault locked while you were choosing a file, so the backup wasn't saved. Unlock and export again.".into(),
+                        ));
+                    }
                     return Some(match files::write_atomic(&path, json.as_bytes()) {
                         Ok(()) => SettingsAction::BackupSaved,
                         Err(_) => SettingsAction::Notify("Couldn't save the backup file. Check the folder isn't read-only, then try again.".into()),
@@ -1082,13 +1089,34 @@ fn poll(st: &mut SettingsState) -> Option<SettingsAction> {
         match r {
             Ok(v) => {
                 let payload = VaultPayload::from_json(&v);
-                let n = payload.entries.len();
+                // Honest counts: a backup whose entries
+                // are all older/equal changes nothing, and the
+                // notice must not claim they were restored.
+                let (added, updated, unchanged, added_trashed) =
+                    crate::logic::entry_ops::restore_counts(
+                        entries,
+                        &payload.entries,
+                        crate::logic::ids::now_ms(),
+                    );
+                let mut notice = format!(
+                    "Backup restored: {added} added, {updated} updated, {unchanged} already up to date."
+                );
+                if added_trashed > 0 {
+                    notice.push_str(&format!(
+                        " {added_trashed} of the added {} in Trash.",
+                        if added_trashed == 1 {
+                            "entry is"
+                        } else {
+                            "entries are"
+                        }
+                    ));
+                }
                 // Kept until the vault confirms the save
                 // (import_succeeded / import_failed).
                 st.import_pending = true;
                 return Some(SettingsAction::Import {
                     entries: payload.entries.clone(),
-                    notice: format!("Restored {n} entries from your backup."),
+                    notice,
                 });
             }
             Err(e) => {
@@ -1750,6 +1778,17 @@ mod tests {
         let (opts, sel) = value_options(&AUTO_LOCK, 5, |m| format!("{m} minutes"));
         assert_eq!(opts.len(), AUTO_LOCK.len());
         assert_eq!(opts[sel].1, "5 minutes");
+    }
+
+    #[test]
+    fn csv_export_copy_matches_what_the_exporter_writes() {
+        // the exporter writes card PINs and every tag,
+        // and skips Trash. The Settings copy must say so.
+        let src = include_str!("settings.rs");
+        assert!(src.contains("It includes card PINs and all tags."));
+        assert!(src.contains("Entries in Trash and old passwords aren't included."));
+        assert!(!src.contains(concat!("only the first ", "tag")));
+        assert!(!src.contains(concat!("Card PINs and old passwords ", "aren't included")));
     }
 
     #[test]

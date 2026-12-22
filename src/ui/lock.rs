@@ -629,6 +629,11 @@ impl LockScreen {
                 } else {
                     Mode::Password
                 };
+                // Neither secret (nor its undo history) carries
+                // across the switch.
+                wipe(&mut self.password);
+                wipe(&mut self.recovery);
+                field::clear_all_undoers(ui.ctx());
                 self.error.clear();
                 self.focus_next = true;
             }
@@ -1044,7 +1049,13 @@ impl LockScreen {
                 .clicked()
             {
                 match svc.copy_persistent(&key) {
-                    Ok(()) => self.copied_at = Some(Instant::now()),
+                    Ok(()) => {
+                        self.copied_at = Some(Instant::now());
+                        // Persistent copy replaces any clearable
+                        // one: its countdown pill must not linger
+                        // (or its Clear wipe this key).
+                        notices.clear_pill();
+                    }
                     Err(e) => notices.toast(e),
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(1600));

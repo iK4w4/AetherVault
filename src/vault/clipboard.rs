@@ -14,9 +14,9 @@
 //! * Persistent copies (`copy_persistent`): the recovery
 //!   key ONLY (the command layer enforces this — the text
 //!   must parse as a recovery key). No reaper, no
-//!   tracking, no lock/exit sweep — and written WITHOUT the
-//!   history/cloud exclusion, so they stay in Windows
-//!   clipboard history until something else is copied.
+//!   tracking, no lock/exit sweep. They stay in Windows
+//!   clipboard history until something else is copied, but
+//!   are excluded from cloud sync.
 //!   They can still be cleared deliberately via the
 //!   `clear_clipboard` command (session-gated at the command
 //!   layer; unconditional here, for the live session's
@@ -109,36 +109,49 @@ fn copy_inflight() -> bool {
     COPY_INFLIGHT.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
-/// Plain write — visible in Windows clipboard history.
-/// Production no longer calls it directly (clearable copies use
-/// `clip_set_excluding`, persistent copies use `clip_set_no_cloud`);
-/// the test seams still share it, so the dead-code lint is
-/// silenced in production builds.
-#[cfg_attr(not(test), allow(dead_code))]
-fn clip_set(text: &str) -> Result<()> {
-    #[cfg(test)]
-    {
-        *TEST_CLIPBOARD.lock().unwrap() = Some(text.to_string());
-        if TEST_FAIL_WRITE_AFTER_SET.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            return Err(VaultError::Clipboard("simulated partial write".to_string()));
-        }
-        Ok(())
+/// Test-seam write into the in-memory clipboard, shared by the
+/// `clip_set_excluding` / `clip_set_no_cloud` test branches.
+/// Production has no plain write: clearable copies use
+/// `clip_set_excluding`, persistent copies `clip_set_no_cloud`.
+#[cfg(test)]
+fn write_test_clipboard(text: &str) -> Result<()> {
+    *TEST_CLIPBOARD.lock().unwrap() = Some(text.to_string());
+    if TEST_FAIL_WRITE_AFTER_SET.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(VaultError::Clipboard("simulated partial write".to_string()));
     }
-    #[cfg(not(test))]
-    {
-        let mut cb = arboard::Clipboard::new().map_err(|e| VaultError::Clipboard(e.to_string()))?;
-        cb.set_text(text.to_string())
-            .map_err(|e| VaultError::Clipboard(e.to_string()))?;
-        Ok(())
+    Ok(())
+}
+
+/// A failed write, plus whether the text is confirmed still
+/// sitting on the clipboard without its exclusions (the write
+/// landed, the exclusion step failed, and clearing it failed
+/// too). The caller must then track it and arm the retry
+/// reaper — reporting a plain failure would strand an
+/// unexcluded secret in history + cloud sync, untracked.
+struct WriteError {
+    error: VaultError,
+    landed_unexcluded: bool,
+}
+
+impl WriteError {
+    // Only the production writers construct this; the test
+    // seams write to the in-memory clipboard and build WriteError directly.
+    #[cfg_attr(test, allow(dead_code))]
+    fn plain(error: VaultError) -> Self {
+        Self {
+            error,
+            landed_unexcluded: false,
+        }
     }
 }
 
 /// Write excluding the text from Windows clipboard history
 /// + cloud sync (clearable secrets only).
-fn clip_set_excluding(text: &str) -> Result<()> {
+fn clip_set_excluding(text: &str) -> std::result::Result<(), WriteError> {
     #[cfg(not(test))]
     {
-        let mut cb = arboard::Clipboard::new().map_err(|e| VaultError::Clipboard(e.to_string()))?;
+        let mut cb = arboard::Clipboard::new()
+            .map_err(|e| WriteError::plain(VaultError::Clipboard(e.to_string())))?;
         // arboard sets the text first and the exclusion formats
         // after, so an error here can mean the secret IS on the
         // clipboard, without its history/cloud/monitoring
@@ -146,16 +159,20 @@ fn clip_set_excluding(text: &str) -> Result<()> {
         // leave it there: wipe it if it landed, then error.
         if let Err(e) = set_text_excluding(&mut cb, text) {
             drop(cb);
-            clear_if_holds(text);
-            return Err(e);
+            return Err(WriteError {
+                error: e,
+                landed_unexcluded: clear_if_holds(text),
+            });
         }
         Ok(())
     }
     #[cfg(test)]
     {
-        if let Err(e) = clip_set(text) {
-            clear_if_holds(text);
-            return Err(e);
+        if let Err(e) = write_test_clipboard(text) {
+            return Err(WriteError {
+                error: e,
+                landed_unexcluded: clear_if_holds(text),
+            });
         }
         Ok(())
     }
@@ -165,26 +182,31 @@ fn clip_set_excluding(text: &str) -> Result<()> {
 /// history (persistent copies only: the requirement is that
 /// the recovery key stays in Win+V history, not that it syncs
 /// to the user's Microsoft account).
-fn clip_set_no_cloud(text: &str) -> Result<()> {
+fn clip_set_no_cloud(text: &str) -> std::result::Result<(), WriteError> {
     #[cfg(test)]
     {
-        if let Err(e) = clip_set(text) {
-            clear_if_holds(text);
-            return Err(e);
+        if let Err(e) = write_test_clipboard(text) {
+            return Err(WriteError {
+                error: e,
+                landed_unexcluded: clear_if_holds(text),
+            });
         }
         Ok(())
     }
     #[cfg(not(test))]
     {
-        let mut cb = arboard::Clipboard::new().map_err(|e| VaultError::Clipboard(e.to_string()))?;
+        let mut cb = arboard::Clipboard::new()
+            .map_err(|e| WriteError::plain(VaultError::Clipboard(e.to_string())))?;
         // Same partial-failure shape as the excluding writer:
         // text first, cloud exclusion after. A recovery key
         // that landed without its cloud exclusion is wiped
         // rather than left to sync.
         if let Err(e) = set_text_no_cloud(&mut cb, text) {
             drop(cb);
-            clear_if_holds(text);
-            return Err(e);
+            return Err(WriteError {
+                error: e,
+                landed_unexcluded: clear_if_holds(text),
+            });
         }
         Ok(())
     }
@@ -192,10 +214,15 @@ fn clip_set_no_cloud(text: &str) -> Result<()> {
 
 /// After a failed write attempt: if the clipboard now holds
 /// exactly `text`, the write partially landed (without its
-/// exclusions) — clear it. A clipboard holding something else
-/// is left alone; an unreadable clipboard is logged, since the
-/// secret may be sitting there unexcluded.
-fn clear_if_holds(text: &str) {
+/// exclusions) — clear it. Returns true only when the text is
+/// confirmed still there because clearing failed; the caller
+/// then tracks it and arms the bounded retry reaper (the
+/// clipboard being held open is exactly the condition that
+/// causes both failures, so one clear attempt is not enough).
+/// A clipboard holding something else is left alone; an
+/// unreadable clipboard is logged, since the secret may be
+/// sitting there unexcluded.
+fn clear_if_holds(text: &str) -> bool {
     for attempt in 0..3 {
         match clip_get() {
             Some(current) => {
@@ -204,13 +231,14 @@ fn clear_if_holds(text: &str) {
                         crate::log::line(
                             "clipboard write failed after landing; unexcluded copy cleared",
                         );
-                    } else {
-                        crate::log::line(
-                            "clipboard write failed after landing and clearing it failed",
-                        );
+                        return false;
                     }
+                    crate::log::line(
+                        "clipboard write failed after landing and clearing it failed; tracking it for retry",
+                    );
+                    return true;
                 }
-                return;
+                return false;
             }
             None => {
                 if attempt < 2 {
@@ -220,6 +248,7 @@ fn clear_if_holds(text: &str) {
         }
     }
     crate::log::line("clipboard write failed; could not verify whether it landed");
+    false
 }
 
 /// Read the clipboard text into a Zeroizing buffer: comparison
@@ -336,7 +365,7 @@ fn clip_clear() -> bool {
 }
 
 /// Windows-only exclusion writer. Unused in test builds (the test
-/// seam shares the plain write), so the dead-code lint is silenced
+/// seam writes to the in-memory clipboard), so the dead-code lint is silenced
 /// there; production calls it from `clip_set_excluding`.
 #[cfg_attr(test, allow(dead_code))]
 fn set_text_excluding(cb: &mut arboard::Clipboard, text: &str) -> Result<()> {
@@ -500,6 +529,28 @@ fn spawn_reap(expected: Zeroizing<String>, gen: u64, attempt: u32, delay: Durati
     }
 }
 
+/// A write landed without its exclusions and clearing it
+/// failed: track the text (so the lock/exit sweep knows about
+/// it) and arm the bounded retry reaper, like every other
+/// clear-failure path in this module. This applies to the
+/// persistent class too — that copy FAILED, so the unexcluded
+/// recovery key must come off the clipboard, not stay
+/// cloud-syncable; a later successful persistent copy bumps
+/// the generation and untracks as usual.
+fn arm_failed_write_cleanup(text: &str) {
+    let gen = LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    drop_sequence();
+    if let Ok(mut last) = LAST_SECRET.lock() {
+        *last = Some(Zeroizing::new(text.to_string()));
+    }
+    spawn_reap(
+        Zeroizing::new(text.to_string()),
+        gen,
+        0,
+        Duration::from_secs(1),
+    );
+}
+
 /// Clearable secret: TTL reaper + lock/exit tracking (see the
 /// module docs). The TTL is unchanged (settings
 /// `clipboard_clear_seconds`, default 20 s).
@@ -518,21 +569,31 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
     //   updated" and miss the new secret (the sweep clones the
     //   tracked value under the same lock; it now waits for the
     //   copy to finish, then sweeps the new secret).
-    {
+    let write = {
         let mut last = LAST_SECRET.lock().unwrap_or_else(|e| e.into_inner());
-        clip_set_excluding(secret)?;
-        // Known residual race, accepted: the sequence snapshot
-        // necessarily happens after the write (the number only
-        // exists once the write lands), so a foreign write
-        // inside that sub-millisecond gap would be vouched for
-        // by the sequence fast path in clipboard_holds_state.
-        // The window can't be closed from this side of the
-        // Win32 API, and the alternative (always reading the
-        // clipboard back on every sweep) reintroduces the
-        // multi-second clipboard stalls the fast path exists
-        // to avoid.
-        record_sequence();
-        *last = Some(Zeroizing::new(secret.to_string()));
+        let write = clip_set_excluding(secret);
+        if write.is_ok() {
+            // Known residual race, accepted: the sequence snapshot
+            // necessarily happens after the write (the number only
+            // exists once the write lands), so a foreign write
+            // inside that sub-millisecond gap would be vouched for
+            // by the sequence fast path in clipboard_holds_state.
+            // The window can't be closed from this side of the
+            // Win32 API, and the alternative (always reading the
+            // clipboard back on every sweep) reintroduces the
+            // multi-second clipboard stalls the fast path exists
+            // to avoid.
+            record_sequence();
+            *last = Some(Zeroizing::new(secret.to_string()));
+        }
+        write
+    };
+    if let Err(e) = write {
+        // Lock released first: arming cleanup takes it again.
+        if e.landed_unexcluded {
+            arm_failed_write_cleanup(secret);
+        }
+        return Err(e.error);
     }
     // Bump the generation AFTER the write. An older reaper
     // firing in the gap is still safe: it finds the clipboard
@@ -565,8 +626,15 @@ pub fn copy_persistent(secret: &str) -> Result<()> {
     // this copy replaces the clipboard content, so the
     // lock/exit sweep finds nothing of the previous secret to
     // remove. (Write-first, like copy_secret: a failed write
-    // must not disarm the previous secret's reaper.)
-    clip_set_no_cloud(secret)?;
+    // must not disarm the previous secret's reaper — unless it
+    // landed unexcluded and could not be cleared, in which
+    // case cleanup tracking/retry takes over.)
+    if let Err(e) = clip_set_no_cloud(secret) {
+        if e.landed_unexcluded {
+            arm_failed_write_cleanup(secret);
+        }
+        return Err(e.error);
+    }
     LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     drop_sequence();
     if let Ok(mut last) = LAST_SECRET.lock() {
@@ -613,6 +681,30 @@ pub fn clear_clipboard() {
 /// for the next sweep; a poisoned mutex is recovered via
 /// `into_inner()`.
 pub fn clear_tracked_secret() {
+    clear_tracked_secret_inner(false);
+}
+
+/// Final sweep on process exit. A failed clear cannot hand off
+/// to a background retry here — the process is about to end and
+/// would kill it — so retry synchronously, briefly, while the
+/// secret is still tracked.
+pub fn clear_tracked_secret_final() {
+    for attempt in 0..5 {
+        clear_tracked_secret_inner(true);
+        let still_tracked = LAST_SECRET
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !still_tracked {
+            return;
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+fn clear_tracked_secret_inner(final_sweep: bool) {
     // Wait out any in-flight copy first (bounded): sweeping
     // mid-copy could wipe a same-value re-copy whose TTL just
     // restarted, or miss the new secret entirely. After the
@@ -652,7 +744,9 @@ pub fn clear_tracked_secret() {
                     crate::log::line(
                         "clipboard clear failed on lock/exit sweep; secret still tracked, retrying",
                     );
-                    spawn_reap(tracked, gen, 0, Duration::from_secs(1));
+                    if !final_sweep {
+                        spawn_reap(tracked, gen, 0, Duration::from_secs(1));
+                    }
                 }
                 return;
             }
@@ -664,7 +758,9 @@ pub fn clear_tracked_secret() {
                 crate::log::line(
                     "clipboard unreadable on lock/exit sweep; secret still tracked, retrying",
                 );
-                spawn_reap(tracked, gen, 0, Duration::from_secs(1));
+                if !final_sweep {
+                    spawn_reap(tracked, gen, 0, Duration::from_secs(1));
+                }
                 return;
             }
         }
@@ -794,6 +890,37 @@ mod tests {
         TEST_FAIL_WRITE_AFTER_SET.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(copy_persistent("partial-placeholder").is_err());
         assert_eq!(clip_now(), None);
+    }
+
+    #[test]
+    fn partial_write_with_failed_clear_is_tracked_and_retried() {
+        let _g = lock_tests();
+        reset();
+        // Both failures at once (clipboard held open): the
+        // write lands unexcluded and the clear fails. The
+        // secret must end up tracked with a retry armed, for
+        // both copy classes — never stranded untracked.
+        for persistent in [false, true] {
+            reset();
+            TEST_FAIL_WRITE_AFTER_SET.store(true, std::sync::atomic::Ordering::SeqCst);
+            TEST_FAIL_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+            let r = if persistent {
+                copy_persistent("stranded-placeholder")
+            } else {
+                copy_secret("stranded-placeholder", Duration::from_secs(60))
+            };
+            assert!(r.is_err());
+            assert_eq!(clip_now().as_deref(), Some("stranded-placeholder"));
+            assert!(
+                LAST_SECRET.lock().unwrap().is_some(),
+                "landed-unexcluded secret must be tracked (persistent={persistent})"
+            );
+            TEST_FAIL_CLEAR.store(false, std::sync::atomic::Ordering::SeqCst);
+            // The retry reaper (1 s) clears and untracks.
+            std::thread::sleep(Duration::from_millis(1800));
+            assert_eq!(clip_now(), None);
+            assert!(LAST_SECRET.lock().unwrap().is_none());
+        }
     }
 
     #[test]

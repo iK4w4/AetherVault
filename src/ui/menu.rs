@@ -41,6 +41,24 @@ fn pending_id() -> Id {
 fn copy_id() -> Id {
     Id::unique("ctx-copy-request")
 }
+fn rect_id() -> Id {
+    Id::unique("ctx-menu-rect")
+}
+
+/// Pre-pass (app `logic`, before the screen renders): a press
+/// outside the open menu closes it AND is consumed, so the
+/// control underneath never sees the dismissing click.
+pub fn dismiss_on_outside_press(ctx: &Context) {
+    if !is_open(ctx) {
+        return;
+    }
+    let Some(rect) = ctx.data(|d| d.get_temp::<Rect>(rect_id())) else {
+        return;
+    };
+    if super::consume_press_outside(ctx, &[rect]) {
+        close(ctx);
+    }
+}
 
 fn selection(ctx: &Context, field: Id) -> Option<std::ops::Range<usize>> {
     let st = egui::text_edit::TextEditState::load(ctx, field)?;
@@ -164,6 +182,7 @@ pub fn take_copy(ctx: &Context) -> Option<String> {
 pub fn close(ctx: &Context) {
     ctx.data_mut(|d| d.remove::<Open>(open_id()));
     ctx.data_mut(|d| d.remove::<(Id, Action)>(pending_id()));
+    ctx.data_mut(|d| d.remove::<Rect>(rect_id()));
 }
 
 /// Paint the open menu, if any.
@@ -233,6 +252,7 @@ pub fn show(ctx: &Context, th: &Theme) {
             (screen.bottom() - size.y - space::XS).max(screen.top() + space::XS),
         ),
     );
+    ctx.data_mut(|d| d.insert_temp(rect_id(), Rect::from_min_size(pos, size)));
     let mut chosen = None;
     let area = Area::new(Id::unique("ctx-menu"))
         .order(Order::Foreground)

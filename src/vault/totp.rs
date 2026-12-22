@@ -4,13 +4,16 @@
 //! URI (as scanned from a QR code elsewhere and pasted in). Codes are
 //! generated locally, on demand, per frame — the secret never leaves
 //! the encrypted vault. All codes are produced by `code_with_params`
-//! (the `totp_code` command); the frontend validates secret shape
+//! (the `totp_code` command); the interface validates secret shape
 //! with its own `isValidTotpSecret` before saving.
 
 use totp_rs::{Algorithm, Secret, TOTP};
 
 use crate::errors::{Result, VaultError};
-use crate::logic::totp_input::{looks_like_padded_base32, valid_digits, valid_period, OtpUri};
+use crate::logic::totp_input::{
+    is_valid_base32_secret, looks_like_padded_base32, steam_padding_is_base64, valid_digits,
+    valid_period, OtpUri,
+};
 
 /// TOTP validity period in seconds (RFC default).
 pub const TOTP_PERIOD: u64 = 30;
@@ -88,6 +91,17 @@ pub fn sanitize_secret(raw: &str) -> String {
 }
 
 fn decode_secret(cleaned: &str) -> Result<Vec<u8>> {
+    // Canonical length only, the validator's exact rule
+    // (`is_valid_base32_secret`): remainder 1/3/6 mod 8 cannot
+    // encode whole bytes, and the base32 decoder silently
+    // truncates those lengths instead of rejecting them — a
+    // stored secret the editor would refuse still generated a
+    // code, and a Steam base64 secret was misread this way.
+    if matches!(cleaned.len() % 8, 1 | 3 | 6) {
+        return Err(VaultError::InvalidTotpSecret(
+            "not valid base32 (check for typos — the secret itself is never shown)".into(),
+        ));
+    }
     let secret = Secret::Encoded(cleaned.to_string())
         .to_bytes()
         .map_err(|_| {
@@ -106,16 +120,27 @@ fn decode_secret(cleaned: &str) -> Result<Vec<u8>> {
 
 /// Steam Guard secrets come in two shapes: base32, and base64 —
 /// the shared secret Steam itself issues (e.g. from a maFile).
-/// Try base32 first (the historical behaviour); on failure, try
-/// base64 on the RAW value: `sanitize_secret` uppercases and
-/// remaps characters, which would destroy a base64 secret. The
-/// frontend validator accepts exactly these two shapes.
+/// Base32 is tried first ONLY when the sanitised value has the
+/// validator's canonical base32 shape (`is_valid_base32_secret`)
+/// and the raw padding is not base64's (`steam_padding_is_base64`):
+/// a genuine 20-byte shared secret is 27 base64 chars plus `=`,
+/// remainder 3 mod 8, which the base32 decoder used to truncate
+/// into 16 wrong bytes whenever the body happened to fit the
+/// base32 alphabet (~27% of real secrets). Base64 is decoded
+/// from the RAW value: `sanitize_secret` uppercases and remaps
+/// characters, which would destroy it. Residual ambiguity — an
+/// unpadded base64 value that is also canonical-length base32 —
+/// is inherent; base32-first is the documented choice there,
+/// and the validator reads it the same way.
 fn decode_steam_secret(raw: &str) -> Result<Vec<u8>> {
-    if let Ok(secret) = decode_secret(&sanitize_secret(raw)) {
-        return Ok(secret);
-    }
     use base64::Engine as _;
     let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned = sanitize_secret(raw);
+    if !steam_padding_is_base64(&compact.replace('-', "")) && is_valid_base32_secret(&cleaned) {
+        if let Ok(secret) = decode_secret(&cleaned) {
+            return Ok(secret);
+        }
+    }
     // Padded base32 that failed base32 decoding (bad length, too
     // short) must not fall through to base64: that silently
     // produced different bytes — and wrong Steam codes.
@@ -126,7 +151,7 @@ fn decode_steam_secret(raw: &str) -> Result<Vec<u8>> {
     }
     let engine = base64::engine::general_purpose::STANDARD;
     let decoded = engine.decode(&compact).or_else(|_| {
-        // Tolerate missing padding, like the frontend validator.
+        // Tolerate missing padding, like the interface validator.
         let mut padded = compact.clone();
         while !padded.len().is_multiple_of(4) {
             padded.push('=');
@@ -170,15 +195,7 @@ pub fn code_with_params(
         // Steam Guard: the whole remainder is the secret (base32,
         // or base64 as Steam itself issues it).
         let secret = decode_steam_secret(&field["steam://".len()..])?;
-        TOTP::new_unchecked(
-            Algorithm::Steam,
-            5,
-            1,
-            TOTP_PERIOD,
-            secret,
-            None,
-            "Steam".to_string(),
-        )
+        TOTP::new_unchecked(Algorithm::Steam, 5, 1, TOTP_PERIOD, secret)
     } else if lower.starts_with("otpauth://") {
         build_from_uri_with_params(field, period, digits, algorithm)?
     } else {
@@ -189,8 +206,6 @@ pub fn code_with_params(
             1,
             clamp_period(period),
             secret,
-            None,
-            "AetherVault".to_string(),
         )
     };
     // One clock sample for both the code and the countdown.
@@ -235,8 +250,6 @@ fn build_from_uri_with_params(
             1,
             TOTP_PERIOD,
             secret,
-            None,
-            "Steam".to_string(),
         ));
     }
     if parsed.host != "totp" {
@@ -270,15 +283,7 @@ fn build_from_uri_with_params(
         Some(a) => parse_algorithm(a)?,
         None => parse_algorithm(algorithm)?,
     };
-    Ok(TOTP::new_unchecked(
-        algo,
-        dig,
-        1,
-        step,
-        secret,
-        None,
-        "AetherVault".to_string(),
-    ))
+    Ok(TOTP::new_unchecked(algo, dig, 1, step, secret))
 }
 
 #[cfg(test)]
@@ -299,8 +304,6 @@ mod tests {
             Secret::Encoded(secret_b32.to_string())
                 .to_bytes()
                 .expect("base32"),
-            None,
-            "test".to_string(),
         )
         .expect("totp");
         assert_eq!(totp.generate(59), "287082");
@@ -393,8 +396,6 @@ mod tests {
                 1,
                 30,
                 Secret::Encoded(b32.to_string()).to_bytes().expect("base32"),
-                None,
-                "test".to_string(),
             )
             .expect("totp")
         };
@@ -476,8 +477,6 @@ mod tests {
             Secret::Encoded("63BEDWCQZKTQWPESARIERL5DTTQFCJTK".to_string())
                 .to_bytes()
                 .expect("base32"),
-            None,
-            "Steam".to_string(),
         );
         assert_eq!(totp.generate(1_511_200_518), "FR8RV");
         // Through the public path: steam:// prefix and an
@@ -502,7 +501,7 @@ mod tests {
 
     #[test]
     fn steam_base64_secret_decodes_to_the_same_bytes() {
-        // Steam itself issues base64 shared secrets; the frontend
+        // Steam itself issues base64 shared secrets; the interface
         // validator accepts them, so the backend must decode them
         // to the same bytes as the base32 form.
         use base64::Engine as _;
@@ -519,6 +518,88 @@ mod tests {
         assert_eq!(code.len(), 5);
         // Garbage that is neither base32 nor base64 still fails.
         assert!(decode_steam_secret("!!!not-a-secret!!!").is_err());
+    }
+
+    #[test]
+    fn steam_base64_with_base32_alphabet_body_is_not_truncated_as_base32() {
+        // H1: a 20-byte Steam shared secret is 27 base64 chars
+        // + `=`; when the body fits the base32 alphabet the old
+        // base32-first decode truncated it to 16 wrong bytes.
+        let shared = "AAECAwQFBgcICQoLDA0ODxAREhM=";
+        let bytes = decode_steam_secret(shared).expect("base64 steam secret");
+        assert_eq!(bytes, (0u8..20).collect::<Vec<_>>());
+        let totp = TOTP::new_unchecked(Algorithm::Steam, 5, 1, 30, bytes);
+        assert_eq!(totp.generate(1_511_200_518), "463TY");
+        // `==` padding with a canonical-length base32 body is
+        // base64 too (13 bytes), not base32.
+        assert_eq!(
+            decode_steam_secret("AAECAwQFBgcICQoLDA==").expect("== steam secret"),
+            (0u8..13).collect::<Vec<_>>()
+        );
+        // Round-trip: every 20-byte secret's base64 form decodes
+        // back to itself (deterministic LCG sweep).
+        use base64::Engine as _;
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        for _ in 0..200 {
+            let secret: Vec<u8> = (0..20)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (state >> 33) as u8
+                })
+                .collect();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&secret);
+            assert_eq!(decode_steam_secret(&encoded).expect("round trip"), secret);
+        }
+    }
+
+    #[test]
+    fn steam_otpauth_unencoded_plus_matches_percent_encoded_and_bare() {
+        // H2: `+` in the otpauth query is a base64 character,
+        // not a space.
+        let shared = "9sJB2FDKpws8kgRQSK+jnOBRJmo=";
+        let bare = code_with_params(&format!("steam://{shared}"), 30, 6, "SHA1")
+            .expect("bare")
+            .0;
+        let unencoded = code_with_params(
+            &format!("otpauth://steam/Steam?secret={shared}"),
+            30,
+            6,
+            "SHA1",
+        )
+        .expect("unencoded +")
+        .0;
+        let encoded = code_with_params(
+            "otpauth://steam/Steam?secret=9sJB2FDKpws8kgRQSK%2BjnOBRJmo=",
+            30,
+            6,
+            "SHA1",
+        )
+        .expect("%2B")
+        .0;
+        assert_eq!(bare, unencoded);
+        assert_eq!(bare, encoded);
+    }
+
+    #[test]
+    fn validator_and_engine_agree_on_base32_lengths() {
+        // remainder 1/3/6 mod 8 lengths validate nowhere
+        // and generate nowhere; canonical lengths do both.
+        for len in 16..=40usize {
+            let secret = "A".repeat(len);
+            assert_eq!(
+                crate::logic::totp_input::is_valid(&secret),
+                code_with_params(&secret, 30, 6, "SHA1").is_ok(),
+                "length {len}"
+            );
+            let steam = format!("steam://{secret}");
+            assert_eq!(
+                crate::logic::totp_input::is_valid(&steam),
+                code_with_params(&steam, 30, 6, "SHA1").is_ok(),
+                "steam length {len}"
+            );
+        }
     }
 
     #[test]

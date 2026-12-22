@@ -88,11 +88,17 @@ impl Source {
     }
 }
 
-const MAX_IMPORT_BYTES: usize = 10 * 1024 * 1024;
+/// Anti-OOM guard, not a vault-size limit: a decrypted
+/// Bitwarden export or a foreign export of a near-cap vault can
+/// legitimately pass 10 MiB of plaintext, and refusing it here
+/// only surfaced after the password step. 16 MiB still bounds
+/// the parse; if the merged vault then passes the 10 MiB save
+/// cap, the save fails honestly and the import rolls back.
+const MAX_IMPORT_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) fn check_size(text: &str) -> Result<(), ImportError> {
     if text.len() > MAX_IMPORT_BYTES {
-        return Err("That import file is too large to open (over 10 MB).".into());
+        return Err("That import file is too large to open (over 16 MB).".into());
     }
     Ok(())
 }
@@ -143,14 +149,15 @@ pub(crate) fn normalize_expiry(raw: &str) -> String {
             && all_digits(a)
             && (2..=4).contains(&b.len())
             && all_digits(b)
+            && (1..=12).contains(&a.parse::<u32>().unwrap_or(0))
         {
             return format!("{a:0>2}/{}", &b[b.len() - 2..]);
         }
-        if s.as_bytes()[sep] == b'-'
-            && a.len() == 4
+        if a.len() == 4
             && all_digits(a)
             && (1..=2).contains(&b.len())
             && all_digits(b)
+            && (1..=12).contains(&b.parse::<u32>().unwrap_or(0))
         {
             return format!("{b:0>2}/{}", &a[2..]);
         }

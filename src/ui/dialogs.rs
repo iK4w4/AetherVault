@@ -142,6 +142,11 @@ pub struct ConfirmState {
     /// The CONFIRM field takes focus once, on open — never again,
     /// so Tab can leave it.
     focused: bool,
+    /// Frame the dialog first appeared. Enter on that frame is
+    /// the keypress that opened it (for example Enter on a dirty
+    /// editor's Cancel button), never a confirmation.
+    opened_frame: Option<u64>,
+    last_shown_frame: Option<u64>,
 }
 
 pub enum ConfirmOutcome {
@@ -165,6 +170,14 @@ pub fn confirm(
     state: &mut ConfirmState,
     spec: &ConfirmSpec,
 ) -> ConfirmOutcome {
+    let frame = ctx.cumulative_frame_nr();
+    let first_frame = state
+        .last_shown_frame
+        .is_none_or(|last| frame > last.saturating_add(1));
+    if first_frame {
+        state.opened_frame = Some(frame);
+    }
+    state.last_shown_frame = Some(frame);
     let (out, close) = modal(ctx, th, Id::unique(spec.id), 440.0, |ui| {
         title_row(
             ui,
@@ -230,6 +243,7 @@ pub fn confirm(
         // focused button (egui clicks the focused control on
         // Enter): a focused Cancel must stay a cancel.
         if !spec.destructive
+            && !first_frame
             && matches!(result, ConfirmOutcome::Pending)
             && ui.input(|i| i.key_pressed(Key::Enter))
         {
@@ -240,11 +254,15 @@ pub fn confirm(
     if close {
         state.typed.clear();
         state.focused = false;
+        state.opened_frame = None;
+        state.last_shown_frame = None;
         return ConfirmOutcome::Cancel;
     }
     if !matches!(out, ConfirmOutcome::Pending) {
         state.typed.clear();
         state.focused = false;
+        state.opened_frame = None;
+        state.last_shown_frame = None;
     }
     out
 }
@@ -304,6 +322,9 @@ pub fn credential(
 ) -> CredentialOutcome {
     if !st.opened {
         st.opened = true;
+        // A previous prompt's secret must not be Ctrl+Z-able
+        // into this one (same static field ids).
+        field::clear_all_undoers(ctx);
         if spec.prefer_recovery {
             st.use_recovery = true;
         }
@@ -414,6 +435,7 @@ pub fn credential(
             {
                 st.use_recovery = !st.use_recovery;
                 super::wipe(&mut st.secret);
+                field::clear_all_undoers(ui.ctx());
                 st.error.clear();
                 st.focused = false;
             }

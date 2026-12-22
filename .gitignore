@@ -15,6 +15,12 @@ aethervault.log
 aethervault.log.old
 aethervault.prefs.json
 
+# Plaintext exports the app writes: the recovery key and the
+# CSV export of every entry. Never commit either.
+aethervault-recovery-key.txt
+aethervault-export-*.csv
+
+
 # Rust build output
 /target/
 
@@ -22,3 +28,6 @@ aethervault.prefs.json
 .DS_Store
 Thumbs.db
 desktop.ini
+.*.tmp-*
+*.pdb
+/AetherVault.exe

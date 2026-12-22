@@ -10,7 +10,7 @@ pub fn url(url: &str) -> Result<(), String> {
     // whatever produced the string.
     if url
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`'))
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '`' | '\\'))
     {
         return Err("That link can't be opened. Only normal web links work.".to_string());
     }
@@ -67,6 +67,7 @@ mod tests {
             "https://example.com/'x'",
             "https://example.com/\u{0}",
             "https://example.com/\n",
+            "https://example.com\\@evil.example",
             " https://example.com",
             "javascript:alert(1)",
             "file:///etc/passwd",

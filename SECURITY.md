@@ -22,6 +22,11 @@ Download `AetherVault.exe` only from this repository's
 [releases](https://github.com/iK4w4/AetherVault/releases). Check
 the file against the fingerprint below before running it.
 
+Release 2.1.0:
+
+- Size: 11,650,048 bytes
+- SHA-256: `3a1e2990fd140fd7ccc5602a967921ee3ef83488090b19fbcf5e29f56e428f70`
+
 Release 2.0.2:
 
 - Size: 11,516,928 bytes
@@ -89,3 +94,7 @@ AetherVault is fully offline: it makes no network connections and
 collects no telemetry. Your vault file (`vault.dat`) never leaves
 your device. Anyone with your master password (or your recovery
 key) and a copy of `vault.dat` can open your vault — protect both.
+Changing your password or recovery key protects the current files;
+an older vault copy kept elsewhere can still be opened with the
+credential that was current when that copy was made, so delete old
+copies you no longer need.

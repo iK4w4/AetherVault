@@ -14,7 +14,7 @@
 //! (`aethervault-export-v2` || salt). The v1 format — no stored
 //! parameters, AAD `aethervault-export-v1`, parameters pinned to
 //! `KdfParams::LEGACY` — imports forever.
-//! The payload is the frontend's `VaultPayload` JSON (opaque here),
+//! The payload is the interface's `VaultPayload` JSON (opaque here),
 //! validated on import to be an object with an `entries` array.
 //! No canary field is stored in the payload — the AEAD tag is the
 //! integrity check; a wrong password and a corrupt file are
@@ -27,6 +27,21 @@ use zeroize::Zeroizing;
 
 use crate::crypto;
 use crate::errors::{Result, VaultError};
+
+/// Largest backup document import will open. The vault
+/// payload save cap is 10 MiB of JSON; the ciphertext is that
+/// plus the AEAD tag, and base64 inflates it by 4/3, so a full
+/// vault's own backup is ~13.4 MiB on disk. The cap must sit
+/// above that or a large vault exports a backup it cannot
+/// restore. 16 MiB leaves headroom for the JSON wrapper while
+/// still bounding what a hostile file can make us allocate.
+/// `service::MAX_BACKUP_BYTES` uses this same constant so the
+/// two gates can never drift apart again.
+pub const MAX_BACKUP_BYTES: usize = 16 * 1024 * 1024;
+/// Largest decoded ciphertext: a 10 MiB payload plus tag, with
+/// headroom. Anything bigger cannot be a backup of a vault this
+/// app could have saved.
+const MAX_CIPHERTEXT_BYTES: usize = 12 * 1024 * 1024;
 
 pub const BACKUP_APP: &str = "AetherVault";
 pub const BACKUP_FORMAT: &str = "aev-backup-v1";
@@ -90,7 +105,7 @@ pub fn export_backup(payload_json: &str, password: &str) -> Result<String> {
     }
     // Same floor as the master password (length, checked
     // above, + the common-password list). Strength judgment is
-    // the frontend zxcvbn gate's alone — see
+    // the interface zxcvbn gate's alone — see
     // `validate_master_password` for why there is one judge.
     let eval = crate::crypto::evaluate_strength(password);
     if eval.breached {
@@ -153,7 +168,6 @@ pub(crate) fn import_backup_classified(
     // Untrusted input: cap the sizes before any parse/decode/
     // decrypt allocates, or a pasted multi-hundred-MB backup
     // OOMs the process.
-    const MAX_BACKUP_BYTES: usize = 10 * 1024 * 1024;
     if backup_json.len() > MAX_BACKUP_BYTES {
         return Err(wrong_or_corrupt());
     }
@@ -176,7 +190,7 @@ pub(crate) fn import_backup_classified(
     let ct = STANDARD
         .decode(&doc.ciphertext)
         .map_err(|_| wrong_or_corrupt())?;
-    if ct.len() > MAX_BACKUP_BYTES {
+    if ct.len() > MAX_CIPHERTEXT_BYTES {
         return Err(wrong_or_corrupt());
     }
     if salt_b.len() != crypto::SALT_LEN || nonce_b.len() != crypto::NONCE_LEN {
@@ -184,7 +198,7 @@ pub(crate) fn import_backup_classified(
     }
     // Shorter than the Poly1305 tag: no password could ever
     // open this — it is a truncated/corrupt file, not a
-    // credential verdict, and must not feed the throttle (L9).
+    // credential verdict, and must not feed the throttle.
     if ct.len() < 16 {
         return Err(wrong_or_corrupt());
     }
@@ -210,16 +224,29 @@ pub(crate) fn import_backup_classified(
     // The one credential verdict in this function: the password
     // was derived and the AEAD tag either verifies or it doesn't.
     let pt = crypto::decrypt(&kek, &nonce, &ct, &aad).map_err(|_| ImportFailure::Credential)?;
-    let payload: serde_json::Value = serde_json::from_slice(&pt).map_err(|_| wrong_or_corrupt())?;
-    if !payload.is_object()
+    let mut payload: serde_json::Value =
+        serde_json::from_slice(&pt).map_err(|_| wrong_or_corrupt())?;
+    // the parsed payload is a full plaintext copy — wipe it
+    // on every path (bad shape, serialize failure, success)
+    // instead of dropping it un-wiped. The returned string is
+    // moved out of a Zeroizing buffer, never cloned.
+    let result = if !payload.is_object()
         || !payload
             .get("entries")
             .map(|e| e.is_array())
             .unwrap_or(false)
     {
-        return Err(wrong_or_corrupt());
-    }
-    serde_json::to_string(&payload).map_err(|_| wrong_or_corrupt())
+        Err(wrong_or_corrupt())
+    } else {
+        serde_json::to_string(&payload)
+            .map(|text| {
+                let mut text = Zeroizing::new(text);
+                std::mem::take(&mut *text)
+            })
+            .map_err(|_| wrong_or_corrupt())
+    };
+    crate::vault::wipe_json_value(&mut payload);
+    result
 }
 
 #[cfg(test)]
@@ -333,6 +360,40 @@ mod tests {
         assert!(matches!(
             import_backup_classified(&doc, "wrong export passphrase"),
             Err(ImportFailure::Credential)
+        ));
+    }
+
+    #[test]
+    fn max_size_payload_backup_round_trips() {
+        // a payload at the 10 MiB save cap base64s to
+        // ~13.4 MiB — over the old 10 MiB import cap, so the
+        // vault's own backup was unrestorable.
+        const { assert!(MAX_BACKUP_BYTES > (10 * 1024 * 1024 + 16) * 4 / 3 + 4096) };
+        let prefix = r#"{"entries":[{"id":"1","notes":""#;
+        let suffix = r#""}]}"#;
+        let filler = 10 * 1024 * 1024 - prefix.len() - suffix.len() - 64;
+        let payload = format!("{prefix}{}{suffix}", "x".repeat(filler));
+        assert!(payload.len() <= 10 * 1024 * 1024);
+        let doc = export_backup(&payload, "export passphrase 42!").expect("export");
+        assert!(
+            doc.len() > 10 * 1024 * 1024,
+            "test must pass the old cap: {}",
+            doc.len()
+        );
+        assert!(doc.len() <= MAX_BACKUP_BYTES);
+        let back = import_backup(&doc, "export passphrase 42!").expect("import");
+        let v: serde_json::Value = serde_json::from_str(&back).expect("payload json");
+        assert_eq!(v["entries"][0]["notes"].as_str().unwrap().len(), filler);
+    }
+
+    #[test]
+    fn oversized_backup_is_structural_not_credential() {
+        // Hostile-size sanity stays: over the cap is refused
+        // before parse/KDF and never feeds the throttle.
+        let huge = " ".repeat(MAX_BACKUP_BYTES + 1);
+        assert!(matches!(
+            import_backup_classified(&huge, "export passphrase 42!"),
+            Err(ImportFailure::Structural)
         ));
     }
 }

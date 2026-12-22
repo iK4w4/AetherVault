@@ -24,7 +24,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::KdfParams;
 use crate::errors::{Result, VaultError};
@@ -105,9 +105,9 @@ fn wrong_password() -> VaultError {
 fn decrypt_enc_string(
     enc_key: &[u8; 32],
     mac_key: &[u8; 32],
-    s: &str,
+    parsed: (Vec<u8>, Vec<u8>, Vec<u8>),
 ) -> std::result::Result<Zeroizing<Vec<u8>>, BwFailure> {
-    let (iv, ct, mac) = parse_enc_string(s).map_err(BwFailure::Structural)?;
+    let (iv, ct, mac) = parsed;
     let mut h = HmacSha256::new_from_slice(mac_key)
         .map_err(|_| BwFailure::Structural(VaultError::DecryptionFailed))?;
     h.update(&iv);
@@ -176,6 +176,9 @@ fn decrypt_bitwarden_inner(
         .get("data")
         .and_then(|s| s.as_str())
         .ok_or_else(|| VaultError::Validation("Export is missing its data.".to_string()))?;
+    // Validate the EncString shape BEFORE deriving: malformed
+    // data must not burn a full KDF on every attempt.
+    let parsed_data = parse_enc_string(data).map_err(BwFailure::Structural)?;
     let kdf_type = v.get("kdfType").and_then(|k| k.as_u64()).unwrap_or(0);
     // KDF parameters are bounds-checked as u64 BEFORE any
     // `as u32` conversion: a value like 2^32 + 5 used to
@@ -233,7 +236,7 @@ fn decrypt_bitwarden_inner(
                 t: iterations,
                 p: parallelism,
             };
-            // Map the bounds verdict to export wording (L6):
+            // Map the bounds verdict to export wording:
             // check_bounds reports CorruptVault (right for a
             // vault header), which plain_error renders as "your
             // vault looks damaged" — wrong file, wrong guidance.
@@ -277,21 +280,30 @@ fn decrypt_bitwarden_inner(
     };
 
     let (enc_key, mac_key) = stretch(&kdf_key)?;
-    let mut plain = decrypt_enc_string(&enc_key, &mac_key, data)?;
+    let mut plain = decrypt_enc_string(&enc_key, &mac_key, parsed_data)?;
     // Move the plaintext out of its Zeroizing buffer instead
     // of cloning it (the clone left a second, un-wiped copy
-    // of the whole decrypted export behind).
-    let text = String::from_utf8(std::mem::take(&mut *plain))
-        .map_err(|_| VaultError::Validation("Decrypted export is not valid text.".to_string()))?;
+    // of the whole decrypted export behind). it stays in
+    // a Zeroizing buffer until the success return moves it
+    // out, so every error path below wipes it; the parsed
+    // sanity-check value (another full plaintext copy) is
+    // wiped on every path too.
+    let mut text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *plain)).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        bytes.zeroize();
+        VaultError::Validation("Decrypted export is not valid text.".to_string())
+    })?);
     // Sanity: the plaintext must be the export JSON object.
-    let parsed: serde_json::Value = serde_json::from_str(&text)
+    let mut parsed: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| VaultError::Validation("Decrypted export is not valid JSON.".to_string()))?;
-    if !parsed.is_object() {
+    let is_object = parsed.is_object();
+    crate::vault::wipe_json_value(&mut parsed);
+    if !is_object {
         return Err(BwFailure::Structural(VaultError::Validation(
             "Decrypted export has an unexpected shape.".to_string(),
         )));
     }
-    Ok(text)
+    Ok(std::mem::take(&mut *text))
 }
 
 #[cfg(test)]
@@ -347,6 +359,18 @@ mod tests {
         let export = make_export("export-pw", "{\"items\":[]}", 100_000);
         let out = decrypt_bitwarden_export(&export, "export-pw").unwrap();
         assert_eq!(out, "{\"items\":[]}");
+    }
+
+    #[test]
+    fn non_object_plaintext_is_refused() {
+        // the parsed sanity-check value and the
+        // plaintext buffer are wiped, not dropped un-wiped.
+        let export = make_export("export-pw", "[1,2,3]", 100_000);
+        let err = decrypt_bitwarden_export(&export, "export-pw").unwrap_err();
+        assert!(err.to_string().contains("unexpected shape"), "{err}");
+        let export = make_export("export-pw", "not json at all", 100_000);
+        let err = decrypt_bitwarden_export(&export, "export-pw").unwrap_err();
+        assert!(err.to_string().contains("not valid JSON"), "{err}");
     }
 
     #[test]

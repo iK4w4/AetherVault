@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.1.0
+
+### Added
+
+- **Recovery key safety hold.** A newly made recovery key is kept safe across locking and hiding until you confirm you saved it, and the app will not quit while it is still unconfirmed.
+
+### Changed
+
+- **Smoother controls.** Switches, checkboxes and tab chips now glide instead of snapping, with the same layout and the same instant response.
+- **Smaller and cleaner inside.** Unused code and libraries were removed, dependencies updated, and messages that still used technical words now say things plainly.
+
+### Fixed
+
+- **Steam codes.** Some valid Steam secrets produced wrong codes; they now decode exactly as issued, including secrets pasted inside a setup link.
+- **Password changes.** Strengthening an older vault no longer leaves the weaker copy in the backup file, a backup copy that cannot be updated now stops the change with a clear message instead of failing silently, and a damaged main file can no longer roll your entries back to an older copy.
+- **Imports and backups.** Retrying an import after a save failure now really saves instead of claiming everything was already there, large vaults can restore their own backups again, restore messages count added and updated entries honestly, and more fields survive imports from other apps.
+- **Editor and exports.** One wrong password no longer bricks saving an entry, and an export can no longer finish writing secrets after the vault has auto-locked.
+- **Clipboard and secret fields.** Copied secrets are tracked and cleared even when clearing first fails, the clear button can no longer wipe a recovery key you just copied, and undo history no longer keeps typed secrets after locking.
+- **Search, generator, and health check.** Secrets inside web addresses are no longer searchable, the password strength figure is now exact, and merging duplicates keeps the health check honest.
+- **Damaged vault recovery.** If the main vault file is damaged and the backup copy opens, AetherVault now says recent changes may be missing, and saving or changing your password repairs the main file instead of failing every time.
+- **Imports keep more.** Extra fields, duplicate fields, password history, note-only rows and unknown columns now survive imports from other apps instead of being dropped quietly.
+- **Keyboard and dialogs.** Enter can no longer confirm a dialog it just opened, keyboard zoom stays inside the Settings range, only one dropdown opens at a time, and notices no longer cover dialog buttons.
+
 ## 2.0.2
 
 ### Added

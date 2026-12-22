@@ -25,67 +25,79 @@ const DIGITS: &str = "0123456789";
 const SYMBOLS: &str = "!@#$%^&*()-_=+[]{};:,.<>?";
 const UNAMBIGUOUS_DROP: &[char] = &['0', 'O', '1', 'l', 'I', '|', '`', '\''];
 
-/// Entropy of the construction `generate_random` actually
-/// performs, as a lower bound: one guaranteed pick from each
-/// enabled class (log2 of that class's filtered size each),
-/// the remaining positions drawn from the full pool
-/// (log2(pool) each). The Fisher–Yates shuffle adds further
-/// permutation entropy on top, which this ignores — so the
-/// figure never overstates. (The naive `length * log2(pool)`
-/// does overstate it: the guaranteed picks are conditioned
-/// on their class, not free draws from the pool.)
+/// Exact entropy of the construction `generate_random`
+/// actually performs: one guaranteed pick from each enabled
+/// class, the remaining positions drawn from the full pool,
+/// then a uniform shuffle.
+///
+/// A string `s` whose class counts are `c_i` has probability
+/// `∏c_i · (L−k)!/L! / (∏n_i · P^(L−k))` (the guaranteed pick
+/// for class `i` can land on any of its `c_i` positions), so
+/// with `m = L−k` fills:
+///
+/// `H = Σ log2 n_i + m·log2 P + log2(L!/m!) − Σ E[log2 c_i]`,
+/// where `c_i = 1 + Binomial(m, n_i/P)`.
+///
+/// (The naive `length * log2(pool)` overstates it slightly:
+/// the guaranteed picks are conditioned on their class. The
+/// guaranteed-picks-plus-fills sum without the shuffle terms
+/// understates it by several bits at the default options.)
+/// Options `generate_random` would reject report 0.
 pub fn random_entropy_bits(opts: &RandomOptions) -> f64 {
     let class = |set: &str| -> usize {
         set.chars()
             .filter(|c| !opts.unambiguous_only || !UNAMBIGUOUS_DROP.contains(c))
             .count()
     };
-    let mut bits = 0.0f64;
-    let mut guaranteed = 0usize;
-    for (on, set) in [
+    let sizes: Vec<usize> = [
         (opts.lowercase, LOWER),
         (opts.uppercase, UPPER),
         (opts.digits, DIGITS),
         (opts.symbols, SYMBOLS),
-    ] {
-        if on {
-            let n = class(set);
-            if n > 0 {
-                bits += (n as f64).log2();
-                guaranteed += 1;
-            }
-        }
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, set)| class(set))
+    .filter(|n| *n > 0)
+    .collect();
+    let k = sizes.len();
+    if k == 0 || opts.length == 0 || opts.length > 256 || opts.length < k {
+        return 0.0;
     }
-    let pool = random_charset_size(opts);
-    let fills = opts.length.saturating_sub(guaranteed);
-    if pool > 0 && fills > 0 {
-        bits += fills as f64 * (pool as f64).log2();
+    let pool: usize = sizes.iter().sum();
+    let m = opts.length - k;
+    let mut bits: f64 = sizes.iter().map(|n| (*n as f64).log2()).sum();
+    bits += m as f64 * (pool as f64).log2();
+    // log2(L! / m!) — the shuffle's contribution before the
+    // class-count correction below.
+    for j in (m + 1)..=opts.length {
+        bits += (j as f64).log2();
+    }
+    for n in &sizes {
+        bits -= expected_log2_count(m, *n as f64 / pool as f64);
     }
     bits
 }
 
-/// Size of the character pool `generate_random` draws from for
-/// these options (after the unambiguous filter).
-pub fn random_charset_size(opts: &RandomOptions) -> usize {
-    let mut size = 0usize;
-    let class = |set: &str| -> usize {
-        set.chars()
-            .filter(|c| !opts.unambiguous_only || !UNAMBIGUOUS_DROP.contains(c))
-            .count()
-    };
-    if opts.lowercase {
-        size += class(LOWER);
+/// `E[log2(1 + X)]` for `X ~ Binomial(m, p)`, by pmf recurrence
+/// (m ≤ 252 here, so this is cheap and stable).
+fn expected_log2_count(m: usize, p: f64) -> f64 {
+    if m == 0 || p <= 0.0 {
+        return 0.0;
     }
-    if opts.uppercase {
-        size += class(UPPER);
+    if p >= 1.0 {
+        return ((m + 1) as f64).log2();
     }
-    if opts.digits {
-        size += class(DIGITS);
+    let mut pmf = (1.0 - p).powi(m as i32);
+    let mut total = 0.0f64;
+    for x in 0..=m {
+        if x > 0 {
+            total += pmf * ((x + 1) as f64).log2();
+        }
+        // P(X = x+1) from P(X = x).
+        pmf *= (m - x) as f64 / (x + 1) as f64 * (p / (1.0 - p));
     }
-    if opts.symbols {
-        size += class(SYMBOLS);
-    }
-    size
+    total
 }
 
 #[derive(Debug, Clone)]
@@ -284,8 +296,8 @@ pub fn try_normalize_recovery_key(input: &str) -> Result<String> {
     let clean: String = input
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_uppercase();
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
     // A 24-char input starting with AEV is a TRUNCATED full key
     // (the first 24 chars of AEV + 24), not a bare body — treating
     // it as a body would silently regroup it into a different key
@@ -369,6 +381,93 @@ mod tests {
             generate_random(&opts),
             Err(VaultError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn random_entropy_is_exact_for_the_construction() {
+        // One class: uniform over the pool, exactly length·log2.
+        let digits = RandomOptions {
+            length: 2,
+            lowercase: false,
+            uppercase: false,
+            digits: true,
+            symbols: false,
+            unambiguous_only: false,
+        };
+        assert!((random_entropy_bits(&digits) - 2.0 * 10f64.log2()).abs() < 1e-9);
+        // Two classes, no fills: guaranteed picks plus their
+        // two orders.
+        let two = RandomOptions {
+            length: 2,
+            lowercase: true,
+            uppercase: false,
+            digits: true,
+            symbols: false,
+            unambiguous_only: false,
+        };
+        assert!((random_entropy_bits(&two) - (26.0 * 10.0 * 2.0f64).log2()).abs() < 1e-9);
+        // Brute force: enumerate every (required lower,
+        // required digit, fill, permutation) outcome at
+        // length 3 and compare the output distribution's
+        // entropy with the closed form.
+        let opts = RandomOptions {
+            length: 3,
+            ..two.clone()
+        };
+        let pool: Vec<char> = LOWER.chars().chain(DIGITS.chars()).collect();
+        let mut counts: std::collections::HashMap<String, u64> = Default::default();
+        let mut outcomes = 0u64;
+        for lower in LOWER.chars() {
+            for digit in DIGITS.chars() {
+                for fill in &pool {
+                    let base = [lower, digit, *fill];
+                    for perm in [
+                        [0, 1, 2],
+                        [0, 2, 1],
+                        [1, 0, 2],
+                        [1, 2, 0],
+                        [2, 0, 1],
+                        [2, 1, 0],
+                    ] {
+                        let s: String = perm.iter().map(|i| base[*i]).collect();
+                        *counts.entry(s).or_default() += 1;
+                        outcomes += 1;
+                    }
+                }
+            }
+        }
+        let brute: f64 = counts
+            .values()
+            .map(|c| {
+                let p = *c as f64 / outcomes as f64;
+                -p * p.log2()
+            })
+            .sum();
+        assert!(
+            (random_entropy_bits(&opts) - brute).abs() < 1e-9,
+            "closed form {} vs brute {brute}",
+            random_entropy_bits(&opts)
+        );
+        // Options generation rejects report 0, not a figure for
+        // a password that cannot be made.
+        assert_eq!(
+            random_entropy_bits(&RandomOptions {
+                length: 2,
+                ..Default::default()
+            }),
+            0.0
+        );
+        assert_eq!(
+            random_entropy_bits(&RandomOptions {
+                length: 20,
+                lowercase: false,
+                uppercase: false,
+                digits: false,
+                symbols: false,
+                unambiguous_only: false,
+            }),
+            0.0
+        );
     }
 
     #[test]

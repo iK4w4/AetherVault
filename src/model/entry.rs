@@ -1,11 +1,11 @@
 //! `VaultEntry` — the stored entry, field for field as 1.1.0 wrote
-//! it (see docs/AUDIT.md §2.2). Unknown keys are carried in `rest`
+//! it. Unknown keys are carried in `rest`
 //! and written back unchanged. Every string is wiped on drop.
 
 use serde_json::{json, Map, Value};
 use zeroize::Zeroize;
 
-use super::json::{js_num, js_str, js_truthy, opt_str, take_rest, wipe_map};
+use super::json::{js_bool, js_num, js_str, opt_str, take_rest, wipe_map};
 use crate::logic::ids::new_id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -201,16 +201,12 @@ impl VaultEntry {
         };
         // auditMuted may arrive as a string/number from a foreign
         // file; `as_bool` alone dropped "true" (and the key).
+        // The same loose coercion (`js_bool`) reads favorite and
+        // custom-field hidden below: "false" must not become
+        // true just because it is a non-empty string.
         let audit_muted = match get("auditMuted") {
             None | Some(Value::Null) => None,
-            Some(Value::Bool(b)) => Some(*b),
-            Some(Value::String(s)) => match s.trim().to_lowercase().as_str() {
-                "true" | "1" | "yes" => Some(true),
-                "false" | "0" | "no" | "" => Some(false),
-                _ => Some(js_truthy(get("auditMuted"))),
-            },
-            Some(Value::Number(_)) => Some(js_num(get("auditMuted")) != 0),
-            other => Some(js_truthy(other)),
+            other => Some(js_bool(other)),
         };
         let title = js_str(get("title"));
         let custom_fields = match get("customFields") {
@@ -222,7 +218,7 @@ impl VaultEntry {
                         id: js_str(fo.get("id")),
                         label: js_str(fo.get("label")),
                         value: js_str(fo.get("value")),
-                        hidden: js_truthy(fo.get("hidden")),
+                        hidden: js_bool(fo.get("hidden")),
                         rest: take_rest(fo, &["id", "label", "value", "hidden"]),
                     }
                 })
@@ -260,7 +256,7 @@ impl VaultEntry {
             } else {
                 title
             },
-            favorite: js_truthy(get("favorite")),
+            favorite: js_bool(get("favorite")),
             tags,
             notes: js_str(get("notes")),
             custom_fields,
@@ -503,5 +499,26 @@ mod tests {
         assert_eq!(e2.to_json()["category"], "card");
         let f = VaultEntry::from_json(&json!({"id": "e3", "auditMuted": "false"})).unwrap();
         assert_eq!(f.audit_muted, Some(false));
+    }
+
+    #[test]
+    fn string_false_booleans_do_not_become_true() {
+        // "false" is a non-empty string, so JS truthiness
+        // flipped favorites on and hid visible custom fields.
+        let e = VaultEntry::from_json(&json!({
+            "id": "e4", "favorite": "false",
+            "customFields": [
+                {"id": "c1", "label": "L", "value": "V", "hidden": "false"},
+                {"id": "c2", "label": "L", "value": "V", "hidden": "true"},
+                {"id": "c3", "label": "L", "value": "V", "hidden": 0}
+            ]
+        }))
+        .unwrap();
+        assert!(!e.favorite);
+        assert!(!e.custom_fields[0].hidden);
+        assert!(e.custom_fields[1].hidden);
+        assert!(!e.custom_fields[2].hidden);
+        let t = VaultEntry::from_json(&json!({"id": "e5", "favorite": "yes"})).unwrap();
+        assert!(t.favorite);
     }
 }

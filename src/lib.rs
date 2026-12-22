@@ -1,18 +1,16 @@
-//! AetherVault 2.0.2 — local-first, offline password manager.
+//! AetherVault 2.1.0 — local-first, offline password manager.
 //!
-//! * `crypto`, `vault`, `errors`, `log` — the vault engine, carried
-//!   over from 1.1.0 byte for byte (formats, crypto, tests).
+//! * `crypto`, `vault`, `errors`, `log` — the vault engine.
+//!   Vault, backup and recovery-key formats stay compatible
+//!   with earlier releases.
 //! * `autolock`, `service` — the engine's session surface.
 //! * `model`, `logic`, `import`, `theme` — data model and pure rules.
 //! * `ui`, `platform` — the native neumorphic shell.
 
 pub mod autolock;
-#[rustfmt::skip] // engine files stay byte-identical to 1.1.0
 pub mod crypto;
-#[rustfmt::skip] // engine files stay byte-identical to 1.1.0
 pub mod errors;
 pub mod import;
-#[rustfmt::skip] // engine files stay byte-identical to 1.1.0
 pub mod log;
 pub mod logic;
 pub mod model;
@@ -20,5 +18,4 @@ pub mod platform;
 pub mod service;
 pub mod theme;
 pub mod ui;
-#[rustfmt::skip] // engine files stay byte-identical to 1.1.0
 pub mod vault;

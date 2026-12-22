@@ -10,16 +10,24 @@
 //!   payload. The MK itself is *wrapped* (encrypted) by a key-encryption
 //!   key (KEK) derived from the master password, and optionally by a
 //!   second KEK derived from the recovery key. Changing the password or
-//!   rotating the recovery key only re-wraps the MK — the payload is
-//!   never re-encrypted and the old password learns nothing.
+//!   rotating the recovery key only re-wraps the SAME MK — the MK does
+//!   not rotate and the payload is not re-encrypted under a new key.
+//!   So the old credential stops opening the NEW files, but anyone
+//!   holding an old copy of the vault file plus the old credential can
+//!   still unwrap the MK from that copy, and that MK decrypts future
+//!   payloads too. A credential change therefore does not protect
+//!   against a compromised old credential combined with an old vault
+//!   copy; that requires a fresh vault (a fresh MK).
 //! * Memory hygiene: every key, KEK and intermediate byte buffer
 //!   lives in a `Zeroizing` / `secrecy::SecretBox` container and is
 //!   wiped on drop. The session's cached parsed payload has its
-//!   strings overwritten when the session drops (lock/erase); the
-//!   copies the UI works with while unlocked are wiped on lock by
-//!   the UI layer, though numbers/booleans and transient copies
-//!   made while unlocked are not wiped. Plaintext passwords never
-//!   touch disk or logs.
+//!   strings overwritten when the session drops (lock/erase), and
+//!   the engine wipes the transient full-payload JSON values it
+//!   creates while saving, verifying and importing (including on
+//!   error paths). The copies the UI works with while unlocked are
+//!   wiped on lock by the UI layer, though numbers/booleans in any
+//!   copy are not wiped. Plaintext passwords never touch disk or
+//!   logs.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
@@ -82,8 +90,7 @@ impl KdfParams {
             Ok(())
         } else {
             Err(VaultError::CorruptVault(
-                "stored key-derivation parameters are out of range — the file was modified"
-                    .into(),
+                "stored key-derivation parameters are out of range — the file was modified".into(),
             ))
         }
     }
@@ -168,8 +175,8 @@ pub fn header_mac(mk: &[u8; KEY_LEN], header: &[u8]) -> [u8; 32] {
     let mut mac_key = Zeroizing::new([0u8; 32]);
     hk.expand(b"aethervault-header-v3", &mut *mac_key)
         .expect("32-byte HKDF output is always in range");
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&*mac_key)
-        .expect("HMAC accepts a 32-byte key");
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(&*mac_key).expect("HMAC accepts a 32-byte key");
     mac.update(header);
     mac.finalize().into_bytes().into()
 }
@@ -335,9 +342,7 @@ fn strip_common_suffix(lower: &str) -> &str {
     }
     if sym_end >= 4 {
         let y = &b[sym_end - 4..sym_end];
-        if y.iter().all(|c| c.is_ascii_digit())
-            && (y.starts_with(b"19") || y.starts_with(b"20"))
-        {
+        if y.iter().all(|c| c.is_ascii_digit()) && (y.starts_with(b"19") || y.starts_with(b"20")) {
             end = sym_end - 4;
         }
     }
@@ -475,15 +480,82 @@ fn has_repeat_run(s: &str, n: usize) -> bool {
 }
 
 const COMMON_PASSWORDS: &[&str] = &[
-    "123456", "123456789", "12345678", "12345", "1234567", "1234567890", "password", "password1", "password123",
-    "qwerty", "qwerty123", "abc123", "111111", "123123", "admin", "letmein", "welcome", "monkey",
-    "dragon", "baseball", "football", "iloveyou", "trustno1", "sunshine", "princess", "master", "hello",
-    "freedom", "whatever", "qazwsx", "1q2w3e4r", "1qaz2wsx", "zaq12wsx", "passw0rd", "p@ssword", "p@ssw0rd",
-    "charlie", "michael", "shadow", "ashley", "bailey", "superman", "batman", "hunter2", "correcthorsebatterystaple",
-    "summer", "winter", "spring", "autumn", "welcome123", "changeme", "secret", "test1234", "root",
-    "toor", "default", "qwertyuiop", "asdfghjkl", "654321", "000000", "987654321", "chocolate", "cookie",
-    "starwars", "pokemon", "minecraft", "roblox", "liverpool", "arsenal", "admin123", "pass1234", "qwerty1",
-    "jordan", "harley", "ranger", "buster",
+    "123456",
+    "123456789",
+    "12345678",
+    "12345",
+    "1234567",
+    "1234567890",
+    "password",
+    "password1",
+    "password123",
+    "qwerty",
+    "qwerty123",
+    "abc123",
+    "111111",
+    "123123",
+    "admin",
+    "letmein",
+    "welcome",
+    "monkey",
+    "dragon",
+    "baseball",
+    "football",
+    "iloveyou",
+    "trustno1",
+    "sunshine",
+    "princess",
+    "master",
+    "hello",
+    "freedom",
+    "whatever",
+    "qazwsx",
+    "1q2w3e4r",
+    "1qaz2wsx",
+    "zaq12wsx",
+    "passw0rd",
+    "p@ssword",
+    "p@ssw0rd",
+    "charlie",
+    "michael",
+    "shadow",
+    "ashley",
+    "bailey",
+    "superman",
+    "batman",
+    "hunter2",
+    "correcthorsebatterystaple",
+    "summer",
+    "winter",
+    "spring",
+    "autumn",
+    "welcome123",
+    "changeme",
+    "secret",
+    "test1234",
+    "root",
+    "toor",
+    "default",
+    "qwertyuiop",
+    "asdfghjkl",
+    "654321",
+    "000000",
+    "987654321",
+    "chocolate",
+    "cookie",
+    "starwars",
+    "pokemon",
+    "minecraft",
+    "roblox",
+    "liverpool",
+    "arsenal",
+    "admin123",
+    "pass1234",
+    "qwerty1",
+    "jordan",
+    "harley",
+    "ranger",
+    "buster",
 ];
 
 #[cfg(test)]
@@ -493,8 +565,10 @@ mod tests {
     #[test]
     fn kdf_is_deterministic_per_salt() {
         let salt = [7u8; SALT_LEN];
-        let a = derive_kek("correct horse battery staple", &salt, &KdfParams::LEGACY).expect("kdf a");
-        let b = derive_kek("correct horse battery staple", &salt, &KdfParams::LEGACY).expect("kdf b");
+        let a =
+            derive_kek("correct horse battery staple", &salt, &KdfParams::LEGACY).expect("kdf a");
+        let b =
+            derive_kek("correct horse battery staple", &salt, &KdfParams::LEGACY).expect("kdf b");
         assert_eq!(&*a, &*b);
         let c = derive_kek("wrong horse", &salt, &KdfParams::LEGACY).expect("kdf c");
         assert_ne!(&*a, &*c);
@@ -503,17 +577,34 @@ mod tests {
     #[test]
     fn kdf_params_bounds() {
         assert!(KdfParams::LEGACY.check_bounds().is_ok());
-        assert!(KdfParams { m_kib: 512 * 1024 * 1024, t: 3, p: 4 }
-            .check_bounds()
-            .is_err());
-        assert!(KdfParams { m_kib: 1024, t: 3, p: 4 }
-            .check_bounds()
-            .is_err());
-        assert!(KdfParams { m_kib: 65_536, t: 99, p: 4 }
-            .check_bounds()
-            .is_err());
+        assert!(KdfParams {
+            m_kib: 512 * 1024 * 1024,
+            t: 3,
+            p: 4
+        }
+        .check_bounds()
+        .is_err());
+        assert!(KdfParams {
+            m_kib: 1024,
+            t: 3,
+            p: 4
+        }
+        .check_bounds()
+        .is_err());
+        assert!(KdfParams {
+            m_kib: 65_536,
+            t: 99,
+            p: 4
+        }
+        .check_bounds()
+        .is_err());
         assert!(!KdfParams::LEGACY.below_floor());
-        assert!(KdfParams { m_kib: 19_456, t: 2, p: 1 }.below_floor());
+        assert!(KdfParams {
+            m_kib: 19_456,
+            t: 2,
+            p: 1
+        }
+        .below_floor());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The vault service: the one surface the UI talks to.
 //!
-//! This is 1.1.0's `commands.rs` without the IPC: the same gates in
+//! The session surface: the same gates in
 //! the same order, so nothing the backend enforced is now trusted
 //! to the UI. The live session sits behind a mutex; locking drops
 //! it (the `SecretBox` master key zeroizes, the cached payload
@@ -66,7 +66,7 @@ pub fn plain_error(e: &crate::errors::VaultError) -> String {
         // it to show the restore-from-backup guidance.
         E::CorruptVault(_) => "Your vault looks damaged and can't be opened. If you have a backup, restore from it.".to_string(),
         E::InvalidCredentials => "That master password or recovery key isn't right. Check it and try again.".to_string(),
-        // No "nothing was changed" claims (M2): these errors
+        // No "nothing was changed" claims: these errors
         // can surface after a write landed, and telling the
         // user otherwise is how a changed password gets
         // forgotten. The engine treats landed-but-unverified
@@ -82,11 +82,11 @@ pub fn plain_error(e: &crate::errors::VaultError) -> String {
     }
 }
 
-/// TOTP failures with the actual fix named (L6), instead of
+/// TOTP failures with the actual fix named, instead of
 /// one generic "check for typos" for every cause.
 fn plain_totp_error(msg: &str) -> String {
     if msg.contains("HOTP") {
-        "That is a counter-based (HOTP) setup key, which AetherVault doesn't support. Use the time-based (TOTP) setup key from the site instead.".to_string()
+        "That is a counter-based setup key, which AetherVault doesn't support. Use the time-based 2FA setup key from the site instead.".to_string()
     } else if msg.contains("missing secret") || msg.contains("empty secret") {
         "That 2FA setup key is missing the secret part. Copy the whole key from the site and try again.".to_string()
     } else if msg.contains("period") {
@@ -94,7 +94,7 @@ fn plain_totp_error(msg: &str) -> String {
     } else if msg.contains("digits") {
         "That 2FA setup key asks for a code length AetherVault can't use (6 to 8 digits). Check the key, or enter the secret on its own.".to_string()
     } else if msg.contains("algorithm") {
-        "That 2FA setup key uses a method AetherVault can't use (SHA1, SHA256 or SHA512). Check the key, or enter the secret on its own.".to_string()
+        "That 2FA setup key uses a method AetherVault can't use. Check the key, or enter the secret on its own.".to_string()
     } else if msg.contains("only") && msg.contains("bytes") {
         "That 2FA setup key is too short to be a real one. Check you copied the whole key."
             .to_string()
@@ -159,7 +159,15 @@ pub struct Service {
 }
 
 const MAX_PAYLOAD_BYTES: usize = 10 * 1024 * 1024;
-const MAX_BACKUP_BYTES: usize = 12 * 1024 * 1024;
+/// Same cap the backup importer enforces: it must stay
+/// above the base64 size of a max-size payload (~13.4 MiB), or
+/// a large vault's own backup is refused here before it is even
+/// decrypted. One shared constant, so the gates cannot drift.
+const MAX_BACKUP_BYTES: usize = backup::MAX_BACKUP_BYTES;
+const _: () = assert!(
+    MAX_BACKUP_BYTES > (MAX_PAYLOAD_BYTES + 16) * 4 / 3 + 4096,
+    "backup import cap must fit base64 of a max-size payload"
+);
 const MAX_BW_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 
 impl Service {
@@ -226,7 +234,7 @@ impl Service {
             crate::log::line("vault create rolled back: locked during create");
             return Err(match self.store.erase() {
                 Ok(()) => e,
-                // M2/M5: the vault exists and its recovery key
+                // the vault exists and its recovery key
                 // was never shown. Say so plainly — the master
                 // password still opens it, and a new recovery
                 // key can be made in Settings.
@@ -243,6 +251,8 @@ impl Service {
                 Err(_) => "Your vault was created, but setup didn't finish and it couldn't be removed. Unlock it with the master password you just chose, then make a new recovery key in Settings.".to_string(),
             });
         }
+        // A fresh vault supersedes any held key from a previous one.
+        crate::autolock::clear_recovery_hold();
         Ok(Zeroizing::new(recovery_key))
     }
 
@@ -392,6 +402,12 @@ impl Service {
             .store
             .rotate_recovery_key(session)
             .map_err(|e| plain_error(&e))?;
+        // Park the only copy BEFORE releasing the session guard:
+        // rotation already invalidated the old key, and a lock
+        // landing before the UI polls this result (hidden window,
+        // auto-lock) must not destroy the new one. The hold is
+        // re-presented on every unlock until acknowledged.
+        crate::autolock::hold_recovery_key(&key);
         crate::log::line("recovery key rotated");
         Ok(Zeroizing::new(key))
     }
@@ -463,12 +479,14 @@ impl Service {
         }
         *self.guard() = None;
         clipboard::clear_tracked_secret();
-        // M5: a failed delete is a failed erase, reported as
+        // a failed delete is a failed erase, reported as
         // such — never a silent success with copies remaining.
         self.store.erase().map_err(|e| {
             crate::log::line(&format!("vault erase incomplete: {e}"));
             plain_error(&e)
         })?;
+        // The vault the held key opened no longer exists.
+        crate::autolock::clear_recovery_hold();
         crate::log::line("vault erased");
         Ok(())
     }
@@ -551,10 +569,13 @@ impl Service {
         clipboard::copy_persistent(text).map_err(|e| plain_error(&e))
     }
 
-    /// The clipboard pill's Clear: works only while unlocked.
-    pub fn clear_clipboard(&self) {
+    /// The clipboard pill's Clear: sweep only the tracked
+    /// clearable secret. An unconditional clear would wipe
+    /// whatever replaced it — including a persistent recovery
+    /// key copy or foreign content from another app.
+    pub fn clear_tracked_clipboard(&self) {
         if self.is_unlocked() {
-            clipboard::clear_clipboard();
+            clipboard::clear_tracked_secret();
         }
     }
 
@@ -566,7 +587,7 @@ impl Service {
         if json_text.len() > MAX_BW_EXPORT_BYTES {
             return Err("That export file is too large to open.".to_string());
         }
-        // Throttled like backup import (M4): same guessing
+        // Throttled like backup import: same guessing
         // surface, same lockout bucket.
         self.store
             .decrypt_bitwarden_export_throttled(json_text, password)
@@ -702,7 +723,7 @@ mod tests {
     }
     #[test]
     fn erase_corrupt_vault_with_correct_password_and_unprovable_copy() {
-        // M5 service surface.
+        // service surface.
         let (svc, dir) = temp_service("erase-corrupt");
         svc.create("Tr7!mango#Quiz9", &empty_payload()).unwrap();
         svc.lock();
@@ -729,8 +750,37 @@ mod tests {
     }
 
     #[test]
+    fn backup_sync_failure_surfaces_and_changes_nothing() {
+        // vault.dat.bak cannot be
+        // updated or removed (a directory stands in), so the
+        // password change / recovery rotation refuse with a
+        // message naming the backup — never log-only success —
+        // and the old credentials keep working.
+        let (svc, dir) = temp_service("m2-bak-refuse");
+        let key = svc.create("Tr7!mango#Quiz9", &empty_payload()).unwrap();
+        svc.save(&empty_payload()).unwrap();
+        let bak = dir.join("vault.dat.bak");
+        let _ = std::fs::remove_file(&bak);
+        std::fs::create_dir(&bak).unwrap();
+        let err = svc
+            .change_password("Tr7!mango#Quiz9", "brand new passphrase 42!")
+            .unwrap_err();
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(err.contains("vault.dat.bak"), "{err}");
+        let err = svc.regenerate_recovery_key().unwrap_err();
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(err.contains("vault.dat.bak"), "{err}");
+        svc.lock();
+        assert!(svc.unlock_password("Tr7!mango#Quiz9").is_ok());
+        svc.lock();
+        assert!(svc.unlock_recovery(&key).is_ok());
+        let _ = std::fs::remove_dir(&bak);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn plain_error_copy_never_claims_nothing_changed_and_guides_totp() {
-        // M2 copy + L6 TOTP guidance.
+        // copy + L6 TOTP guidance.
         for e in [
             crate::errors::VaultError::EncryptionFailed,
             crate::errors::VaultError::Serialization("x".into()),

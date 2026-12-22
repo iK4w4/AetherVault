@@ -142,6 +142,7 @@ fn split_expiry(raw: &str) -> (String, String) {
             && all_digits(a)
             && (2..=4).contains(&b.len())
             && all_digits(b)
+            && (1..=12).contains(&a.parse::<u32>().unwrap_or(0))
         {
             let year = if b.len() == 2 {
                 format!("20{b}")
@@ -150,11 +151,11 @@ fn split_expiry(raw: &str) -> (String, String) {
             };
             return (format!("{a:0>2}"), year);
         }
-        if s.as_bytes()[sep] == b'-'
-            && a.len() == 4
+        if a.len() == 4
             && all_digits(a)
             && (1..=2).contains(&b.len())
             && all_digits(b)
+            && (1..=12).contains(&b.parse::<u32>().unwrap_or(0))
         {
             return (format!("{b:0>2}"), a.to_string());
         }

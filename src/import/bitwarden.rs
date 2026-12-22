@@ -159,7 +159,7 @@ fn partial_expiry_fields(month: &str, year: &str) -> Vec<CustomField> {
 
 pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(
             "That Bitwarden export is empty. Export it again and pick the new file.".into(),
@@ -178,6 +178,12 @@ pub fn import(raw: &str) -> Imported {
 
 fn import_json(data: &Value) -> Imported {
     if data.get("encrypted") == Some(&Value::Bool(true)) {
+        if data.get("passwordProtected") == Some(&Value::Bool(false)) {
+            return Err(
+                "That Bitwarden export is locked to your Bitwarden account, so no export password can open it here. Export again as password-protected or plain JSON, then import that file."
+                    .into(),
+            );
+        }
         return Err(ImportError::EncryptedBitwarden);
     }
     let now = now_ms();
@@ -218,7 +224,12 @@ fn import_json(data: &Value) -> Imported {
             continue;
         }
         let name = |fallback: &str| or_default(item.get("name"), fallback);
-        if js_truthy(item.get("deletedDate")) {
+        if crate::model::json::js_bool(item.get("deletedDate"))
+            || item
+                .get("deletedDate")
+                .and_then(Value::as_str)
+                .is_some_and(|d| !d.trim().is_empty() && d.trim() != "false")
+        {
             skipped.push(format!(
                 "Skipped \"{}\" — it was in the trash in the source vault.",
                 name("Untitled")
@@ -360,7 +371,7 @@ fn import_json(data: &Value) -> Imported {
             ] {
                 let v = s(key);
                 if !v.is_empty() {
-                    fields.push(field(label, v, false));
+                    fields.push(field(label, v, label == "License Number"));
                 }
             }
             let (passport, ssn) = (s("passportNumber"), s("ssn"));
@@ -520,7 +531,7 @@ fn import_csv(raw: &str) -> Imported {
     // exporter writes. The formula-unsanitize inverse runs ONLY
     // then — a genuine Bitwarden password starting with "'=" is
     // the user's real password, not our sanitisation.
-    let own_export = cols.has("card_pin") || cols.has("tags");
+    let own_export = cols.has("card_pin") && cols.has("tags");
     if own_export {
         for row in rows.iter_mut().skip(1) {
             for cell in row.iter_mut() {
@@ -533,6 +544,7 @@ fn import_csv(raw: &str) -> Imported {
     }
     let now = now_ms();
     let mut entries = Vec::new();
+    let mut skipped = Vec::new();
     for r in &rows[1..] {
         let g = |k: &str| cols.get(r, k).to_string();
         let or = |k: &str, d: &str| {
@@ -576,6 +588,88 @@ fn import_csv(raw: &str) -> Imported {
         };
         let fav = g("favorite") == "1" || g("favorite").to_lowercase() == "true";
         let custom: Vec<CustomField> = decode_fields_cell(&g("fields"));
+        if !matches!(ty.as_str(), "login" | "note" | "card" | "identity") {
+            skipped.push(format!(
+                "Skipped \"{name}\" — unsupported Bitwarden item type {ty}."
+            ));
+            continue;
+        }
+        // Unknown, duplicate and overflow columns are preserved.
+        let consumed = [
+            "folder",
+            "favorite",
+            "type",
+            "name",
+            "notes",
+            "fields",
+            "reprompt",
+            "login_uri",
+            "login_username",
+            "login_password",
+            "login_totp",
+            "card_brand",
+            "card_cardholdername",
+            "card_number",
+            "card_expmonth",
+            "card_expyear",
+            "card_code",
+            "card_pin",
+            "tags",
+            "identity_title",
+            "identity_company",
+            "identity_username",
+            "identity_licensenumber",
+            "identity_address2",
+            "identity_address3",
+            "identity_country",
+            "identity_passportnumber",
+            "identity_ssn",
+            "identity_firstname",
+            "identity_middlename",
+            "identity_lastname",
+            "identity_email",
+            "identity_phone",
+            "identity_address1",
+            "identity_city",
+            "identity_state",
+            "identity_postalcode",
+        ];
+        let mut extra_fields = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for (idx, (lower, orig)) in cols.headers().enumerate() {
+            let duplicate = seen.contains(&lower);
+            seen.push(lower);
+            if !duplicate && consumed.contains(&lower) {
+                continue;
+            }
+            let value = r.get(idx).cloned().unwrap_or_default();
+            if !value.is_empty() {
+                let sensitive = [
+                    "password", "secret", "token", "key", "pin", "cvv", "card", "recovery", "totp",
+                    "otp", "ssn", "passport", "license",
+                ]
+                .iter()
+                .any(|n| lower.contains(n));
+                extra_fields.push(field(
+                    if orig.is_empty() {
+                        format!("Extra column {}", idx + 1)
+                    } else {
+                        orig.to_string()
+                    },
+                    value,
+                    sensitive,
+                ));
+            }
+        }
+        for (idx, value) in r.iter().enumerate().skip(cols.headers().count()) {
+            if !value.is_empty() {
+                extra_fields.push(field(
+                    format!("Extra column {}", idx + 1),
+                    value.clone(),
+                    true,
+                ));
+            }
+        }
         match ty.as_str() {
             "note" => entries.push(base(
                 Category::Note,
@@ -622,7 +716,7 @@ fn import_csv(raw: &str) -> Imported {
                 ] {
                     let v = g(col);
                     if !v.is_empty() {
-                        fields.push(field(label, v, false));
+                        fields.push(field(label, v, label == "License Number"));
                     }
                 }
                 let (passport, ssn) = (g("identity_passportnumber"), g("identity_ssn"));
@@ -676,11 +770,72 @@ fn import_csv(raw: &str) -> Imported {
                 entries.push(e);
             }
         }
+        if let Some(e) = entries.last_mut() {
+            // Cross-category columns (our own export writes every
+            // column for every entry) fill their slots instead
+            // of being dropped on re-import.
+            if e.username.is_empty() {
+                e.username = g("login_username");
+            }
+            if e.password().is_empty() && !g("login_password").is_empty() {
+                e.password = Some(g("login_password"));
+            }
+            if e.url.is_empty() {
+                e.url = split_uri_cell(&g("login_uri"))
+                    .first()
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            if e.totp().is_empty() && !g("login_totp").is_empty() {
+                e.totp_secret = Some(normalize_totp(&g("login_totp")));
+            }
+            if e.cardholder_name.is_empty() {
+                e.cardholder_name = g("card_cardholdername");
+            }
+            if e.card_number.is_empty() {
+                e.card_number = g("card_number");
+            }
+            if e.card_expiry.as_deref().unwrap_or("").is_empty() {
+                let (m, y) = (g("card_expmonth"), g("card_expyear"));
+                if !m.is_empty() && !y.is_empty() {
+                    e.card_expiry = Some(format!("{}/{}", pad2(&m), last2(&y)));
+                }
+            }
+            if e.card_cvv.as_deref().unwrap_or("").is_empty() && !g("card_code").is_empty() {
+                e.card_cvv = Some(g("card_code"));
+            }
+            if e.card_pin.as_deref().unwrap_or("").is_empty() && !g("card_pin").is_empty() {
+                e.card_pin = Some(g("card_pin"));
+            }
+            if e.email.is_empty() {
+                e.email = g("identity_email");
+            }
+            if e.phone.is_empty() {
+                e.phone = g("identity_phone");
+            }
+            if e.address.is_empty() {
+                e.address = join_nonempty(
+                    &[
+                        &g("identity_address1"),
+                        &g("identity_city"),
+                        &g("identity_state"),
+                        &g("identity_postalcode"),
+                    ],
+                    ", ",
+                );
+            }
+            if e.id_number.is_empty() {
+                let passport = g("identity_passportnumber");
+                e.id_number = if passport.is_empty() {
+                    g("identity_ssn")
+                } else {
+                    passport
+                };
+            }
+            e.custom_fields.extend(extra_fields);
+        }
     }
-    Ok(ImportResult {
-        entries,
-        skipped: Vec::new(),
-    })
+    Ok(ImportResult { entries, skipped })
 }
 
 #[cfg(test)]
@@ -738,6 +893,18 @@ mod tests {
             import(&json!({"encrypted": true, "data": "x"}).to_string()).err(),
             Some(ImportError::EncryptedBitwarden)
         );
+    }
+
+    #[test]
+    fn csv_unknown_type_reported_and_extra_columns_kept() {
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,Recovery Code\n,,sshkey,Key,,,,,,,,,REC-1\n,,login,Site,,,,https://x.example.com,user,pass,,REC-2";
+        let r = run(csv);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.skipped.len(), 1);
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Recovery Code" && f.value == "REC-2" && f.hidden));
     }
 
     #[test]

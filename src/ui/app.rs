@@ -62,6 +62,13 @@ impl AetherApp {
         theme.install(&ctx);
         super::depth::TextDepth::install(&ctx, &theme);
         ctx.set_zoom_factor(prefs.zoom as f32);
+        // Zoom belongs to Settings (80–150 %): egui's keyboard
+        // zoom would bypass that clamp and desync the slider.
+        // Quit shortcuts likewise bypass the recovery-key hold.
+        ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            o.quit_shortcuts.clear();
+        });
         let events = Arc::new(TrayEvents::default());
         let wake_ctx = ctx.clone();
         let tray = Tray::new(events, move || wake_ctx.request_repaint());
@@ -90,6 +97,10 @@ impl AetherApp {
         self.notices.clear_pill();
         super::menu::close(ctx);
         super::widgets::select::close_all(ctx);
+        // egui keeps per-field undo snapshots of typed secrets;
+        // wiping our buffers is not enough (Ctrl+Z on the lock
+        // screen would restore the master password).
+        super::widgets::field::clear_all_undoers(ctx);
         self.screen = Screen::Lock(Box::new(LockScreen::new(ctx, &self.svc)));
     }
 
@@ -118,6 +129,18 @@ impl AetherApp {
     }
 
     fn quit(&mut self, ctx: &Context) {
+        // The only copy of a rotated recovery key is held in
+        // memory until acknowledged; exiting would destroy it
+        // (the old key is already invalid). Refuse and show it.
+        // Locking is fine — the hold survives and re-presents
+        // on the next unlock — but quitting is not.
+        if crate::autolock::recovery_key_held() {
+            self.restore(ctx);
+            self.notices.toast(
+                "Save your new recovery key first — it's the only copy, and closing now would lose it.",
+            );
+            return;
+        }
         self.svc.lock();
         crate::log::line("app quitting");
         self.tray.hide();
@@ -193,6 +216,10 @@ impl AetherApp {
 
 impl eframe::App for AetherApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Overlay dismissal eats its press before any widget
+        // under the menu/dropdown can act on it.
+        super::menu::dismiss_on_outside_press(ctx);
+        super::widgets::select::dismiss_on_outside_press(ctx);
         let events = self.tray.events().clone();
         if TrayEvents::take(&events.lock) && matches!(self.screen, Screen::Vault(_)) {
             self.lock(ctx);
@@ -213,7 +240,17 @@ impl eframe::App for AetherApp {
             self.tray.hide();
         }
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.svc.lock();
+            if crate::autolock::recovery_key_held() {
+                // Same refusal as quit(): the held key is the
+                // only copy and lives only in memory.
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.restore(ctx);
+                self.notices.toast(
+                    "Save your new recovery key first — it's the only copy, and closing now would lose it.",
+                );
+            } else {
+                self.svc.lock();
+            }
         }
         let active = ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO);
         if active && self.last_activity.elapsed().as_secs() >= 5 {
@@ -242,12 +279,15 @@ impl eframe::App for AetherApp {
         let body = egui::Rect::from_min_max(egui::pos2(full.left(), bar.bottom()), full.max);
         let (toast_action, pill_cleared) = self.notices.show(&ctx, &th);
         if pill_cleared {
-            // The pill also shows for lock-screen copies, where the
-            // session-gated clear would do nothing.
+            // Tracked sweep only: the pill stands for a clearable
+            // copy, and Clear must not wipe whatever replaced it
+            // (a persistent recovery-key copy, foreign content).
+            // The pill also shows for lock-screen copies, where
+            // the session-gated clear would do nothing.
             if matches!(self.screen, Screen::Vault(_)) {
-                self.svc.clear_clipboard();
+                self.svc.clear_tracked_clipboard();
             } else {
-                crate::vault::clipboard::clear_clipboard();
+                crate::vault::clipboard::clear_tracked_secret();
             }
             self.notices.clear_pill();
         }
@@ -260,8 +300,15 @@ impl eframe::App for AetherApp {
                     .inner;
                 match outcome {
                     LockOutcome::Unlocked(unlocked, via_recovery) => {
+                        // The typed master password / recovery key
+                        // must not survive in field undo history.
+                        super::widgets::field::clear_all_undoers(&ctx);
                         let vault = Vault::new(&unlocked.payload, via_recovery, &self.svc);
-                        if let Some(note) = unlocked.notice {
+                        if crate::autolock::recovery_key_held() {
+                            self.notices.toast(
+                                "Your new recovery key still needs saving — it's shown now. Save it before closing.",
+                            );
+                        } else if let Some(note) = unlocked.notice {
                             self.notices.toast(note);
                         }
                         self.screen = Screen::Vault(Box::new(vault));
@@ -335,6 +382,16 @@ pub fn run(started: Instant) {
         crate::log::line("second instance: focused the running window and exited");
         return;
     }
+    // With the single-instance guard held for this folder, no
+    // write can be in flight, so any stranded write_atomic temp
+    // (plaintext CSV / recovery sheet after a crash) is safe to
+    // sweep from the app folder and the usual export folders.
+    let swept = crate::platform::files::sweep_stale_temps_on_startup(&crate::vault::exe_dir());
+    if swept > 0 {
+        crate::log::line(&format!(
+            "startup: swept {swept} stranded export temp file(s)"
+        ));
+    }
     let svc = Arc::new(Service::new(crate::vault::vault_path()));
     let zoom = Prefs::load().zoom as f32;
     let inner = [
@@ -357,15 +414,24 @@ pub fn run(started: Instant) {
         ..Default::default()
     };
     let svc_for_exit = svc.clone();
-    let result = eframe::run_native(
-        super::WINDOW_TITLE,
-        options,
-        Box::new(move |cc| Ok(Box::new(AetherApp::new(cc, svc, started)))),
-    );
+    // A panic anywhere in the frame loop must not skip the final
+    // lock and clipboard sweep below.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            super::WINDOW_TITLE,
+            options,
+            Box::new(move |cc| Ok(Box::new(AetherApp::new(cc, svc, started)))),
+        )
+    }));
     // Closing the window exits: sweep the tracked clipboard secret
-    // (never a persistent copy) and drop the session.
+    // (never a persistent copy) and drop the session. The final
+    // sweep retries synchronously: a background retry would be
+    // killed by process exit before it could clear anything.
     svc_for_exit.lock();
-    if let Err(e) = result {
-        crate::log::line(&format!("app failed to run: {e}"));
+    crate::vault::clipboard::clear_tracked_secret_final();
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => crate::log::line(&format!("app failed to run: {e}")),
+        Err(_) => crate::log::line("app stopped after an unexpected error"),
     }
 }

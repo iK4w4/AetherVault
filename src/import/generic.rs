@@ -109,13 +109,18 @@ pub fn import(raw: &str) -> Imported {
             }
         };
         let (username, password, url) = (g("username"), g("password"), g("url"));
-        if username.is_empty() && password.is_empty() && url.is_empty() {
-            skipped.push(format!(
-                "Row {} was skipped. It had no username, password, or website.",
-                i + 1
-            ));
+        let title_cell = g(map.title);
+        let notes_cell = g(map.notes);
+        let totp_cell = g(map.totp);
+        let has_note_data = !title_cell.trim().is_empty()
+            || !notes_cell.trim().is_empty()
+            || !totp_cell.trim().is_empty();
+        if username.is_empty() && password.is_empty() && url.is_empty() && !has_note_data {
+            skipped.push(format!("Row {} was skipped. It was empty.", i + 1));
             continue;
         }
+        let note_only = username.is_empty() && password.is_empty() && url.is_empty();
+        let lastpass_note = map.kind == Kind::LastPass && url.trim() == "http://sn";
         let mut title = g(map.title);
         if title.is_empty() {
             title = match hostname(&url) {
@@ -134,10 +139,41 @@ pub fn import(raw: &str) -> Imported {
             .find(|v| !v.trim().is_empty())
             .unwrap_or_default();
         let mut totp_value = g(map.totp);
-        let mut extra = Vec::new();
-        if totp_value.trim().is_empty() && !seed.is_empty() {
+        let totp_from_seed = totp_value.trim().is_empty() && !seed.is_empty();
+        if totp_from_seed {
             totp_value = seed.clone();
-        } else if !seed.is_empty() && seed.trim() != totp_value.trim() {
+        }
+        // KeePassXC TOTP Settings ("60;8" or with algorithm):
+        // fold them into an otpauth URI so codes use the right
+        // period/digits instead of silently using defaults.
+        let totp_settings = g("totp settings");
+        if !totp_value.trim().is_empty()
+            && !totp_value.trim().starts_with("otpauth://")
+            && !totp_settings.trim().is_empty()
+        {
+            let parts: Vec<&str> = totp_settings.split(';').map(str::trim).collect();
+            let period = parts.first().and_then(|v| v.parse::<u32>().ok());
+            let digits = parts.get(1).and_then(|v| v.parse::<u32>().ok());
+            let algorithm = parts.get(2).map(|v| v.to_uppercase());
+            if period.is_some() || digits.is_some() || algorithm.is_some() {
+                let mut uri = format!(
+                    "otpauth://totp/Imported?secret={}",
+                    totp_value.trim().replace(' ', "")
+                );
+                if let Some(period) = period {
+                    uri.push_str(&format!("&period={period}"));
+                }
+                if let Some(digits) = digits {
+                    uri.push_str(&format!("&digits={digits}"));
+                }
+                if let Some(algorithm) = algorithm.filter(|a| !a.is_empty()) {
+                    uri.push_str(&format!("&algorithm={algorithm}"));
+                }
+                totp_value = uri;
+            }
+        }
+        let mut extra = Vec::new();
+        if !totp_from_seed && !seed.is_empty() && seed.trim() != totp_value.trim() {
             extra.push(field("TOTP Seed", seed.clone(), true));
         }
         // Preserve everything the mapping does not consume:
@@ -159,6 +195,7 @@ pub fn import(raw: &str) -> Imported {
                 "totpseed",
                 "totp_seed",
                 "otp seed",
+                "totp settings",
             ];
             for k in [map.title, map.notes, map.totp, map.group, map.fav] {
                 if !k.is_empty() {
@@ -173,9 +210,28 @@ pub fn import(raw: &str) -> Imported {
                 _ => {}
             }
             let sensitive = |lower: &str| {
-                ["password", "totp", "otp", "secret", "pin", "cvv"]
-                    .iter()
-                    .any(|n| lower.contains(n))
+                [
+                    "password",
+                    "totp",
+                    "otp",
+                    "secret",
+                    "pin",
+                    "cvv",
+                    "recovery",
+                    "backup",
+                    "key",
+                    "token",
+                    "passphrase",
+                    "seed",
+                    "ssn",
+                    "passport",
+                    "license",
+                    "card",
+                    "auth",
+                    "answer",
+                ]
+                .iter()
+                .any(|n| lower.contains(n))
             };
             let mut seen: Vec<&str> = Vec::new();
             for (idx, (lower, orig)) in cols.headers().enumerate() {
@@ -197,7 +253,9 @@ pub fn import(raw: &str) -> Imported {
             }
             for (idx, v) in r.iter().enumerate().skip(cols.headers().count()) {
                 if !v.is_empty() {
-                    extra.push(field(format!("Extra column {}", idx + 1), v.clone(), false));
+                    // Overflow cells have no header to judge:
+                    // hidden by default, out of search.
+                    extra.push(field(format!("Extra column {}", idx + 1), v.clone(), true));
                 }
             }
         }
@@ -239,7 +297,14 @@ pub fn import(raw: &str) -> Imported {
             .or_else(|| time("last modified"))
             .unwrap_or(created);
         let pw_updated = time("timepasswordchanged").unwrap_or(updated);
-        let mut e = VaultEntry::new(Category::Login, created);
+        let mut e = VaultEntry::new(
+            if note_only || lastpass_note {
+                Category::Note
+            } else {
+                Category::Login
+            },
+            created,
+        );
         e.id = new_id();
         e.title = title;
         e.favorite = g(map.fav) == "1" || g(map.fav).to_lowercase() == "true";
@@ -252,7 +317,7 @@ pub fn import(raw: &str) -> Imported {
         e.custom_fields = extra;
         e.username = username;
         e.password = Some(password);
-        e.url = url;
+        e.url = if lastpass_note { String::new() } else { url };
         e.totp_secret = Some(normalize_totp(&totp_value));
         e.password_updated_at = Some(pw_updated);
         e.created_at = created;
@@ -280,6 +345,23 @@ mod tests {
         assert_eq!(r.entries[0].title, "K Site");
         assert_eq!(r.entries[0].tags, vec!["Web".to_string()]);
         assert_eq!(r.entries[0].totp(), "JBSWY3DPEHPK3PXP");
+    }
+
+    #[test]
+    fn note_only_rows_and_sensitive_extra_columns_survive() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP,Recovery Code",
+            "Web,Only Note,,,,secret note,JBSWY3DPEHPK3PXP,REC-123",
+        ]);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].category, Category::Note);
+        assert_eq!(r.entries[0].notes, "secret note");
+        let recovery = r.entries[0]
+            .custom_fields
+            .iter()
+            .find(|f| f.label == "Recovery Code")
+            .expect("recovery field");
+        assert!(recovery.hidden);
     }
 
     #[test]
@@ -415,16 +497,14 @@ mod tests {
             "Group,Title,Username,Password,URL,Notes,TOTP Seed,TOTP Settings",
             "Web,K Site,kuser,kpass,https://k.example.com,note,JBSWY3DPEHPK3PXP,30;6",
         ]);
-        assert_eq!(r.entries[0].totp(), "JBSWY3DPEHPK3PXP");
+        assert!(r.entries[0].totp().contains("secret=JBSWY3DPEHPK3PXP"));
         // The seed is not duplicated as a plain custom field.
         assert!(!r.entries[0]
             .custom_fields
             .iter()
             .any(|f| f.value == "JBSWY3DPEHPK3PXP" && !f.hidden));
-        assert!(r.entries[0]
-            .custom_fields
-            .iter()
-            .any(|f| f.label == "TOTP Settings" && f.value == "30;6"));
+        assert!(r.entries[0].totp().contains("period=30"));
+        assert!(r.entries[0].totp().contains("digits=6"));
     }
 
     #[test]

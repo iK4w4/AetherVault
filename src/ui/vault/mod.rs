@@ -162,7 +162,9 @@ impl Vault {
             confirm: None,
             confirm_state: ConfirmState::default(),
             undo_edit: None,
-            rotated_key: None,
+            // An unacknowledged rotated key survives lock in the
+            // hold (see autolock) and is re-presented here.
+            rotated_key: crate::autolock::held_recovery_key().map(|k| (k, None)),
             focus_search: false,
             scroll_to_selected: false,
             show_detail_only: false,
@@ -225,6 +227,12 @@ impl Vault {
         }
         self.editor = None;
         self.undo_edit = None;
+        // Never drop the only copy of a rotated key on lock:
+        // park it in the hold; it re-presents on next unlock
+        // and only "I've saved it" clears it.
+        if let Some((key, _)) = &self.rotated_key {
+            crate::autolock::hold_recovery_key(key);
+        }
         self.rotated_key = None;
         crate::ui::wipe(&mut self.search);
     }
@@ -1042,18 +1050,23 @@ impl Vault {
             S::RecoveryRotated(key) => self.rotated_key = Some((key, None)),
             S::Import { entries, notice } => {
                 if !entries.is_empty() {
+                    // Snapshot first: if the save fails,
+                    // the in-memory merge is rolled back to what
+                    // is on disk. Leaving the merged entries in
+                    // memory made the retry dedupe against them,
+                    // report "already in your vault" and skip the
+                    // save entirely — success with nothing on
+                    // disk. Rolled back, the preview/restore form
+                    // still holds its items, so a retry re-merges
+                    // and really writes.
+                    let snapshot = self.payload.entries.clone();
                     entry_ops::import_merge(&mut self.payload.entries, entries, now_ms());
                     if !self.commit(svc, notices) {
-                        // Roll back to what is on disk; the
-                        // preview stays up for another try. (The
-                        // merge only added entries, so dropping
-                        // the ones it added restores the payload
-                        // only if ids were new — reload instead is
-                        // not available here, so keep the merged
-                        // entries in memory and let the retry
-                        // dedupe against them.)
-                        self.settings
-                            .import_failed("Those entries couldn't be saved. Try again.");
+                        self.payload.entries = snapshot;
+                        self.generation += 1;
+                        self.settings.import_failed(
+                            "Those entries couldn't be saved, so nothing was imported. Check the app's folder isn't read-only or full, then try again.",
+                        );
                         return None;
                     }
                 }
@@ -1065,14 +1078,14 @@ impl Vault {
                 self.commit(svc, notices);
                 notices.toast("Backup saved. Keep it somewhere safe.");
             }
-            S::ExportCsv => self.export_csv(notices),
+            S::ExportCsv => self.export_csv(svc, notices),
             S::Erased => return Some(VaultEvent::Erased),
             S::Notify(m) => notices.toast(m),
         }
         None
     }
 
-    fn export_csv(&self, notices: &mut Notices) {
+    fn export_csv(&self, svc: &Service, notices: &mut Notices) {
         use crate::platform::files;
         let name = format!(
             "aethervault-export-{}.csv",
@@ -1088,6 +1101,15 @@ impl Vault {
         ) else {
             return;
         };
+        // The native dialog blocked the UI while the auto-lock
+        // watchdog kept running: if the vault locked meanwhile,
+        // the authorising check is stale — write nothing.
+        if !svc.is_unlocked() {
+            notices.toast(
+                "Your vault locked while you were choosing a file, so the CSV wasn't saved. Unlock and export again.",
+            );
+            return;
+        }
         let csv = Zeroizing::new(crate::import::export::bitwarden_csv(&self.payload.entries));
         match files::write_atomic(&path, csv.as_bytes()) {
             Ok(()) => {
@@ -1317,6 +1339,9 @@ impl Vault {
                 match svc.copy_persistent(key) {
                     Ok(()) => {
                         *copied = Some(Instant::now());
+                        // Persistent copy replaces any clearable
+                        // one: dismiss its countdown pill.
+                        notices.clear_pill();
                         ctx.request_repaint_after(Duration::from_millis(1850));
                     }
                     Err(e) => notices.toast(e),
@@ -1327,6 +1352,7 @@ impl Vault {
             }
             if done {
                 self.rotated_key = None;
+                crate::autolock::clear_recovery_hold();
             }
         }
     }

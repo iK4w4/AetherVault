@@ -12,7 +12,12 @@ use crate::logic::ids::{new_id, now_ms};
 use crate::model::{Category, CustomField, VaultEntry};
 
 fn s(v: Option<&Value>) -> String {
-    v.and_then(Value::as_str).unwrap_or("").to_string()
+    match v {
+        Some(Value::String(text)) => text.clone(),
+        // Numeric PIN/CVV/expiry values are real data.
+        Some(Value::Number(_)) | Some(Value::Bool(_)) => crate::model::json::js_str(v),
+        _ => String::new(),
+    }
 }
 
 fn first_nonempty(vals: &[String]) -> String {
@@ -24,7 +29,7 @@ fn first_nonempty(vals: &[String]) -> String {
 
 pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(
             "That Proton Pass export is empty. Export it again and pick the new file.".into(),
@@ -38,15 +43,23 @@ pub fn import(raw: &str) -> Imported {
     if data.get("encrypted") == Some(&Value::Bool(true)) {
         return Err("That Proton Pass export is locked with PGP, which AetherVault can't open. In Proton Pass, export again without encryption (plain JSON) and import that file.".into());
     }
-    let mut items: Vec<Value> = data
+    let mut items: Vec<(Value, Option<String>)> = data
         .get("items")
         .and_then(Value::as_array)
-        .cloned()
+        .map(|list| list.iter().cloned().map(|item| (item, None)).collect())
         .unwrap_or_default();
     if let Some(vaults) = data.get("vaults").and_then(Value::as_object) {
         for v in vaults.values() {
+            let vault_name = {
+                let name = s(v.get("name"));
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name)
+                }
+            };
             if let Some(list) = v.get("items").and_then(Value::as_array) {
-                items.extend(list.iter().cloned());
+                items.extend(list.iter().cloned().map(|item| (item, vault_name.clone())));
             }
         }
     }
@@ -57,7 +70,7 @@ pub fn import(raw: &str) -> Imported {
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
     let empty = Value::Object(Default::default());
-    for item in &items {
+    for (item, vault_name) in &items {
         if !item.is_object() {
             skipped.push("Skipped one item that couldn't be read.".to_string());
             continue;
@@ -121,6 +134,62 @@ pub fn import(raw: &str) -> Imported {
         e.notes = note.clone();
         e.created_at = created;
         e.updated_at = updated;
+        if let Some(name) = vault_name {
+            e.tags = vec![name.clone()];
+        }
+        // Unknown scalar content fields are preserved; passkeys
+        // cannot come over and are reported, never dropped.
+        if let Some(content) = c.as_object() {
+            let known = [
+                "itemUsername",
+                "username",
+                "itemEmail",
+                "email",
+                "password",
+                "urls",
+                "totpUri",
+                "note",
+                "cardholderName",
+                "number",
+                "expirationDate",
+                "verificationNumber",
+                "pin",
+                "fullName",
+                "phoneNumber",
+                "streetAddress",
+                "city",
+                "stateOrProvince",
+                "zipOrPostalCode",
+                "countryOrRegion",
+                "passportNumber",
+                "socialSecurityNumber",
+                "licenseNumber",
+                "birthdate",
+                "company",
+            ];
+            for (key, value) in content {
+                if key == "passkeys" {
+                    if value.as_array().is_some_and(|list| !list.is_empty()) {
+                        skipped.push(format!("\"{title}\" — its passkey could not be imported."));
+                    }
+                    continue;
+                }
+                if known.contains(&key.as_str()) {
+                    continue;
+                }
+                let text = s(Some(value));
+                if !text.is_empty() {
+                    let lower = key.to_lowercase();
+                    let hidden = [
+                        "password", "secret", "token", "key", "pin", "ssn", "passport", "license",
+                        "seed", "recovery",
+                    ]
+                    .iter()
+                    .any(|n| lower.contains(n));
+                    extra.push(field(key.clone(), text, hidden));
+                }
+            }
+        }
         match d.get("type").and_then(Value::as_str) {
             Some("login") => {
                 let urls: Vec<String> = c
@@ -165,7 +234,12 @@ pub fn import(raw: &str) -> Imported {
             }
             Some("note") => {
                 e.category = Category::Note;
-                e.notes = first_nonempty(&[s(c.get("note")), note]);
+                let content_note = s(c.get("note"));
+                e.notes = if !content_note.is_empty() && !note.is_empty() && content_note != note {
+                    format!("{content_note}\n\n{note}")
+                } else {
+                    first_nonempty(&[content_note, note])
+                };
                 extra.extend(hidden_totp);
                 e.custom_fields = extra;
             }
@@ -197,7 +271,7 @@ pub fn import(raw: &str) -> Imported {
                 }
                 let chosen = first_nonempty(&[passport, ssn, license.clone()]);
                 if !license.is_empty() && license != chosen {
-                    fields.push(field("License Number", license, false));
+                    fields.push(field("License Number", license, true));
                 }
                 e.custom_fields = fields;
                 e.full_name = s(c.get("fullName"));
@@ -253,6 +327,24 @@ mod tests {
             .iter()
             .any(|f| f.value == "https://p2.example.com"));
         assert_eq!(r.skipped.len(), 1);
+    }
+
+    #[test]
+    fn unknown_fields_kept_and_passkey_reported() {
+        let data = json!({"items": [{"data": {"type": "identity",
+            "metadata": {"name": "Person", "note": ""},
+            "content": {"fullName": "Ada", "gender": "F", "organization": "Example",
+                        "passkeys": [{"id": "abc"}]}}}]});
+        let r = import(&data.to_string()).unwrap();
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "gender" && f.value == "F"));
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "organization" && f.value == "Example"));
+        assert!(r.skipped.iter().any(|s| s.contains("passkey")));
     }
 
     #[test]

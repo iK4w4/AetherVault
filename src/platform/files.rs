@@ -58,6 +58,90 @@ fn decode_text(bytes: Vec<u8>) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| err())
 }
 
+/// The pid embedded in a `write_atomic` temp name
+/// (`.<name>.tmp-<pid>-<counter>`), if `name` has that shape.
+fn stale_temp_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix('.')?;
+    let (base, suffix) = rest.rsplit_once(".tmp-")?;
+    if base.is_empty() {
+        return None;
+    }
+    let (pid, counter) = suffix.split_once('-')?;
+    if counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// Remove stranded `write_atomic` temps in `dir`: a crash
+/// between temp create and rename leaves the temp behind
+/// indefinitely, and for a CSV export or recovery sheet that
+/// temp is full plaintext secrets. Only this app's exact temp
+/// shape is touched, never a temp owned by this process, never
+/// a fresh temp (another portable copy may be writing it right
+/// now), and only regular files. `only_base` restricts the
+/// sweep to one destination's temps. Returns how many were
+/// removed.
+fn sweep_stale_temps(dir: &Path, only_base: Option<&str>) -> usize {
+    sweep_stale_temps_at(dir, only_base, std::time::SystemTime::now())
+}
+
+fn sweep_stale_temps_at(dir: &Path, only_base: Option<&str>, now: std::time::SystemTime) -> usize {
+    let own = std::process::id();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in read.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(pid) = stale_temp_pid(&name) else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        if let Some(base) = only_base {
+            if !name.starts_with(&format!(".{base}.tmp-")) {
+                continue;
+            }
+        }
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path).ok();
+        let is_file = metadata
+            .as_ref()
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        let old_enough = metadata
+            .and_then(|m| m.modified().ok())
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= std::time::Duration::from_secs(60));
+        if is_file && old_enough && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Startup sweep, called once the single-instance guard
+/// is held for this folder: the
+/// app folder plus the usual export destinations (Downloads,
+/// Desktop, Documents). A temp stranded in some other folder is
+/// swept by the next `write_atomic` to that same destination.
+/// Returns how many were removed.
+pub fn sweep_stale_temps_on_startup(app_dir: &Path) -> usize {
+    let mut removed = sweep_stale_temps(app_dir, None);
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    if let Some(home) = home {
+        for sub in ["Downloads", "Desktop", "Documents"] {
+            removed += sweep_stale_temps(&home.join(sub), None);
+        }
+    }
+    removed
+}
+
 /// Write `bytes` to `path` atomically: a temp file in the same
 /// directory, flushed and fsynced, then renamed over the
 /// destination, so a crash or power cut mid-write leaves either
@@ -75,6 +159,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
+    // A crashed earlier write to this same destination may have
+    // stranded its temp here (plaintext, for an export): sweep
+    // old temps before writing again.
+    sweep_stale_temps(&dir, Some(&file_name.to_string_lossy()));
 
     // Unique temp name beside the destination (same filesystem,
     // so the rename is atomic); create_new so two writers can
@@ -115,7 +203,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         temp.write_all(bytes)?;
         temp.sync_all()?;
         drop(temp);
-        std::fs::rename(&temp_path, path)?;
+        // Antivirus and indexers can hold the temp or destination
+        // briefly on Windows; retry like the vault writer does.
+        let mut rename_result = std::fs::rename(&temp_path, path);
+        for _ in 0..10 {
+            if rename_result.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            rename_result = std::fs::rename(&temp_path, path);
+        }
+        rename_result?;
         // Make the rename itself durable (Unix; Windows rename
         // has no directory-fsync equivalent to call here).
         #[cfg(unix)]
@@ -150,9 +248,9 @@ pub fn save(title: &str, filter: &Filter, default_name: &str) -> Option<PathBuf>
 fn dialog(title: &str, filter: &Filter, save_name: Option<&str>) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-        OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        OFN_NOCHANGEDIR, OFN_NOREADONLYRETURN, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
     let pattern = filter
         .extensions
@@ -181,7 +279,9 @@ fn dialog(title: &str, filter: &Filter, save_name: Option<&str>) -> Option<PathB
     // refers to a buffer that lives until after the call returns.
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = unsafe { GetForegroundWindow() };
+    // No owner: the foreground window may belong to another app,
+    // which would make the dialog modal to the wrong program.
+    ofn.hwndOwner = std::ptr::null_mut();
     ofn.lpstrFilter = filter_buf.as_ptr();
     ofn.lpstrFile = file_buf.as_mut_ptr();
     ofn.nMaxFile = file_buf.len() as u32;
@@ -189,7 +289,11 @@ fn dialog(title: &str, filter: &Filter, save_name: Option<&str>) -> Option<PathB
     ofn.lpstrDefExt = def_ext.as_ptr();
     // DONTADDTORECENT: vault/backup/export paths must not land
     // in Windows Recent Items / Jump Lists.
-    ofn.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_DONTADDTORECENT;
+    ofn.Flags = OFN_EXPLORER
+        | OFN_NOCHANGEDIR
+        | OFN_PATHMUSTEXIST
+        | OFN_DONTADDTORECENT
+        | OFN_NOREADONLYRETURN;
     let ok = if save_name.is_some() {
         ofn.Flags |= OFN_OVERWRITEPROMPT;
         unsafe { GetSaveFileNameW(&mut ofn) }
@@ -204,7 +308,10 @@ fn dialog(title: &str, filter: &Filter, save_name: Option<&str>) -> Option<PathB
         .iter()
         .position(|c| *c == 0)
         .unwrap_or(file_buf.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])))
+    use std::os::windows::ffi::OsStringExt;
+    Some(PathBuf::from(std::ffi::OsString::from_wide(
+        &file_buf[..len],
+    )))
 }
 
 /// Development fallback on other systems: the desktop's own picker
@@ -265,6 +372,42 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_export_temps_are_swept_others_kept() {
+        // A crashed export strands `.name.tmp-<pid>-<n>`
+        // plaintext beside the destination. A fresh foreign temp
+        // may belong to another portable copy writing right now,
+        // so only old temps are swept.
+        let dir = temp_dir("sweep");
+        let stale = dir.join(".aethervault-export-2026-01-01.csv.tmp-999999-0");
+        std::fs::write(&stale, b"plaintext secrets").unwrap();
+        let own = dir.join(format!(
+            ".aethervault-export-2026-01-01.csv.tmp-{}-0",
+            std::process::id()
+        ));
+        std::fs::write(&own, b"in flight").unwrap();
+        let keep = dir.join("aethervault-export-2026-01-01.csv");
+        std::fs::write(&keep, b"the real export").unwrap();
+        let lookalike = dir.join(".notes.tmp-abc-1");
+        std::fs::write(&lookalike, b"not ours").unwrap();
+        assert_eq!(sweep_stale_temps(&dir, None), 0);
+        assert!(stale.exists());
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(61);
+        assert_eq!(sweep_stale_temps_at(&dir, None, later), 1);
+        assert!(!stale.exists());
+        assert!(own.exists() && keep.exists() && lookalike.exists());
+        // write_atomic to the same destination sweeps its own
+        // stranded temp first, even in an arbitrary folder.
+        let dest = dir.join("recovery.txt");
+        let stranded = dir.join(".recovery.txt.tmp-999999-3");
+        std::fs::write(&stranded, b"recovery key").unwrap();
+        write_atomic(&dest, b"new").unwrap();
+        // Fresh: another copy could own it, so it stays for now.
+        assert!(stranded.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
