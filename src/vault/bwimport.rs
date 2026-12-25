@@ -42,16 +42,16 @@ fn parse_enc_string(s: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
             "Unsupported encrypted export type {ty} (expected 2)."
         )));
     }
-    let mut parts = rest.split('|');
-    let iv = STANDARD
-        .decode(parts.next().ok_or_else(bad)?)
-        .map_err(|_| bad())?;
-    let ct = STANDARD
-        .decode(parts.next().ok_or_else(bad)?)
-        .map_err(|_| bad())?;
-    let mac = STANDARD
-        .decode(parts.next().ok_or_else(bad)?)
-        .map_err(|_| bad())?;
+    // Exactly iv|ct|mac: a fourth part used to be ignored, so a
+    // malformed or smuggled-suffix EncString decrypted as if it
+    // were well-formed.
+    let parts: Vec<&str> = rest.split('|').collect();
+    if parts.len() != 3 {
+        return Err(bad());
+    }
+    let iv = STANDARD.decode(parts[0]).map_err(|_| bad())?;
+    let ct = STANDARD.decode(parts[1]).map_err(|_| bad())?;
+    let mac = STANDARD.decode(parts[2]).map_err(|_| bad())?;
     if iv.len() != 16 || mac.len() != 32 || ct.is_empty() || ct.len() % 16 != 0 {
         return Err(bad());
     }
@@ -179,13 +179,40 @@ fn decrypt_bitwarden_inner(
     // Validate the EncString shape BEFORE deriving: malformed
     // data must not burn a full KDF on every attempt.
     let parsed_data = parse_enc_string(data).map_err(BwFailure::Structural)?;
-    let kdf_type = v.get("kdfType").and_then(|k| k.as_u64()).unwrap_or(0);
+    // A KDF field present in the wrong shape (a string "1", a
+    // float, a bool) is structural damage, not a missing field:
+    // defaulting it silently derived with the wrong KDF or
+    // parameters, the MAC then failed, and a malformed file
+    // counted as a wrong-password attempt against the throttle.
+    // JSON null is Bitwarden's own "not applicable" (kdfMemory
+    // on a PBKDF2 export) and still means missing.
+    let kdf_field = |name: &str| -> std::result::Result<Option<u64>, BwFailure> {
+        match v.get(name) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+                BwFailure::Structural(VaultError::Validation(format!(
+                    "Export field {name} is not a number — the file is malformed."
+                )))
+            }),
+        }
+    };
+    let kdf_type = kdf_field("kdfType")?.unwrap_or(0);
     // KDF parameters are bounds-checked as u64 BEFORE any
     // `as u32` conversion: a value like 2^32 + 5 used to
     // truncate to 5 and sail past the bounds checks below
     // (and a hostile 2^32 + 64 MiB memory request became a
     // plausible-looking 64 MiB).
-    let raw_param = |name: &str| v.get(name).and_then(|k| k.as_u64());
+    // Every KDF parameter is shape-checked up front, whichever
+    // KDF runs: a string kdfMemory on a PBKDF2 export is the
+    // same malformed file as on an Argon2 one.
+    let kdf_iterations = kdf_field("kdfIterations")?;
+    let kdf_memory = kdf_field("kdfMemory")?;
+    let kdf_parallelism = kdf_field("kdfParallelism")?;
+    let raw_param = |name: &str| match name {
+        "kdfIterations" => kdf_iterations,
+        "kdfMemory" => kdf_memory,
+        _ => kdf_parallelism,
+    };
     let checked_u32 =
         |name: &str, value: u64, range: std::ops::RangeInclusive<u64>| -> Result<u32> {
             if !range.contains(&value) {
@@ -519,5 +546,59 @@ mod tests {
             "{err}"
         );
         assert!(!matches!(err, VaultError::CorruptVault(_)), "{err}");
+    }
+
+    #[test]
+    fn string_kdf_fields_are_structural_not_wrong_password() {
+        // "1" as a string used to default to PBKDF2, derive the
+        // wrong key, and count a malformed file as a
+        // wrong-password attempt.
+        for (field, value) in [
+            ("kdfType", serde_json::json!("1")),
+            ("kdfIterations", serde_json::json!("100000")),
+            ("kdfMemory", serde_json::json!("64")),
+            ("kdfParallelism", serde_json::json!(4.5)),
+            ("kdfType", serde_json::json!(true)),
+        ] {
+            let export = make_export("export-pw", "{}", 100_000);
+            let mut v: serde_json::Value = serde_json::from_str(&export).unwrap();
+            v[field] = value;
+            assert!(
+                matches!(
+                    decrypt_bitwarden_export_classified(&v.to_string(), "export-pw"),
+                    Err(BwFailure::Structural(_))
+                ),
+                "{field}"
+            );
+        }
+        // Null is Bitwarden's "not applicable" and still imports.
+        let export = make_export("export-pw", "{\"items\":[]}", 100_000);
+        let mut v: serde_json::Value = serde_json::from_str(&export).unwrap();
+        v["kdfMemory"] = serde_json::Value::Null;
+        v["kdfParallelism"] = serde_json::Value::Null;
+        assert_eq!(
+            decrypt_bitwarden_export(&v.to_string(), "export-pw").unwrap(),
+            "{\"items\":[]}"
+        );
+    }
+
+    #[test]
+    fn enc_string_must_have_exactly_three_parts() {
+        let export = make_export("export-pw", "{}", 100_000);
+        let mut v: serde_json::Value = serde_json::from_str(&export).unwrap();
+        let data = v["data"].as_str().unwrap().to_string();
+        for bad_data in [
+            format!("{data}|extra"),
+            data.rsplit_once('|').unwrap().0.to_string(),
+        ] {
+            v["data"] = serde_json::json!(bad_data);
+            assert!(
+                matches!(
+                    decrypt_bitwarden_export_classified(&v.to_string(), "export-pw"),
+                    Err(BwFailure::Structural(_))
+                ),
+                "{bad_data}"
+            );
+        }
     }
 }

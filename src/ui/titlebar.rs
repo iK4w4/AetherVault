@@ -33,7 +33,8 @@ pub fn show(ui: &mut Ui, th: &Theme) -> bool {
     let ctx = ui.ctx().clone();
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
-    let drag = ui.interact(bar, Id::unique("titlebar-drag"), Sense::click_and_drag());
+    // Drag surface only: not a tab stop (the caption buttons are).
+    let drag = ui.interact(bar, Id::unique("titlebar-drag"), Sense::CLICK | Sense::DRAG);
     if drag.double_clicked() {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     } else if drag.drag_started() {
@@ -63,18 +64,20 @@ pub fn show(ui: &mut Ui, th: &Theme) -> bool {
     // paint there (XS clear of them).
     let text_limit = bar.right() - 3.0 * CAPTION_W - space::XS;
     let name_x = mark.right() + space::XS;
-    let name = super::widgets::galley(ui, "AetherVault", sans(13.0, Weight::Bold), th.text);
-    let nw = name.size().x;
-    ui.painter()
-        .with_clip_rect(Rect::from_min_max(
+    let nw = super::widgets::galley(ui, "AetherVault", sans(13.0, Weight::Bold), th.text)
+        .size()
+        .x;
+    // Elides with "…" on a narrow window instead of a hard clip.
+    super::widgets::text_in(
+        ui,
+        Rect::from_min_max(
             Pos2::new(name_x, bar.top()),
             Pos2::new(text_limit, bar.bottom()),
-        ))
-        .galley(
-            Pos2::new(name_x, bar.center().y - name.size().y / 2.0),
-            name,
-            th.text,
-        );
+        ),
+        "AetherVault",
+        sans(13.0, Weight::Bold),
+        th.text,
+    );
     let mut job = egui::text::LayoutJob::default();
     job.append(
         "ON THIS COMPUTER",
@@ -213,8 +216,9 @@ pub fn resize_edges(ui: &mut Ui) {
         ),
     ];
     for (i, (zone, dir, cursor)) in zones.into_iter().enumerate() {
+        // Resize handles are pointer-only: never tab stops.
         let resp = ui
-            .interact(zone, Id::unique(("resize", i)), Sense::drag())
+            .interact(zone, Id::unique(("resize", i)), Sense::DRAG)
             .on_hover_cursor(cursor);
         if resp.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));

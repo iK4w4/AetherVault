@@ -1,7 +1,9 @@
 //! The neumorphic dropdown (`NeuSelect`): an inset field showing the
 //! choice, a raised list with a check on the selected option.
 //! Closes on selection, outside click or Escape; opens upward when
-//! there is no room below.
+//! there is no room below. One tab stop: the field when closed,
+//! the list when open — arrows/Home/End move the highlight,
+//! Enter/Space chooses it, Escape closes back to the field.
 
 use eframe::egui::{self, Area, CursorIcon, Id, Key, Order, Pos2, Rect, Sense, Ui, Vec2};
 
@@ -44,6 +46,7 @@ pub fn any_open(ctx: &egui::Context) -> bool {
 pub fn close_all(ctx: &egui::Context) {
     if let Some(id) = ctx.data(|d| d.get_temp::<Id>(any_open_id())) {
         ctx.data_mut(|d| d.remove::<bool>(id.with("open")));
+        ctx.data_mut(|d| d.remove::<usize>(id.with("highlight")));
         ctx.data_mut(|d| d.remove::<Id>(any_open_id()));
     }
     ctx.data_mut(|d| d.remove::<(Rect, Rect)>(rects_id()));
@@ -52,18 +55,69 @@ pub fn close_all(ctx: &egui::Context) {
 /// Returns the newly chosen index, if any.
 pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize) -> Option<usize> {
     let width = ui.available_width().max(0.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, SELECT_H), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, SELECT_H), Sense::hover());
+    // The field's own id, so focus can return to it when the
+    // list closes (an auto id would not survive the round trip).
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     let open_id = id.with("open");
-    let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    let highlight_id = id.with("highlight");
+    let was_open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    let mut open = was_open;
+    let mut highlight = ui
+        .data(|d| d.get_temp::<usize>(highlight_id))
+        .unwrap_or(selected)
+        .min(options.len().saturating_sub(1));
     if resp.clicked() {
         if !open {
             // Only one dropdown at a time, keyboard included:
             // opening this one closes whichever was open.
             close_all(ui.ctx());
+            highlight = selected.min(options.len().saturating_sub(1));
         }
         open = !open;
     }
+    // Keyboard: arrows open a closed field; while open they move
+    // the highlight, Enter/Space chooses, Escape closes. Only
+    // when this select holds focus, so the keys are never stolen
+    // from another control.
+    let focused = ui.ctx().memory(|m| m.focused());
+    let mut chosen = None;
+    let mut close_to_field = false;
+    if !open && focused == Some(id) {
+        let (dx, dy, home, end) = super::group_keys(ui);
+        if dx != 0 || dy != 0 || home || end {
+            close_all(ui.ctx());
+            open = true;
+            highlight = selected.min(options.len().saturating_sub(1));
+        }
+    } else if open && (focused == Some(id) || focused == Some(id.with("listbox"))) {
+        let (dx, dy, home, end) = super::group_keys(ui);
+        let delta = dx + dy;
+        if delta != 0 || home || end {
+            highlight = super::group_next(highlight, options.len(), delta, home, end);
+        }
+        if ui.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                || i.consume_key(egui::Modifiers::NONE, Key::Space)
+        }) && focused == Some(id.with("listbox"))
+        {
+            // Only from the list: Enter on the field itself is
+            // egui's click, which toggles the list closed above.
+            chosen = options.get(highlight).map(|_| highlight);
+            open = false;
+            close_to_field = true;
+        }
+    }
+    if open && !was_open {
+        // The list takes the single tab stop while it is open.
+        ui.ctx().memory_mut(|m| m.request_focus(id.with("listbox")));
+    }
+    if close_to_field {
+        ui.ctx().memory_mut(|m| m.request_focus(id));
+    }
+    ui.data_mut(|d| d.insert_temp(highlight_id, highlight));
     neu::surface(ui.painter(), th, rect, RADIUS_CTRL, Depth::Inset, th.bg);
     if open || resp.has_focus() {
         ui.painter().rect_stroke(
@@ -75,7 +129,7 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
     }
     let label = options.get(selected).copied().unwrap_or("Select…");
     super::name_widget(&resp, egui::Role::ComboBox, true, label);
-    super::text_in(
+    let label_elided = super::text_in(
         ui,
         Rect::from_min_max(
             rect.min + Vec2::new(FIELD_PAD_X, 0.0),
@@ -85,6 +139,9 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
         sans(14.0, Weight::Regular),
         th.text,
     );
+    if label_elided {
+        super::tooltip::show(ui, th, &resp, label, false);
+    }
     // Chevron mirrors the field's leading icon column: glyph
     // inset FIELD_PAD_X from the right edge, XS gap to the text.
     let chevron = Rect::from_center_size(
@@ -107,7 +164,6 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
         th.bg,
     );
 
-    let mut chosen = None;
     if open {
         let row_h = MENU_ROW_H;
         let list_pad = space::XS;
@@ -137,6 +193,9 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
                 let (list, _) = ui.allocate_exact_size(Vec2::new(width, list_h), Sense::hover());
+                let list_resp =
+                    ui.interact(list, id.with("listbox"), Sense::focusable_noninteractive());
+                super::name_widget(&list_resp, egui::Role::ListBox, true, label);
                 neu::surface(ui.painter(), th, list, RADIUS_CTRL, Depth::Raised, th.bg);
                 for (i, opt) in options.iter().enumerate() {
                     let r = Rect::from_min_size(
@@ -146,19 +205,22 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
                         ),
                         Vec2::new(width - 2.0 * list_pad, row_h),
                     );
+                    // Options take mouse clicks but are not tab
+                    // stops: the listbox holds the one stop.
                     let row = ui
-                        .interact(r, id.with(("opt", i)), Sense::click())
+                        .interact(r, id.with(("opt", i)), Sense::CLICK)
                         .on_hover_cursor(CursorIcon::PointingHand);
                     let is_sel = i == selected;
-                    if is_sel || row.hovered() {
+                    let is_highlight = i == highlight;
+                    if is_highlight || row.hovered() {
                         ui.painter().rect_filled(r, RADIUS_S, th.accent_soft);
                     }
                     let (font, color) = if is_sel {
-                        (sans(14.0, Weight::SemiBold), th.accent)
+                        (sans(14.0, Weight::SemiBold), th.accent_on_soft)
                     } else {
                         (sans(14.0, Weight::Regular), th.text)
                     };
-                    super::text_in(
+                    let opt_elided = super::text_in(
                         ui,
                         Rect::from_min_max(
                             r.min + Vec2::new(space::S, 0.0),
@@ -168,6 +230,9 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
                         font,
                         color,
                     );
+                    if opt_elided {
+                        super::tooltip::show(ui, th, &row, opt, false);
+                    }
                     if is_sel {
                         icons::paint(
                             ui.painter(),
@@ -179,12 +244,12 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
                                 Vec2::splat(ICON_BTN_GLYPH),
                             ),
                             Icon::Check,
-                            th.accent,
+                            th.accent_on_soft,
                             false,
                             th.bg,
                         );
                     }
-                    if row.has_focus() {
+                    if is_highlight && list_resp.has_focus() {
                         super::focus_ring(ui, th, r, RADIUS_S);
                     }
                     super::name_toggle(&row, egui::Role::ListBoxOption, true, is_sel, opt);
@@ -200,12 +265,15 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
                 .rect
                 .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default()))
             && !rect.contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default()));
-        if chosen.is_some()
-            || clicked_outside
-            || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-        {
+        let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        if chosen.is_some() || clicked_outside || escape {
             // Escape is consumed here: it closes the list only.
             open = false;
+            if chosen.is_some() || escape {
+                // Focus returns to the field; an outside click
+                // keeps focus wherever the user put it.
+                ui.ctx().memory_mut(|m| m.request_focus(id));
+            }
         }
     }
     ui.data_mut(|d| d.insert_temp(open_id, open));

@@ -39,18 +39,18 @@ pub fn switch_row(
             Sense::hover()
         },
     );
-    let mut painter = ui.painter().clone();
-    if !enabled {
-        painter.multiply_opacity(0.5);
-    }
+    // Disabled is explicit colours, never an opacity wash.
+    let painter = ui.painter().clone();
+    let label_color = if enabled { th.text } else { th.disabled };
+    let desc_color = if enabled { th.muted } else { th.disabled };
     neu::surface(&painter, th, rect, RADIUS_CTRL, Depth::InsetSm, th.bg);
     let text_h = label_g.size().y + desc_g.as_ref().map_or(0.0, |g| g.size().y + space::XXS);
     let mut y = rect.center().y - text_h / 2.0;
     let lh = label_g.size().y;
-    painter.galley(Pos2::new(rect.left() + PANE_PAD_X, y), label_g, th.text);
+    painter.galley(Pos2::new(rect.left() + PANE_PAD_X, y), label_g, label_color);
     y += lh + space::XXS;
     if let Some(g) = desc_g {
-        painter.galley(Pos2::new(rect.left() + PANE_PAD_X, y), g, th.muted);
+        painter.galley(Pos2::new(rect.left() + PANE_PAD_X, y), g, desc_color);
     }
     let groove = Rect::from_center_size(
         Pos2::new(rect.right() - PANE_PAD_X - groove_w / 2.0, rect.center().y),
@@ -61,7 +61,11 @@ pub fn switch_row(
     let t = ui
         .ctx()
         .animate_bool_responsive(resp.id.with("switch"), *on);
-    let groove_fill = th.bg.lerp_to_gamma(over(th.accent_soft, th.bg), t);
+    let groove_fill = if enabled {
+        th.bg.lerp_to_gamma(over(th.accent_soft, th.bg), t)
+    } else {
+        th.bg
+    };
     neu::surface(
         &painter,
         th,
@@ -75,7 +79,7 @@ pub fn switch_row(
         t,
     );
     let knob = Rect::from_center_size(Pos2::new(knob_x, groove.center().y), Vec2::splat(20.0));
-    if t > 0.5 {
+    if enabled && t > 0.5 {
         neu::primary(&painter, th, knob, 10.0, th.accent, false);
         painter.circle_filled(knob.center(), 3.0, egui::Color32::from_white_alpha(242));
     } else {

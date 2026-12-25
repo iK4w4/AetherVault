@@ -29,6 +29,40 @@ pub struct AuditState {
     tab: usize,
     filter: Option<IssueKind>,
     merging: Option<(DuplicateGroup, String)>,
+    /// Roving tab stop in the health-card grid (last focused card).
+    health_focus: Option<IssueKind>,
+}
+
+/// Where an arrow/Home/End press lands in the 3x3 health grid,
+/// skipping zero-count (disabled) cards. Movement clamps at the
+/// grid edges instead of wrapping into the next row; when every
+/// card in that direction is disabled, focus stays.
+fn health_next(
+    current: usize,
+    dx: i32,
+    dy: i32,
+    home: bool,
+    end: bool,
+    enabled: &[bool; 9],
+) -> usize {
+    if home {
+        return enabled.iter().position(|e| *e).unwrap_or(current);
+    }
+    if end {
+        return enabled.iter().rposition(|e| *e).unwrap_or(current);
+    }
+    let (mut col, mut row) = ((current % 3) as i32, (current / 3) as i32);
+    loop {
+        col += dx;
+        row += dy;
+        if !(0..3).contains(&col) || !(0..3).contains(&row) {
+            return current;
+        }
+        let idx = (row * 3 + col) as usize;
+        if enabled[idx] {
+            return idx;
+        }
+    }
 }
 
 impl AuditState {
@@ -97,15 +131,20 @@ pub fn show(
         return None;
     };
     let mut action = None;
-    // The whole page scrolls: at short logical heights (min
-    // window at 150% zoom) header + tabs + list are taller than
-    // the body, and without this the list painted off-screen.
-    let page_h = ui.available_height();
+    // One scroll for the whole page: header, tabs and list.
+    // (There used to be a page scroll wrapped around a list
+    // scroll; the wheel landed on whichever the pointer was
+    // over and the header scrolled away from its own list.)
+    // show_viewport still virtualises the rows: off-screen
+    // findings are spaced, not painted.
     ScrollArea::vertical()
         .id_salt("audit-page")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let page_top = ui.cursor().min.y;
+        .show_viewport(ui, |ui, viewport| {
+            // egui's viewport is content-relative (min = scroll
+            // offset); rows compare against the absolute cursor,
+            // so translate it into screen space.
+            let viewport = viewport.translate(ui.cursor().min.to_vec2());
             ui.add_space(space::XXS);
             card_frame(ui, th, |ui| header(ui, th, st, report));
             ui.add_space(space::L);
@@ -134,171 +173,199 @@ pub fn show(
                 st.tab = i;
             }
             ui.add_space(space::M);
-            // Remaining visible height, measured from the page
-            // height: available_rect_before_wrap inside the
-            // scroll area overstates it by the header/tabs, so
-            // the card always ran past the bottom edge and the
-            // page scrolled for nothing.
-            let used = ui.cursor().min.y - page_top;
-            let rest_h = (page_h - used).max(0.0);
-            let rest =
-                egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), rest_h));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
-                card_frame(ui, th, |ui| {
-                    ui.set_min_height((rest.height() - 2.0 * CARD_PAD).max(220.0));
-                    // show_viewport: rows outside the visible
-                    // window are spaced, not painted, so a vault
-                    // with thousands of findings stays smooth.
-                    ScrollArea::vertical()
-                        .id_salt(("audit-list", st.tab))
-                        .auto_shrink([false, false])
-                        .max_height((rest.height() - 2.0 * CARD_PAD).max(220.0))
-                        .show_viewport(ui, |ui, viewport| {
-                            // egui's viewport is content-relative
-                            // (min = scroll offset); rows compare
-                            // against the absolute cursor, so
-                            // translate it into screen space or
-                            // visible rows read as off-screen.
-                            let viewport = viewport.translate(ui.cursor().min.to_vec2());
-                            match st.tab {
-                                0 => findings(ui, th, st, report, &mut action, viewport),
-                                1 => duplicates(ui, th, st, report, viewport),
-                                _ => muted(ui, th, report, &mut action, viewport),
-                            }
-                        });
-                });
+            card_frame(ui, th, |ui| match st.tab {
+                0 => findings(ui, th, st, report, &mut action, viewport),
+                1 => duplicates(ui, th, st, report, viewport),
+                _ => muted(ui, th, report, &mut action, viewport),
             });
+            ui.add_space(space::L);
         });
 
     if let Some((group, primary)) = st.merging.as_mut() {
         let mut close = false;
-        let (_, esc) = dialogs::modal(ctx, th, Id::unique("merge-dialog"), 520.0, |ui| {
-            dialogs::title_row(
-                ui,
-                th,
-                Icon::GitMerge,
-                &format!("Merge {}", group.label),
-                false,
-            );
-            crate::ui::widgets::para(ui, "Pick the entry to keep. Tags, notes, extra fields, and any 2FA setup key will be combined into it, and the duplicates will move to Trash.", 12.0, th.muted);
-            ui.add_space(space::M);
-            for m in &group.members {
-                let selected = *primary == m.id;
-                let (r, resp) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 2.0 * TEXT_ROW_H + space::S),
-                    Sense::click(),
-                );
-                neu::surface(
-                    ui.painter(),
-                    th,
-                    r,
-                    RADIUS_CTRL,
-                    if selected {
-                        Depth::InsetSm
-                    } else {
-                        Depth::RaisedXs
-                    },
-                    th.bg,
-                );
-                let dot = Pos2::new(r.left() + space::L, r.center().y);
-                ui.painter().circle_stroke(
-                    dot,
-                    8.0,
-                    egui::Stroke::new(2.0, if selected { th.accent } else { th.subtle }),
-                );
-                if selected {
-                    ui.painter().circle_filled(dot, 4.0, th.accent);
-                }
-                crate::ui::widgets::text_in(
-                    ui,
-                    Rect::from_min_max(
-                        Pos2::new(
-                            r.left() + space::L + crate::ui::layout::ICON_COL,
-                            r.top() + space::XS,
-                        ),
-                        Pos2::new(r.right() - space::S, r.top() + space::XS + TEXT_ROW_H),
-                    ),
-                    &m.title,
-                    sans(13.0, Weight::SemiBold),
-                    th.text,
-                );
-                let mut meta = format!(
-                    "{} · Updated {}",
-                    if m.username.is_empty() {
-                        "No username"
-                    } else {
-                        &m.username
-                    },
-                    crate::platform::time::short_date(m.updated_at)
-                );
-                if m.has_totp {
-                    meta.push_str(" · Has 2FA");
-                }
-                meta.push_str(
-                    &m.password_length
-                        .map_or(" · No password".to_string(), |n| format!(" · {n} chars")),
-                );
-                crate::ui::widgets::text_in(
-                    ui,
-                    Rect::from_min_max(
-                        Pos2::new(
-                            r.left() + space::L + crate::ui::layout::ICON_COL,
-                            r.top() + space::XS + TEXT_ROW_H,
-                        ),
-                        Pos2::new(r.right() - space::S, r.bottom() - space::XS),
-                    ),
-                    &meta,
-                    sans(11.0, Weight::Regular),
-                    th.muted,
-                );
-                if resp.has_focus() {
-                    crate::ui::widgets::focus_ring(ui, th, r, RADIUS_CTRL);
-                }
-                crate::ui::widgets::name_toggle(
-                    &resp,
-                    egui::Role::RadioButton,
-                    true,
-                    selected,
-                    &m.title,
-                );
-                if resp.clicked() {
-                    *primary = m.id.clone();
-                }
-                ui.add_space(space::XS);
-            }
-            ui.add_space(space::XS);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if Button::new("Merge Entries")
-                        .icon(Icon::GitMerge)
-                        .primary()
-                        .size(BTN_H, space::L, RADIUS_CTRL)
-                        .enabled(!primary.is_empty())
-                        .show(ui, th)
-                        .clicked()
-                    {
-                        action = Some(AuditAction::Merge {
-                            primary: primary.clone(),
-                            secondaries: group
-                                .members
-                                .iter()
-                                .filter(|m| m.id != *primary)
-                                .map(|m| m.id.clone())
-                                .collect(),
-                        });
-                        close = true;
-                    }
-                    ui.add_space(space::XS);
-                    if Button::new("Cancel")
-                        .size(BTN_H, space::L, RADIUS_CTRL)
-                        .show(ui, th)
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                });
-            });
+        // Radio group: one tab stop (the chosen entry), arrows
+        // move the choice and focus together.
+        let member_ids: Vec<String> = group.members.iter().map(|m| m.id.clone()).collect();
+        let focused_member = member_ids.iter().position(|id| {
+            ctx.memory(|mem| mem.focused()) == Some(Id::unique(("merge-member", id)))
         });
+        if let Some(cur) = focused_member {
+            // group_keys needs a Ui; read the keys from ctx here
+            // and consume them the same way.
+            let (dy, home, end) = ctx.input_mut(|i| {
+                let dy = if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    1
+                } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    -1
+                } else {
+                    0
+                };
+                (
+                    dy,
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Home),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::End),
+                )
+            });
+            if dy != 0 || home || end {
+                let next = crate::ui::widgets::group_next(cur, member_ids.len(), dy, home, end);
+                if next != cur {
+                    *primary = member_ids[next].clone();
+                    ctx.memory_mut(|mem| {
+                        mem.request_focus(Id::unique(("merge-member", &member_ids[next])))
+                    });
+                }
+            }
+        }
+        let esc = dialogs::modal_parts(
+            ctx,
+            th,
+            Id::unique("merge-dialog"),
+            520.0,
+            dialogs::DIALOG_FOOTER_H,
+            |ui, part| match part {
+                dialogs::DialogPart::Header => dialogs::title_row(
+                    ui,
+                    th,
+                    Icon::GitMerge,
+                    &format!("Merge {}", group.label),
+                    false,
+                ),
+                dialogs::DialogPart::Body => {
+                    crate::ui::widgets::para(ui, "Pick the entry to keep. Tags, notes, extra fields, and any 2FA setup key will be combined into it, and the duplicates will move to Trash.", 12.0, th.muted);
+                    ui.add_space(space::M);
+                    let count = group.members.len();
+                    for (idx, m) in group.members.iter().enumerate() {
+                        let selected = *primary == m.id;
+                        let (r, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 2.0 * TEXT_ROW_H + space::S),
+                            Sense::hover(),
+                        );
+                        let resp = ui
+                            .interact(
+                                r,
+                                Id::unique(("merge-member", &m.id)),
+                                crate::ui::widgets::group_sense(selected),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        neu::surface(
+                            ui.painter(),
+                            th,
+                            r,
+                            RADIUS_CTRL,
+                            if selected {
+                                Depth::InsetSm
+                            } else {
+                                Depth::RaisedXs
+                            },
+                            th.bg,
+                        );
+                        let dot = Pos2::new(r.left() + space::L, r.center().y);
+                        ui.painter().circle_stroke(
+                            dot,
+                            8.0,
+                            egui::Stroke::new(2.0, if selected { th.accent } else { th.subtle }),
+                        );
+                        if selected {
+                            ui.painter().circle_filled(dot, 4.0, th.accent);
+                        }
+                        let title_elided = crate::ui::widgets::text_in(
+                            ui,
+                            Rect::from_min_max(
+                                Pos2::new(
+                                    r.left() + space::L + crate::ui::layout::ICON_COL,
+                                    r.top() + space::XS,
+                                ),
+                                Pos2::new(r.right() - space::S, r.top() + space::XS + TEXT_ROW_H),
+                            ),
+                            &m.title,
+                            sans(13.0, Weight::SemiBold),
+                            th.text,
+                        );
+                        let mut meta = format!(
+                            "{} · Updated {}",
+                            if m.username.is_empty() {
+                                "No username"
+                            } else {
+                                &m.username
+                            },
+                            crate::platform::time::short_date(m.updated_at)
+                        );
+                        if m.has_totp {
+                            meta.push_str(" · Has 2FA");
+                        }
+                        meta.push_str(
+                            &m.password_length
+                                .map_or(" · No password".to_string(), |n| format!(" · {n} chars")),
+                        );
+                        let meta_elided = crate::ui::widgets::text_in(
+                            ui,
+                            Rect::from_min_max(
+                                Pos2::new(
+                                    r.left() + space::L + crate::ui::layout::ICON_COL,
+                                    r.top() + space::XS + TEXT_ROW_H,
+                                ),
+                                Pos2::new(r.right() - space::S, r.bottom() - space::XS),
+                            ),
+                            &meta,
+                            sans(11.0, Weight::Regular),
+                            th.muted,
+                        );
+                        if title_elided || meta_elided {
+                            crate::ui::widgets::tooltip::show(
+                                ui,
+                                th,
+                                &resp,
+                                &format!("{} — {}", m.title, meta),
+                                false,
+                            );
+                        }
+                        if resp.has_focus() {
+                            crate::ui::widgets::focus_ring(ui, th, r, RADIUS_CTRL);
+                        }
+                        crate::ui::widgets::name_toggle(
+                            &resp,
+                            egui::Role::RadioButton,
+                            true,
+                            selected,
+                            &m.title,
+                        );
+                        if resp.clicked() {
+                            *primary = m.id.clone();
+                        }
+                        if idx + 1 < count {
+                            ui.add_space(space::XS);
+                        }
+                    }
+                }
+                dialogs::DialogPart::Footer => {
+                    match dialogs::dialog_footer(
+                        ui,
+                        th,
+                        "Cancel",
+                        "Merge Entries",
+                        Some(Icon::GitMerge),
+                        crate::ui::widgets::button::Kind::Primary,
+                        !primary.is_empty(),
+                        true,
+                    ) {
+                        dialogs::FooterAction::Cancel => close = true,
+                        dialogs::FooterAction::Action => {
+                            action = Some(AuditAction::Merge {
+                                primary: primary.clone(),
+                                secondaries: group
+                                    .members
+                                    .iter()
+                                    .filter(|m| m.id != *primary)
+                                    .map(|m| m.id.clone())
+                                    .collect(),
+                            });
+                            close = true;
+                        }
+                        dialogs::FooterAction::None => {}
+                    }
+                }
+            },
+        );
         if close || esc {
             st.merging = None;
         }
@@ -366,33 +433,83 @@ fn header(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport) {
         (IssueKind::InvalidCardExpiry, "Invalid Expiry", th.warning),
         (IssueKind::InvalidCardNumber, "Invalid Number", th.warning),
     ];
-    let mut card = |ui: &mut Ui, kind: IssueKind, label: &str, tone: egui::Color32, w: f32| {
+    // Zero-count cards are disabled: nothing to filter to. The
+    // grid is one tab stop; arrows move focus, Space toggles.
+    let enabled: [bool; 9] = cards.map(|(kind, _, _)| report.count(kind) > 0);
+    let focused_card = cards.iter().position(|(kind, _, _)| {
+        ui.ctx().memory(|m| m.focused()) == Some(Id::unique(("health-card", kind)))
+    });
+    if let Some(cur) = focused_card {
+        let (dx, dy, home, end) = crate::ui::widgets::group_keys(ui);
+        if dx != 0 || dy != 0 || home || end {
+            let next = health_next(cur, dx, dy, home, end, &enabled);
+            if next != cur {
+                st.health_focus = Some(cards[next].0);
+                ui.ctx()
+                    .memory_mut(|m| m.request_focus(Id::unique(("health-card", &cards[next].0))));
+            }
+        }
+    }
+    let tab_stop = st
+        .health_focus
+        .and_then(|k| cards.iter().position(|(kind, _, _)| *kind == k))
+        .filter(|i| enabled[*i])
+        .or_else(|| {
+            st.filter
+                .and_then(|k| cards.iter().position(|(kind, _, _)| *kind == k))
+                .filter(|i| enabled[*i])
+        })
+        .or_else(|| enabled.iter().position(|e| *e));
+    let mut card = |ui: &mut Ui,
+                    idx: usize,
+                    kind: IssueKind,
+                    label: &str,
+                    tone: egui::Color32,
+                    w: f32,
+                    h: f32| {
         let count = report.count(kind);
         let active = st.filter == Some(kind);
-        let (r, resp) =
-            ui.allocate_exact_size(Vec2::new(w, 2.0 * FIELD_H - space::XXS), Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let disabled = count == 0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        let resp = ui.interact(
+            r,
+            Id::unique(("health-card", kind)),
+            if disabled {
+                Sense::hover()
+            } else {
+                crate::ui::widgets::group_sense(tab_stop == Some(idx))
+            },
+        );
+        let resp = if disabled {
+            resp
+        } else {
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        };
+        if resp.has_focus() {
+            st.health_focus = Some(kind);
+        }
         neu::surface(
             ui.painter(),
             th,
             r,
             RADIUS_CTRL,
-            if active {
+            if active || disabled {
                 Depth::InsetSm
             } else {
                 Depth::RaisedXs
             },
             th.bg,
         );
-        let c = if count > 0 { tone } else { th.success };
+        // Disabled colours are explicit, never a wash.
+        let c = if disabled { th.disabled } else { tone };
         let g = crate::ui::widgets::galley(ui, &count.to_string(), mono(24.0, Weight::Bold), c);
         ui.painter().with_clip_rect(r.shrink(space::XS)).galley(
             Pos2::new(r.left() + space::M, r.top() + space::S),
             g,
             c,
         );
-        // Label clips inside its own card, never into the next.
-        crate::ui::widgets::text_in(
+        // Label elides inside its own card, never into the next.
+        let label_elided = crate::ui::widgets::text_in(
             ui,
             Rect::from_min_max(
                 Pos2::new(r.left() + space::M, r.bottom() - space::S - TEXT_ROW_H),
@@ -400,19 +517,22 @@ fn header(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport) {
             ),
             label,
             sans(12.0, Weight::Medium),
-            th.muted,
+            if disabled { th.disabled } else { th.muted },
         );
+        if label_elided {
+            crate::ui::widgets::tooltip::show(ui, th, &resp, label, false);
+        }
         if resp.has_focus() {
             crate::ui::widgets::focus_ring(ui, th, r, RADIUS_CTRL);
         }
         crate::ui::widgets::name_toggle(
             &resp,
             egui::Role::CheckBox,
-            true,
-            active,
+            !disabled,
+            active && !disabled,
             &format!("{label}: {count}"),
         );
-        if resp.clicked() {
+        if !disabled && resp.clicked() {
             st.filter = if active { None } else { Some(kind) };
             st.tab = 0;
         }
@@ -469,10 +589,10 @@ fn header(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport) {
             );
         }
     };
-    // Ring + title + four cards in a row need ~760pt. Below that
-    // (compact window, high zoom) the cards go 2x2 under the
-    // header instead of squeezing to 60pt slivers whose labels
-    // painted over each other.
+    // The nine cards are a 3x3 grid at every width: beside the
+    // ring when there is room, under the header (shorter cards)
+    // when there is not. The old 5+4 / 2-column wraps made the
+    // header's height jump between stages.
     if avail >= 760.0 {
         ui.horizontal(|ui| {
             ring_block(ui);
@@ -481,17 +601,22 @@ fn header(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport) {
                 ui.set_width(avail - 128.0 - space::XXL);
                 title_block(ui, true);
                 ui.add_space(space::M);
-                // Nine cards wrap 5 + 4: one row of nine (or a
-                // four-wide row holding all nine) overflows the
-                // window and clips the last cards off-screen.
-                for row in cards.chunks(5) {
+                for (row_idx, row) in cards.chunks(3).enumerate() {
                     ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 4.0 * space::S) / 5.0;
+                        let w = (ui.available_width() - 2.0 * space::S) / 3.0;
                         for (i, (kind, label, tone)) in row.iter().enumerate() {
                             if i > 0 {
                                 ui.add_space(space::S);
                             }
-                            card(ui, *kind, label, *tone, w);
+                            card(
+                                ui,
+                                row_idx * 3 + i,
+                                *kind,
+                                label,
+                                *tone,
+                                w,
+                                2.0 * FIELD_H - space::XXS,
+                            );
                         }
                     });
                     ui.add_space(space::S);
@@ -510,14 +635,14 @@ fn header(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport) {
             });
         });
         ui.add_space(space::M);
-        for pair in cards.chunks(2) {
+        for (row_idx, row) in cards.chunks(3).enumerate() {
             ui.horizontal(|ui| {
-                let w = (avail - space::S) / 2.0;
-                for (i, (kind, label, tone)) in pair.iter().enumerate() {
+                let w = (avail - 2.0 * space::S) / 3.0;
+                for (i, (kind, label, tone)) in row.iter().enumerate() {
                     if i > 0 {
                         ui.add_space(space::S);
                     }
-                    card(ui, *kind, label, *tone, w);
+                    card(ui, row_idx * 3 + i, *kind, label, *tone, w, 76.0);
                 }
             });
             ui.add_space(space::S);
@@ -588,7 +713,7 @@ fn issue_row(
         ui.allocate_space(Vec2::new(w, h + space::S));
         return;
     }
-    let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let (r, row_resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     neu::surface(ui.painter(), th, r, RADIUS_CARD, Depth::InsetSm, th.bg);
     // Fixed icon column: tile at the M inset, text column starts
     // one M gap after it on every row.
@@ -613,14 +738,28 @@ fn issue_row(
     // Title + severity share one line that ends before the
     // buttons; a long entry title used to paint under them.
     let line_right = r.right() - buttons_w;
-    let sev = crate::ui::widgets::galley(
-        ui,
-        &format!("  ·  {}", issue.title),
-        sans(12.0, Weight::SemiBold),
-        tone,
-    );
+    let sev_text = format!("  ·  {}", issue.title);
+    let sev = crate::ui::widgets::galley(ui, &sev_text, sans(12.0, Weight::SemiBold), tone);
     let sev_w = sev.size().x.min((line_right - x).max(0.0));
-    crate::ui::widgets::text_in(
+    let sev = if sev.size().x > sev_w {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = sev_w;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.append(
+            &sev_text,
+            0.0,
+            egui::TextFormat {
+                font_id: sans(12.0, Weight::SemiBold),
+                color: tone,
+                ..Default::default()
+            },
+        );
+        ui.painter().layout_job(job)
+    } else {
+        sev
+    };
+    let title_elided = crate::ui::widgets::text_in(
         ui,
         Rect::from_min_max(
             Pos2::new(x, r.top() + space::S),
@@ -630,6 +769,9 @@ fn issue_row(
         sans(14.0, Weight::SemiBold),
         th.text,
     );
+    if title_elided {
+        crate::ui::widgets::tooltip::show(ui, th, &row_resp, &issue.entry_title, false);
+    }
     ui.painter()
         .with_clip_rect(Rect::from_min_max(
             Pos2::new(x, r.top()),
@@ -811,7 +953,7 @@ fn duplicates(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthRepor
         } else {
             w - 198.0 - space::M - space::M
         };
-        let (r, _) = ui.allocate_exact_size(
+        let (r, row_resp) = ui.allocate_exact_size(
             Vec2::new(
                 w,
                 if stacked {
@@ -823,7 +965,7 @@ fn duplicates(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthRepor
             Sense::hover(),
         );
         neu::surface(ui.painter(), th, r, RADIUS_CARD, Depth::InsetSm, th.bg);
-        crate::ui::widgets::text_in(
+        let label_elided = crate::ui::widgets::text_in(
             ui,
             Rect::from_min_max(
                 Pos2::new(r.left() + space::L, r.top() + space::XS),
@@ -839,7 +981,7 @@ fn duplicates(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthRepor
             .map(|m| m.title.as_str())
             .collect::<Vec<_>>()
             .join(" · ");
-        crate::ui::widgets::text_in(
+        let names_elided = crate::ui::widgets::text_in(
             ui,
             Rect::from_min_max(
                 Pos2::new(r.left() + space::L, r.top() + space::XS + TEXT_ROW_H),
@@ -852,6 +994,15 @@ fn duplicates(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthRepor
             sans(12.0, Weight::Regular),
             th.muted,
         );
+        if label_elided || names_elided {
+            crate::ui::widgets::tooltip::show(
+                ui,
+                th,
+                &row_resp,
+                &format!("{} — {}", g.label, names),
+                false,
+            );
+        }
         let br = if stacked {
             Rect::from_min_max(
                 Pos2::new(r.left() + space::M, r.bottom() - space::S - BTN_H_S),
@@ -910,5 +1061,34 @@ fn muted(
     }
     for issue in &report.muted_issues {
         issue_row(ui, th, issue, true, action, viewport);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_next_moves_in_grid_and_skips_disabled() {
+        let all = [true; 9];
+        assert_eq!(health_next(0, 1, 0, false, false, &all), 1);
+        assert_eq!(health_next(0, 0, 1, false, false, &all), 3);
+        assert_eq!(health_next(4, 0, -1, false, false, &all), 1);
+        // Edges clamp: no wrap into the next row.
+        assert_eq!(health_next(2, 1, 0, false, false, &all), 2);
+        assert_eq!(health_next(6, 0, 1, false, false, &all), 6);
+        assert_eq!(health_next(4, 0, 0, true, false, &all), 0);
+        assert_eq!(health_next(4, 0, 0, false, true, &all), 8);
+        // Zero-count cards are skipped, and a direction with
+        // only disabled cards leaves focus where it is.
+        let mut some = [true; 9];
+        some[1] = false;
+        some[2] = false;
+        assert_eq!(health_next(0, 1, 0, false, false, &some), 0);
+        some[2] = true;
+        assert_eq!(health_next(0, 1, 0, false, false, &some), 2);
+        let mut first_disabled = [true; 9];
+        first_disabled[0] = false;
+        assert_eq!(health_next(4, 0, 0, true, false, &first_disabled), 1);
     }
 }

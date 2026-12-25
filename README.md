@@ -13,7 +13,7 @@
   <a href="https://github.com/iK4w4/AetherVault/releases/latest"><img src="https://img.shields.io/github/v/release/iK4w4/AetherVault" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~12.0_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~12.2_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>

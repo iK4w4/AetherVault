@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use super::time::parse_imported_time;
 use super::{
-    check_size, extra_url_fields, field, normalize_expiry, normalize_totp, ImportError,
-    ImportResult, Imported,
+    check_size, extra_url_fields, field, is_sensitive_label, normalize_expiry, normalize_totp,
+    ImportError, ImportResult, Imported,
 };
 use crate::logic::ids::{new_id, now_ms};
 use crate::logic::validate::has_no_visible_characters;
@@ -124,6 +124,28 @@ pub fn import(raw: &str) -> Imported {
                     s(ef.get("text")),
                 ]);
                 if value.is_empty() {
+                    // A non-scalar value (object/array) cannot be
+                    // carried as a field; say so instead of
+                    // dropping it silently.
+                    let non_scalar = [
+                        ef.get("value"),
+                        ef.get("content"),
+                        data_rec.and_then(|d| d.get("content")),
+                        ef.get("text"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v.is_object() || v.is_array());
+                    if non_scalar {
+                        let label = first_nonempty(&[
+                            s(ef.get("name")),
+                            s(ef.get("title")),
+                            "Field".into(),
+                        ]);
+                        warnings.push(format!(
+                            "\"{title}\" was imported, but its \"{label}\" field couldn't come with it — it isn't plain text AetherVault can store."
+                        ));
+                    }
                     continue;
                 }
                 let ty = ef.get("type").and_then(Value::as_str);
@@ -141,7 +163,16 @@ pub fn import(raw: &str) -> Imported {
                 }
                 let label =
                     first_nonempty(&[s(ef.get("name")), s(ef.get("title")), "Field".into()]);
-                extra.push(field(label, value, ty == Some("hidden")));
+                // "hidden" is Proton's concealed type; "text" is
+                // known plain, hidden only when the label names
+                // a secret. An unknown/missing type is hidden by
+                // default, like every other importer.
+                let hidden = match ty {
+                    Some("hidden") => true,
+                    Some("text") => is_sensitive_label(&label),
+                    _ => true,
+                };
+                extra.push(field(label, value, hidden));
             }
         }
         let mut e = VaultEntry::new(Category::Login, created);
@@ -154,36 +185,51 @@ pub fn import(raw: &str) -> Imported {
         if let Some(name) = vault_name {
             e.tags = vec![name.clone()];
         }
-        // Unknown scalar content fields are preserved; passkeys
-        // cannot come over and are reported, never dropped.
+        // Content fields the item's own branch does not consume
+        // are preserved, never dropped for being "known": a
+        // login carrying card fields, a note carrying a
+        // password, an identity carrying a TOTP URI all keep
+        // that data as hidden fields. Unknown scalar fields are
+        // hidden by default. Non-scalar values (objects/arrays
+        // other than the login URL list) cannot be carried as
+        // fields and are reported. Passkeys cannot come over
+        // and are reported, never dropped.
         if let Some(content) = c.as_object() {
-            let known = [
-                "itemUsername",
-                "username",
-                "itemEmail",
-                "email",
-                "password",
-                "urls",
-                "totpUri",
-                "note",
-                "cardholderName",
-                "number",
-                "expirationDate",
-                "verificationNumber",
-                "pin",
-                "fullName",
-                "phoneNumber",
-                "streetAddress",
-                "city",
-                "stateOrProvince",
-                "zipOrPostalCode",
-                "countryOrRegion",
-                "passportNumber",
-                "socialSecurityNumber",
-                "licenseNumber",
-                "birthdate",
-                "company",
-            ];
+            let consumed: &[&str] = match d.get("type").and_then(Value::as_str) {
+                Some("login") => &[
+                    "itemUsername",
+                    "username",
+                    "itemEmail",
+                    "email",
+                    "password",
+                    "urls",
+                    "totpUri",
+                ],
+                Some("note") => &["note"],
+                Some("creditCard") => &[
+                    "cardholderName",
+                    "number",
+                    "expirationDate",
+                    "verificationNumber",
+                    "pin",
+                ],
+                Some("identity") => &[
+                    "fullName",
+                    "email",
+                    "phoneNumber",
+                    "streetAddress",
+                    "city",
+                    "stateOrProvince",
+                    "zipOrPostalCode",
+                    "countryOrRegion",
+                    "passportNumber",
+                    "socialSecurityNumber",
+                    "licenseNumber",
+                    "birthdate",
+                    "company",
+                ],
+                _ => &[],
+            };
             for (key, value) in content {
                 if key == "passkeys" {
                     if value.as_array().is_some_and(|list| !list.is_empty()) {
@@ -192,19 +238,40 @@ pub fn import(raw: &str) -> Imported {
                     }
                     continue;
                 }
-                if known.contains(&key.as_str()) {
+                if consumed.contains(&key.as_str()) {
+                    // A consumed key with a non-scalar shape the
+                    // branch cannot read (a password object, a
+                    // urls string) is a drop to report, except
+                    // the URL list itself.
+                    if key != "urls" && (value.is_object() || value.is_array()) {
+                        warnings.push(format!(
+                            "\"{title}\" was imported, but its \"{key}\" field couldn't come with it — it isn't plain text AetherVault can store."
+                        ));
+                    }
+                    continue;
+                }
+                if value.is_object() || value.is_array() {
+                    // The URL list on a non-login item is real
+                    // data: keep its entries as hidden fields.
+                    if key == "urls" {
+                        if let Some(list) = value.as_array() {
+                            for u in list {
+                                let text = s(Some(u));
+                                if !has_no_visible_characters(&text) {
+                                    extra.push(field("URL", text, true));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    warnings.push(format!(
+                        "\"{title}\" was imported, but its \"{key}\" field couldn't come with it — it isn't plain text AetherVault can store."
+                    ));
                     continue;
                 }
                 let text = s(Some(value));
                 if !has_no_visible_characters(&text) {
-                    let lower = key.to_lowercase();
-                    let hidden = [
-                        "password", "secret", "token", "key", "pin", "ssn", "passport", "license",
-                        "seed", "recovery",
-                    ]
-                    .iter()
-                    .any(|n| lower.contains(n));
-                    extra.push(field(key.clone(), text, hidden));
+                    extra.push(field(key.clone(), text, true));
                 }
             }
         }
@@ -227,6 +294,16 @@ pub fn import(raw: &str) -> Imported {
                 // as a field instead of being shadowed.
                 let username = first_nonempty(&[s(c.get("itemUsername")), s(c.get("username"))]);
                 let email = first_nonempty(&[s(c.get("itemEmail")), s(c.get("email"))]);
+                // Alias duplicates that differ are real data:
+                // the shadowed value is kept, not dropped.
+                for (label, alias, chosen) in [
+                    ("Username", s(c.get("username")), &username),
+                    ("Email", s(c.get("email")), &email),
+                ] {
+                    if !has_no_visible_characters(&alias) && alias != *chosen {
+                        fields.push(field(label, alias, false));
+                    }
+                }
                 e.username = if username.is_empty() {
                     email.clone()
                 } else {
@@ -288,7 +365,7 @@ pub fn import(raw: &str) -> Imported {
                 for (label, key) in [("Birthdate", "birthdate"), ("Company", "company")] {
                     let v = vis(s(c.get(key)));
                     if !v.is_empty() {
-                        fields.push(field(label, v, false));
+                        fields.push(field(label, v, is_sensitive_label(label)));
                     }
                 }
                 let passport = vis(s(c.get("passportNumber")));
@@ -498,5 +575,77 @@ mod tests {
             || f.label == "Company"
             || f.label == "SSN"
             || f.label == "License Number"));
+    }
+
+    #[test]
+    fn known_keys_on_wrong_type_and_non_scalars_are_not_dropped_silently() {
+        let data = json!({"items": [
+            {"data": {"type": "note", "metadata": {"name": "Note", "note": ""},
+              "content": {"note": "body", "password": "note-secret",
+                          "urls": ["https://x.example.com"],
+                          "mysteryObject": {"a": 1}, "mysteryScalar": "mystery-value"}}},
+            {"data": {"type": "login", "metadata": {"name": "Site", "note": ""},
+              "content": {"itemUsername": "first", "username": "second",
+                          "password": "pw", "number": "4111111111111111",
+                          "pin": "9876"}}}
+        ]});
+        let r = import(&data.to_string()).unwrap();
+        let note = &r.entries[0];
+        assert!(note
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "password" && f.value == "note-secret" && f.hidden));
+        assert!(note
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "URL" && f.value == "https://x.example.com" && f.hidden));
+        assert!(note
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "mysteryScalar" && f.hidden));
+        assert!(
+            r.warnings.iter().any(|w| w.contains("mysteryObject")),
+            "{:?}",
+            r.warnings
+        );
+        let login = &r.entries[1];
+        assert_eq!(login.username, "first");
+        assert!(login
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Username" && f.value == "second"));
+        assert!(login
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "number" && f.hidden));
+        assert!(login
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "pin" && f.hidden));
+    }
+
+    #[test]
+    fn extra_fields_hidden_by_label_unknown_type_and_non_scalar_warns() {
+        let data = json!({"items": [
+            {"data": {"type": "login", "metadata": {"name": "Site", "note": ""},
+              "content": {"username": "u", "password": "p"},
+              "extraFields": [
+                {"name": "Recovery code", "type": "text", "data": {"content": "REC-1"}},
+                {"name": "Nickname", "type": "text", "data": {"content": "nick"}},
+                {"name": "Mystery", "type": "weird", "data": {"content": "mystery-value"}},
+                {"name": "Blob", "type": "text", "data": {"content": {"x": 1}}}
+              ]}}
+        ]});
+        let r = import(&data.to_string()).unwrap();
+        let f = &r.entries[0].custom_fields;
+        let get = |label: &str| f.iter().find(|x| x.label == label).unwrap();
+        assert!(get("Recovery code").hidden);
+        assert!(!get("Nickname").hidden);
+        assert!(get("Mystery").hidden);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("Blob")),
+            "{:?}",
+            r.warnings
+        );
     }
 }

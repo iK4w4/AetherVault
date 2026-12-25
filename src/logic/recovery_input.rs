@@ -119,8 +119,8 @@ mod tests {
 
     #[test]
     fn leading_combining_mark_does_not_hide_explicit_prefix() {
-        // Same display bug run 23 closed for BOM/ZWSP/LRM, now for
-        // a leading combining mark (run 56's set): a pasted key
+        // Same display bug an earlier fix closed for BOM/ZWSP/LRM, now for
+        // a leading combining mark (that set): a pasted key
         // carrying one before "AEV-" had its prefix missed, so a
         // truncated 24-char key grouped as a bare body instead of
         // the prefixed reading the same key shows clean.

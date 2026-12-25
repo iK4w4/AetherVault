@@ -77,6 +77,7 @@ const CLIPBOARD: [(u32, &str); 4] = [
 
 #[derive(Default)]
 struct PwForm {
+    focused: bool,
     current: String,
     new: String,
     confirm: String,
@@ -101,6 +102,7 @@ impl PwForm {
             wipe(s);
         }
         self.reveal = false;
+        self.focused = false;
     }
 }
 
@@ -150,6 +152,8 @@ pub struct SettingsState {
     /// reported back yet: the preview/restore form stays up
     /// (Confirm disabled) until the vault confirms the save.
     import_pending: bool,
+    paste_focused: bool,
+    preview_opened_frame: Option<u64>,
     decrypt_job: Job<Result<String, String>>,
     preview: Option<Preview>,
     skip_dupes: bool,
@@ -250,6 +254,7 @@ impl SettingsState {
     pub fn import_succeeded(&mut self) {
         self.import_pending = false;
         self.preview = None;
+        self.preview_opened_frame = None;
         self.restore = None;
         self.import_error.clear();
     }
@@ -369,10 +374,13 @@ pub fn show(
             .inner_margin(egui::Margin::same(CARD_PAD as i8))
             .show(ui, |ui| {
                 ui.set_width(w - 2.0 * CARD_PAD);
+                // The card fills the space under the tabs on
+                // every tab, so switching tabs never jumps.
+                ui.set_min_height((rest_h - 2.0 * CARD_PAD).max(40.0));
                 ScrollArea::vertical()
                     .id_salt(("settings-body", prefs.settings_tab))
-                    .max_height((rest_h - 2.0 * CARD_PAD - space::XS).max(40.0))
-                    .auto_shrink([false, true])
+                    .max_height((rest_h - 2.0 * CARD_PAD).max(40.0))
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // Reserve the scrollbar column so section
                         // headers and control right edges keep one
@@ -421,8 +429,11 @@ fn security(
         ui,
         th,
         "Security",
-        "Master password, recovery key, and automatic locking",
+        "Updates, master password, recovery key, and automatic locking",
     );
+    if let Some(a) = updates(ui, th, prefs, update_status) {
+        action = Some(a);
+    }
     row(
         ui,
         th,
@@ -501,15 +512,13 @@ fn security(
         },
     );
     crate::ui::widgets::para(ui, &info, 12.0, th.text);
-    if let Some(a) = updates(ui, th, prefs, update_status) {
-        action = Some(a);
-    }
     action
 }
 
-/// Updates: check by hand, see the waiting version, and turn the
-/// startup check off. Installing happens in the notes dialog the
-/// shell owns, so the changelog is always read first.
+/// Updates, grouped in one card at the top of Security:
+/// version, status, last checked, Check now / View changes,
+/// and the startup-check toggle. Installing happens in the
+/// notes dialog the shell owns, so the changes are read first.
 fn updates(
     ui: &mut Ui,
     th: &Theme,
@@ -517,54 +526,98 @@ fn updates(
     status: &UpdateStatus,
 ) -> Option<SettingsAction> {
     let mut action = None;
-    ui.add_space(space::XL);
-    crate::ui::widgets::text(ui, "Updates", sans(12.0, Weight::Medium), th.muted);
-    ui.add_space(space::XS);
-    let label = status.label();
     let available = matches!(status, UpdateStatus::Available(_));
     let busy = status.busy();
-    row(
-        ui,
-        th,
-        Icon::Download,
-        "AetherVault Updates",
-        &label,
-        126.0,
-        |ui| {
-            let text = if available {
-                "View changes"
-            } else if busy {
-                "Checking…"
-            } else {
-                "Check now"
-            };
-            if Button::new(text)
-                .size(BTN_H_S, space::M, RADIUS_CTRL)
-                .enabled(!busy)
-                .show(ui, th)
-                .clicked()
-            {
-                action = Some(if available {
-                    SettingsAction::OpenUpdate
-                } else {
-                    SettingsAction::CheckUpdates
+    let w = ui.available_width();
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let r = egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(space::M as i8, space::M as i8))
+        .show(ui, |ui| {
+            ui.set_width(w - 2.0 * space::M);
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(BTN_H), Sense::hover());
+                neu::surface(ui.painter(), th, ir, RADIUS_CTRL, Depth::RaisedXs, th.bg);
+                icons::paint(
+                    ui.painter(),
+                    Rect::from_center_size(ir.center(), Vec2::splat(ICON)),
+                    Icon::Download,
+                    th.accent,
+                    false,
+                    th.bg,
+                );
+                ui.add_space(space::M);
+                // Reserve the buttons' column up front so the
+                // status text can never run underneath them.
+                let btn_reserve = if available { 272.0 } else { 124.0 };
+                let text_w = (w - 2.0 * space::M - BTN_H - space::M - btn_reserve).max(140.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_w);
+                    crate::ui::widgets::text(ui, "Updates", sans(14.0, Weight::SemiBold), th.text);
+                    ui.add_space(space::XXS);
+                    crate::ui::widgets::para(
+                        ui,
+                        &format!(
+                            "Version {} · {}",
+                            crate::update::CURRENT_VERSION,
+                            status.label()
+                        ),
+                        12.0,
+                        th.muted,
+                    );
+                    let last = crate::update::last_checked_ms();
+                    let last_line = if last > 0 {
+                        format!(
+                            "Last checked: {}",
+                            crate::platform::time::date_time(last)
+                        )
+                    } else {
+                        "Last checked: never".to_string()
+                    };
+                    crate::ui::widgets::para(ui, &last_line, 12.0, th.muted);
                 });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if available
+                        && Button::new("View changes")
+                            .primary()
+                            .size(BTN_H_S, space::M, RADIUS_CTRL)
+                            .show(ui, th)
+                            .clicked()
+                    {
+                        action = Some(SettingsAction::OpenUpdate);
+                    }
+                    if available {
+                        ui.add_space(space::XS);
+                    }
+                    if Button::new(if busy { "Checking…" } else { "Check now" })
+                        .size(BTN_H_S, space::M, RADIUS_CTRL)
+                        .enabled(!busy)
+                        .show(ui, th)
+                        .clicked()
+                    {
+                        action = Some(SettingsAction::CheckUpdates);
+                    }
+                });
+            });
+            ui.add_space(space::M);
+            let mut check_on_start = prefs.update_check;
+            if switch_row(
+                ui,
+                th,
+                &mut check_on_start,
+                "Check for updates at startup",
+                Some("Asks GitHub for the latest release. Nothing about your vault is sent. Updates install only when you choose."),
+                true,
+            )
+            .clicked()
+            {
+                action = Some(SettingsAction::ToggleUpdateCheck(check_on_start));
             }
-        },
+        });
+    ui.painter().set(
+        bg,
+        neu::surface_shape(th, r.response.rect, RADIUS_CARD, Depth::InsetSm, th.bg),
     );
-    let mut check_on_start = prefs.update_check;
-    if switch_row(
-        ui,
-        th,
-        &mut check_on_start,
-        "Check for updates when AetherVault starts",
-        Some("On by default. Only asks GitHub if a newer version exists, and tells GitHub the app version. Installing always needs your click, and your vault is never sent anywhere. Turn it off to stay fully offline."),
-        true,
-    )
-    .clicked()
-    {
-        action = Some(SettingsAction::ToggleUpdateCheck(check_on_start));
-    }
+    ui.add_space(space::S);
     action
 }
 
@@ -607,17 +660,28 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
     ui.horizontal(|ui| {
         inline_text(ui, "Interface Zoom", sans(14.0, Weight::Medium), th.text);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if draft != 100
-                && Button::new("Reset")
-                    .kind(Kind::Link)
-                    .size(TEXT_ROW_H, space::XXS, space::XS)
-                    .font(sans(12.0, Weight::SemiBold))
-                    .show(ui, th)
-                    .clicked()
-            {
-                draft = 100;
-                action = Some(SettingsAction::Zoom(1.0));
-            }
+            // The reset slot is always reserved, so the % label
+            // never shifts when Reset enables. Reset means the
+            // fresh-install default: 125%.
+            let reset_w = 118.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(reset_w, TEXT_ROW_H),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if Button::new("Reset to 125%")
+                        .kind(Kind::Link)
+                        .width(reset_w)
+                        .size(TEXT_ROW_H, space::XXS, space::XS)
+                        .font(sans(12.0, Weight::SemiBold))
+                        .enabled(draft != 125)
+                        .show(ui, th)
+                        .clicked()
+                    {
+                        draft = 125;
+                        action = Some(SettingsAction::Zoom(1.25));
+                    }
+                },
+            );
             ui.add_space(space::XS);
             inline_text(
                 ui,
@@ -917,6 +981,7 @@ fn backup(
                         .clicked()
                     {
                         st.paste = Some(String::new());
+                        st.paste_focused = false;
                         st.import_error.clear();
                     }
                 });
@@ -952,6 +1017,7 @@ fn backup(
                         .clicked()
                     {
                         st.paste = Some(String::new());
+                        st.paste_focused = false;
                         st.import_error.clear();
                     }
                 });
@@ -1166,7 +1232,7 @@ fn poll(st: &mut SettingsState, entries: &[VaultEntry], svc: &Service) -> Option
                     f.wipe();
                 }
                 st.export = None;
-                if let Some(path) = files::save(
+                let picked = match files::save_outcome(
                     "Save backup",
                     &files::Filter {
                         name: "AetherVault backup",
@@ -1174,6 +1240,13 @@ fn poll(st: &mut SettingsState, entries: &[VaultEntry], svc: &Service) -> Option
                     },
                     &name,
                 ) {
+                    files::SaveOutcome::Picked(path) => Some(path),
+                    files::SaveOutcome::Cancelled => None,
+                    files::SaveOutcome::Refused => {
+                        return Some(SettingsAction::Notify(files::SAVE_REFUSED_MESSAGE.into()));
+                    }
+                };
+                if let Some(path) = picked {
                     // The native dialog blocked the UI while
                     // auto-lock kept running: if the vault
                     // locked meanwhile, write nothing.
@@ -1285,14 +1358,19 @@ fn dialogs_layer(
         let (_, esc) = dialogs::modal(ctx, th, Id::unique("change-pw"), 480.0, |ui| {
             dialogs::title_row(ui, th, Icon::KeyRound, title, false);
             let mut reveal = f.reveal;
+            let first = !f.focused;
+            f.focused = true;
+            let mut entered = false;
             if !via_recovery {
                 field::label(ui, th, "Current Master Password");
-                Field::new("cur-pw", &mut f.current)
+                let o = Field::new("cur-pw", &mut f.current)
                     .hint("Enter current master password")
                     .password(&mut reveal)
                     .error(!f.current_error.is_empty())
                     .enabled(!busy)
+                    .focus(first)
                     .show(ui, th);
+                entered |= o.submitted;
                 if !f.current_error.is_empty() {
                     field::message(ui, th.danger, &f.current_error);
                 }
@@ -1307,6 +1385,7 @@ fn dialogs_layer(
                     .password(&mut reveal)
                     .error(!f.new_error.is_empty())
                     .enabled(!busy)
+                    .focus(first)
                     .show(ui, th)
             } else {
                 Field::new("new-pw", &mut f.new)
@@ -1319,6 +1398,7 @@ fn dialogs_layer(
             if o.changed {
                 f.new_error.clear();
             }
+            entered |= o.submitted;
             if !f.new.is_empty() {
                 ui.add_space(space::XS);
                 let s = cache.get(&f.new, &[]);
@@ -1361,7 +1441,7 @@ fn dialogs_layer(
                     .enabled(!busy && !f.new.is_empty() && !f.confirm.is_empty())
                     .show(ui, th)
                     .clicked()
-                        || (o2.submitted && !busy)
+                        || ((entered || o2.submitted) && !busy)
                     {
                         submit = true;
                     }
@@ -1467,12 +1547,15 @@ fn dialogs_layer(
             crate::ui::widgets::para(ui, "This backup is locked with a password you choose now. You'll need that exact password to restore it later, so write it down somewhere safe. It doesn't have to be your master password.", 12.0, th.muted);
             ui.add_space(space::M);
             let mut reveal = f.reveal;
+            let first = !f.focused;
+            f.focused = true;
             field::label(ui, th, "Backup Password");
-            Field::new("bk-pw", &mut f.new)
+            let o1 = Field::new("bk-pw", &mut f.new)
                 .hint("Choose a password for this backup")
                 .password(&mut reveal)
                 .error(!f.error.is_empty())
                 .enabled(!busy)
+                .focus(first)
                 .show(ui, th);
             if !f.new.is_empty() {
                 ui.add_space(space::XS);
@@ -1503,7 +1586,7 @@ fn dialogs_layer(
                     .enabled(!busy && !f.new.is_empty() && !f.confirm.is_empty())
                     .show(ui, th)
                     .clicked()
-                        || (o.submitted && !busy)
+                        || ((o1.submitted || o.submitted) && !busy)
                     {
                         submit = true;
                     }
@@ -1624,10 +1707,13 @@ fn dialogs_layer(
                 false,
             );
             let text = st.paste.as_mut().expect("checked above");
+            let first = !st.paste_focused;
+            st.paste_focused = true;
             Field::new("paste-text", text)
                 .hint("Paste the contents of your export file here…")
                 .mono()
                 .rows(8)
+                .focus(first)
                 .show(ui, th);
             if !st.import_error.is_empty() {
                 field::message(ui, th.danger, &st.import_error);
@@ -1734,6 +1820,17 @@ fn dialogs_layer(
     if let Some(p) = st.preview.as_ref() {
         let mut confirm = false;
         let mut cancel = false;
+        // Enter confirms, but never on the frame the preview
+        // opened: that Enter belonged to whatever opened it.
+        let frame = ctx.cumulative_frame_nr();
+        let opened = *st.preview_opened_frame.get_or_insert(frame);
+        if frame > opened
+            && !st.import_pending
+            && !p.items.is_empty()
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            confirm = true;
+        }
         let count = |c: Category| p.items.iter().filter(|i| i.category == c).count();
         let (_, esc) = dialogs::modal(ctx, th, Id::unique("import-preview"), 520.0, |ui| {
             dialogs::title_row(
@@ -1868,6 +1965,7 @@ fn dialogs_layer(
             });
         } else if (cancel || esc) && !st.import_pending {
             st.preview = None;
+            st.preview_opened_frame = None;
             st.import_error.clear();
         }
     }
@@ -1945,6 +2043,19 @@ mod tests {
         let src = include_str!("settings.rs");
         assert!(!src.contains(concat!("skipped.iter().take(", "5)")));
         assert!(src.contains("import-preview-notes"));
+    }
+
+    #[test]
+    fn updates_card_copy_is_plain_and_exact() {
+        let src = include_str!("settings.rs");
+        assert!(src.contains("Check for updates at startup"));
+        assert!(src.contains(
+            "Asks GitHub for the latest release. Nothing about your vault is sent. Updates install only when you choose."
+        ));
+        assert!(src.contains("Last checked:"));
+        assert!(src.contains("Check now"));
+        assert!(src.contains("View changes"));
+        assert!(src.contains("Reset to 125%"));
     }
 
     #[test]

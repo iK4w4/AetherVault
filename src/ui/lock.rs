@@ -552,7 +552,7 @@ impl LockScreen {
     /// same 12 px Medium rendering, but the label is named
     /// (Role::Label) and focusable while a screen reader is on —
     /// the same pattern as the strength meter. `field::message`
-    /// is painter-only, so the attempts warning (run 107) and
+    /// is painter-only, so the attempts warning and
     /// the lockout countdown below were invisible to screen
     /// readers even though they are the two lines that say
     /// whether the vault can be unlocked right now.
@@ -1252,15 +1252,20 @@ impl LockScreen {
 /// Write the recovery-key text file wherever the user chooses.
 pub fn save_recovery_file(key: &str, when: &str, notices: &mut Notices) {
     use crate::platform::files;
-    let Some(path) = files::save(
+    let path = match files::save_outcome(
         "Save recovery key",
         &files::Filter {
             name: "Text file",
             extensions: &["txt"],
         },
         "aethervault-recovery-key.txt",
-    ) else {
-        return;
+    ) {
+        files::SaveOutcome::Picked(path) => path,
+        files::SaveOutcome::Cancelled => return,
+        files::SaveOutcome::Refused => {
+            notices.toast(files::SAVE_REFUSED_MESSAGE);
+            return;
+        }
     };
     let text = Zeroizing::new(format!(
         "AetherVault Emergency Recovery Key\n===================================\n\nKeep this key somewhere safe and offline. Printed on paper is a good choice.\nIt replaces any older recovery key for this vault.\n\nRecovery Key: {key}\n{when}: {}",

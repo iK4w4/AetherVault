@@ -378,9 +378,26 @@ fn assert_envelope_belongs_to(env: &Envelope, mk: &MasterKey) -> Result<()> {
     decrypt_payload_verify(env, mk)
 }
 
-fn serialize_envelope(env: &Envelope, mk: &MasterKey) -> Vec<u8> {
+fn serialize_envelope(env: &Envelope, mk: &MasterKey) -> Result<Vec<u8>> {
     if env.version >= FORMAT_VERSION_V3 {
-        return serialize_envelope_v3(env, mk);
+        return Ok(serialize_envelope_v3(env, mk));
+    }
+    // The v2 layout has nowhere to store KDF parameters: its
+    // reader always derives with LEGACY. Writing a slot wrapped
+    // under any other parameters as v2 would silently produce
+    // a vault that credential can never open again (the
+    // password-change-on-a-v2-session shape once DEFAULT rises
+    // above LEGACY). Refuse instead of bricking the slot.
+    let non_legacy = env.password_slot.params != KdfParams::LEGACY
+        || env
+            .recovery_slot
+            .as_ref()
+            .is_some_and(|slot| slot.params != KdfParams::LEGACY);
+    if non_legacy {
+        return Err(VaultError::Validation(
+            "This vault file is in the old format and cannot store the new unlock settings, so nothing was saved. Lock AetherVault and unlock it again to upgrade the file, then try again."
+                .into(),
+        ));
     }
     // Frozen v2 writer: only used by sessions that unlocked a
     // v2 file whose migration write has not landed yet.
@@ -403,7 +420,7 @@ fn serialize_envelope(env: &Envelope, mk: &MasterKey) -> Vec<u8> {
         write_slot(&mut out, r);
     }
     out.extend_from_slice(&env.ciphertext);
-    out
+    Ok(out)
 }
 
 fn serialize_envelope_v3(env: &Envelope, mk: &MasterKey) -> Vec<u8> {
@@ -744,6 +761,14 @@ pub struct Session {
     /// file format or strengthened a weak slot; the unlock
     /// command surfaces it once and clears it.
     pub upgrade_note: Option<String>,
+    /// Plain-words warning that `vault.dat.bak` is stale,
+    /// missing, or could not be rotated, set by the write that
+    /// discovered it. The primary save itself succeeded, so
+    /// this cannot ride the save's error return (that would
+    /// report a landed save as failed); the service exposes
+    /// it for the UI to surface as a toast. Cleared by the
+    /// next write that leaves a good backup behind.
+    pub backup_warning: Option<String>,
 }
 
 /// Field specs the field-access commands accept. Direct
@@ -853,6 +878,9 @@ impl Drop for Session {
         if let Some(note) = &mut self.upgrade_note {
             note.zeroize();
         }
+        if let Some(warning) = &mut self.backup_warning {
+            warning.zeroize();
+        }
     }
 }
 
@@ -946,6 +974,32 @@ enum BackupMode {
     /// not survive there; a stale backup is reported to
     /// the caller to warn about.
     SyncAfter,
+}
+
+/// What a persist left behind in `vault.dat.bak`. `Removed`
+/// and `RotationFailed`/`Stale` must be surfaced to the user:
+/// reporting plain success while the only backup copy was
+/// deleted (or left a generation behind) is how a later
+/// primary failure becomes unrecoverable without warning.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BackupOutcome {
+    /// `.bak` deliberately untouched (repair save, or no
+    /// primary existed to rotate).
+    Kept,
+    /// Previous primary rotated into `.bak`.
+    Rotated,
+    /// Rotation failed; `.bak` is older than one generation
+    /// back (or absent). The primary write still landed.
+    RotationFailed,
+    /// `.bak` synced to the new envelope.
+    Synced,
+    /// `.bak` could not be synced and was removed instead:
+    /// no stale backup remains, but there is no backup at all
+    /// until the next save rotates one in.
+    Removed,
+    /// `.bak` could not be synced or removed; the stale copy
+    /// is still on disk.
+    Stale,
 }
 
 pub struct VaultStore {
@@ -1183,6 +1237,26 @@ impl VaultStore {
                 .map(|s| s.params.below_floor())
                 .unwrap_or(false)
         };
+        if from_backup && (format_upgrade || slot_below_floor) {
+            // Defer the upgrade entirely. Persisting it now
+            // would rewrite BOTH files from the backup
+            // generation: the corrupt primary (the only copy
+            // that might still hold newer entries, recoverable
+            // by hand) and the good `.bak` this session came
+            // from — leaving two identical copies of the older
+            // generation and no fallback if the new write is
+            // itself damaged. The next ordinary save repairs
+            // the primary via the keep-backup path, and the
+            // upgrade runs at the following unlock, when a
+            // healthy primary exists to rotate.
+            crate::log::line("unlock upgrade deferred: session came from the backup copy");
+            session.upgrade_note = fallback_warning.map(|warning| {
+                format!(
+                    "{warning} A vault upgrade is also waiting and will run after your next save and unlock."
+                )
+            });
+            return;
+        }
         if !format_upgrade && !slot_below_floor {
             // A crash between the primary landing and the backup
             // sync can leave a weak/old-format envelope in
@@ -1255,8 +1329,8 @@ impl VaultStore {
         let written = self.persist_payload_sync_backup(session, &payload);
         // Transient full-payload copy: wipe it on both paths.
         wipe_json_value(&mut payload);
-        let backup_stale = match written {
-            Ok(backup_stale) => backup_stale,
+        let backup_outcome = match written {
+            Ok(outcome) => outcome,
             Err(_) => {
                 // Roll the session back to exactly what the disk
                 // still holds; the upgrade is retried next unlock.
@@ -1284,10 +1358,14 @@ impl VaultStore {
                 " Your unlock protection could not be strengthened this time; AetherVault will try again at the next unlock.",
             );
         }
-        if backup_stale {
-            note.push_str(
+        match backup_outcome {
+            BackupOutcome::Stale => note.push_str(
                 " But the backup copy (vault.dat.bak) could not be updated, so it may still hold the older, weaker protection. Delete vault.dat.bak next to the app yourself.",
-            );
+            ),
+            BackupOutcome::Removed => note.push_str(
+                " But the backup copy (vault.dat.bak) could not be updated and was removed, so there is no backup copy until your next save.",
+            ),
+            _ => {}
         }
         session.upgrade_note = Some(match fallback_warning {
             Some(warning) => format!("{warning} {note}"),
@@ -1311,7 +1389,7 @@ impl VaultStore {
     fn heal_stale_backup_with(
         &self,
         session: &Session,
-        sync: impl FnOnce(&[u8]) -> Result<()>,
+        sync: impl FnOnce(&[u8]) -> Result<BackupOutcome>,
     ) -> Option<String> {
         let bak = self.backup_path();
         let bak_env = self.read_envelope_from(&bak).ok()?;
@@ -1334,130 +1412,165 @@ impl VaultStore {
         if assert_envelope_belongs_to(&primary, &session.master_key).is_err() {
             return None;
         }
-        sync(&bytes).is_err().then(|| {
-            "The backup copy (vault.dat.bak) still holds older, weaker protection and could not be updated. Delete vault.dat.bak next to the app yourself."
-                .to_string()
-        })
+        match sync(&bytes) {
+            Ok(BackupOutcome::Synced) => None,
+            // Removed is not healed: the weak copy is gone,
+            // but so is the backup. Say which happened.
+            Ok(_) => Some(
+                "The backup copy (vault.dat.bak) held older, weaker protection and could not be updated, so it was removed. There is no backup copy until your next save."
+                    .to_string(),
+            ),
+            Err(_) => Some(
+                "The backup copy (vault.dat.bak) still holds older, weaker protection and could not be updated. Delete vault.dat.bak next to the app yourself."
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Fresh (temp, scratch) names for one rotation attempt.
+    /// Hidden `.*.tmp` names so `sweep_stale_temps` cleans up
+    /// if the rotation is interrupted. The suffix is 64 random
+    /// bits — a predictable name would let a pre-planted
+    /// symlink receive the vault bytes.
+    fn rotation_temp_names(dir: &Path) -> (PathBuf, PathBuf) {
+        let rand = crate::crypto::random_bytes::<8>();
+        let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+        (
+            dir.join(format!(
+                ".vault.dat.bak.{}.{suffix}.tmp",
+                std::process::id()
+            )),
+            dir.join(format!(
+                ".vault.dat.bak.old.{}.{suffix}.tmp",
+                std::process::id()
+            )),
+        )
+    }
+
+    /// One rotation attempt with caller-supplied temp names.
+    /// Never a moment with zero backups on disk: the current
+    /// .bak moves ASIDE to a scratch name, the new copy moves
+    /// in, and only then is the scratch deleted. If the
+    /// move-in fails, the scratch moves back. Every handle is
+    /// dropped before any rename (MoveFileExW opens the
+    /// replacement with share mode 0 — a still-open writer
+    /// handle fails its sharing check on every retry).
+    fn rotate_backup_attempt(&self, tmp: &Path, bak: &Path, scratch: &Path) -> std::io::Result<()> {
+        // Capped, create_new copy: never follow a planted
+        // symlink at the temp name, never read unbounded, and
+        // keep Unix permissions restrictive. The fsync runs
+        // through the WRITE handle (FlushFileBuffers on
+        // Windows requires write access; a read-only handle's
+        // sync silently did nothing there).
+        {
+            use std::io::Read;
+            let mut src = std::fs::File::open(&self.path)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut dst = opts.open(tmp)?;
+            let copied = std::io::copy(
+                &mut std::io::Read::by_ref(&mut src).take(MAX_VAULT_BYTES + 1),
+                &mut dst,
+            )?;
+            if copied > MAX_VAULT_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "vault file over the size limit",
+                ));
+            }
+            dst.sync_all()?;
+            // dst and src drop here, before any rename.
+        }
+        let had_bak = bak.exists();
+        if had_bak {
+            crate::platform::files::rename_write_through(bak, scratch)?;
+        }
+        match crate::platform::files::rename_write_through(tmp, bak) {
+            Ok(()) => {
+                if had_bak {
+                    let _ = std::fs::remove_file(scratch);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if had_bak {
+                    let _ = crate::platform::files::rename_write_through(scratch, bak);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Rotate the current vault into `vault.dat.bak` (fsynced)
     /// before the new vault is written. NEVER fails the save:
     /// on failure (locked/read-only .bak on Windows) the write
-    /// carries on with the previous backup intact.
-    fn rotate_backup(&self) {
+    /// carries on with the previous backup intact — but the
+    /// failure is REPORTED (`false`) so the caller can warn
+    /// that the backup is stale instead of staying silent.
+    fn rotate_backup(&self) -> bool {
         // The PRIMARY specifically: exists() also counts a
         // lone .bak, and there is nothing to rotate then.
         if !self.path.exists() {
-            return;
+            return true;
         }
         let bak = self.backup_path();
-        // Hidden `.*.tmp` name so `sweep_stale_temps` cleans up the
-        // temp if this rotation is interrupted or fails. The suffix
-        // is 64 random bits — a predictable name would let a
-        // pre-planted symlink receive the vault bytes.
         let dir = self
             .path
             .parent()
             .map(|d| d.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let rand = crate::crypto::random_bytes::<8>();
-        let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-        let tmp = dir.join(format!(
-            ".vault.dat.bak.{}.{suffix}.tmp",
-            std::process::id()
-        ));
-        let scratch = dir.join(format!(
-            ".vault.dat.bak.old.{}.{suffix}.tmp",
-            std::process::id()
-        ));
-        // Never a moment with zero backups on disk: the current
-        // .bak moves ASIDE to a scratch name, the new copy moves
-        // in, and only then is the scratch deleted. (The old
-        // shape deleted .bak first — a failed rename after that
-        // left no backup at all, silently.) If the move-in
-        // fails, the scratch moves back.
-        let attempt = |tmp: &Path, bak: &Path, scratch: &Path| -> std::io::Result<()> {
-            // Capped, create_new copy: never follow a planted
-            // symlink at the temp name, never read unbounded,
-            // and keep Unix permissions restrictive.
-            {
-                use std::io::Read;
-                let mut src = std::fs::File::open(&self.path)?;
-                let mut opts = std::fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                let mut dst = opts.open(tmp)?;
-                let copied = std::io::copy(
-                    &mut std::io::Read::by_ref(&mut src).take(MAX_VAULT_BYTES + 1),
-                    &mut dst,
-                )?;
-                if copied > MAX_VAULT_BYTES {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "vault file over the size limit",
-                    ));
-                }
-                dst.sync_all()?;
+        let mut rotated = false;
+        for attempt_no in 0..2 {
+            if attempt_no > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            // fsync through a WRITE handle. The old shape
-            // opened read-only and discarded the result —
-            // FlushFileBuffers on Windows requires write access,
-            // so the .bak copy was never actually fsynced there.
-            // A sync failure now fails the attempt (the previous
-            // backup is kept and the rotation retried) instead of
-            // silently landing an unflushed backup. The handle
-            // drops before the renames below.
-            {
-                let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
-                f.sync_all()?;
-            }
-            let had_bak = bak.exists();
-            if had_bak {
-                std::fs::rename(bak, scratch)?;
-            }
-            match std::fs::rename(tmp, bak) {
+            // UNIQUE temp names per attempt: the old shape
+            // retried with the same names, so a first attempt
+            // that stranded its temp (create_new) or its
+            // scratch (rename target exists on Windows) made
+            // the retry fail deterministically — the retry
+            // could never succeed exactly when it was needed.
+            let (tmp, scratch) = Self::rotation_temp_names(&dir);
+            match self.rotate_backup_attempt(&tmp, &bak, &scratch) {
                 Ok(()) => {
-                    if had_bak {
-                        let _ = std::fs::remove_file(scratch);
-                    }
-                    Ok(())
+                    rotated = true;
                 }
                 Err(e) => {
-                    if had_bak {
-                        let _ = std::fs::rename(scratch, bak);
-                    }
-                    Err(e)
+                    crate::log::line(&format!(
+                        "backup rotation attempt {} failed: {e}",
+                        attempt_no + 1
+                    ));
                 }
             }
-        };
-        if attempt(&tmp, &bak, &scratch).is_err() {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            if attempt(&tmp, &bak, &scratch).is_err() {
-                crate::log::line("backup rotation failed; previous backup kept if present");
+            let _ = std::fs::remove_file(&tmp);
+            // The scratch may hold the ONLY backup copy (the
+            // old .bak moved aside and both the move-in and
+            // the in-attempt restore failed). Reconcile before
+            // any retry: scratch is deleted only once a .bak
+            // is confirmed on disk; with no .bak it moves back.
+            reconcile_backup(&bak, &scratch);
+            if rotated {
+                break;
             }
         }
-        let _ = std::fs::remove_file(&tmp);
-        // The scratch may now hold the ONLY backup copy (both
-        // attempts failed after the old .bak moved aside and
-        // the in-attempt restore also failed). Deleting it
-        // unconditionally — as before — could leave zero
-        // backups. Reconcile instead: scratch is deleted only
-        // once a new .bak is confirmed on disk; if there is no
-        // .bak, the scratch moves back into place.
-        reconcile_backup(&bak, &scratch);
+        if !rotated {
+            crate::log::line("backup rotation failed; previous backup kept if present");
+        }
         // Best-effort directory fsync so the renames themselves
         // are durable where the OS supports it (Unix; Windows
-        // has no equivalent through std — see `atomic_write`).
+        // renames above are already write-through).
         #[cfg(unix)]
         {
             if let Ok(d) = std::fs::File::open(&dir) {
                 let _ = d.sync_all();
             }
         }
+        rotated
     }
 
     /// Persist a fully-built envelope: rotate backup, atomic write.
@@ -1471,16 +1584,25 @@ impl VaultStore {
     /// remove it if the sync cannot land. Err only when the old
     /// backup is still on disk afterwards — the one outcome a
     /// credential change must never report as success.
-    fn sync_backup(&self, bytes: &[u8]) -> Result<()> {
+    fn sync_backup(&self, bytes: &[u8]) -> Result<BackupOutcome> {
         let bak = self.backup_path();
         if atomic_write(&bak, bytes).is_ok() {
-            return Ok(());
+            return Ok(BackupOutcome::Synced);
+        }
+        // One retry before giving up on the backup: a scanner
+        // holding the file for a moment must not cost the
+        // backup copy (removal below is the fallback).
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if atomic_write(&bak, bytes).is_ok() {
+            return Ok(BackupOutcome::Synced);
         }
         if std::fs::remove_file(&bak).is_ok() || !bak.exists() {
             crate::log::line(
                 "backup copy could not be updated and was removed instead; no stale backup remains",
             );
-            return Ok(());
+            // Removed is NOT plain success: callers must warn
+            // that there is no backup until the next save.
+            return Ok(BackupOutcome::Removed);
         }
         Err(VaultError::Validation(
             "Nothing was changed: the backup copy (vault.dat.bak) could not be updated or removed, and finishing would leave the old credential working on that backup copy. Close any program using vault.dat.bak, or delete vault.dat.bak next to the app yourself, then try again."
@@ -1488,20 +1610,20 @@ impl VaultStore {
         ))
     }
 
-    /// Persist an envelope. Returns whether a STALE backup copy
-    /// remains on disk (only possible in `SyncAfter` mode, where
-    /// the primary has already landed and the caller must warn
-    /// instead of claiming a clean result).
+    /// Persist an envelope. Returns what happened to
+    /// `vault.dat.bak` so callers can warn about a stale,
+    /// removed, or un-rotated backup instead of claiming a
+    /// clean result.
     fn persist_envelope_inner(
         &self,
         env: &Envelope,
         mk: &MasterKey,
         mode: BackupMode,
-    ) -> Result<bool> {
+    ) -> Result<BackupOutcome> {
         if let Some(dir) = self.path.parent() {
             sweep_stale_temps(dir);
         }
-        let bytes = serialize_envelope(env, mk);
+        let bytes = serialize_envelope(env, mk)?;
         // Pre-write verification: parse and MAC-verify the exact
         // bytes about to land, in memory. Every deterministic
         // defect (bad serialization, wrong key binding) is
@@ -1531,10 +1653,15 @@ impl VaultStore {
         // runs BEFORE any backup sync, so a foreign primary is
         // refused with both files untouched.
         let rotate = self.check_primary_belongs(env, mk, mode == BackupMode::Rotate)?;
+        let mut outcome = BackupOutcome::Kept;
         match mode {
             BackupMode::Rotate => {
                 if rotate {
-                    self.rotate_backup();
+                    outcome = if self.rotate_backup() {
+                        BackupOutcome::Rotated
+                    } else {
+                        BackupOutcome::RotationFailed
+                    };
                 }
             }
             // credential rewrap syncs the backup FIRST. If
@@ -1545,7 +1672,7 @@ impl VaultStore {
             // what to fix. The old shape wrote the primary,
             // logged the backup failure, and reported success
             // while the old credential kept opening .bak.
-            BackupMode::SyncBefore => self.sync_backup(&bytes)?,
+            BackupMode::SyncBefore => outcome = self.sync_backup(&bytes)?,
             BackupMode::Keep | BackupMode::SyncAfter => {}
         }
         atomic_write(&self.path, &bytes)?;
@@ -1570,12 +1697,15 @@ impl VaultStore {
             // the strengthened/migrated envelope must also
             // replace the backup copy, or the weak envelope
             // survives there. The primary has landed, so a sync
-            // failure is reported to the caller as a stale
-            // backup to warn about — never as plain failure and
-            // never silently.
-            return Ok(self.sync_backup(&bytes).is_err());
+            // failure is reported to the caller as a stale (or
+            // removed) backup to warn about — never as plain
+            // failure and never silently.
+            return Ok(match self.sync_backup(&bytes) {
+                Ok(outcome) => outcome,
+                Err(_) => BackupOutcome::Stale,
+            });
         }
-        Ok(false)
+        Ok(outcome)
     }
 
     /// belongs-to gate for every write path. Returns whether
@@ -1639,27 +1769,32 @@ impl VaultStore {
     /// still holds the old one — the caller reports the
     /// failure, the old credential still opens the primary,
     /// and retrying the change re-syncs both copies.
-    fn persist_envelope_rewrap(&self, env: &Envelope, mk: &MasterKey) -> Result<()> {
+    fn persist_envelope_rewrap(&self, env: &Envelope, mk: &MasterKey) -> Result<BackupOutcome> {
         self.persist_envelope_inner(env, mk, BackupMode::SyncBefore)
-            .map(|_| ())
     }
 
     /// Encrypt a payload under the session MK with a fresh nonce
     /// and persist it with the session's slots.
-    fn persist_payload(&self, session: &mut Session, payload: &Value) -> Result<()> {
+    fn persist_payload(&self, session: &mut Session, payload: &Value) -> Result<BackupOutcome> {
         self.persist_payload_inner(session, payload, BackupMode::Rotate)
-            .map(|_| ())
     }
 
-    fn persist_payload_keep_backup(&self, session: &mut Session, payload: &Value) -> Result<()> {
+    fn persist_payload_keep_backup(
+        &self,
+        session: &mut Session,
+        payload: &Value,
+    ) -> Result<BackupOutcome> {
         self.persist_payload_inner(session, payload, BackupMode::Keep)
-            .map(|_| ())
     }
 
     /// Post-unlock upgrade persist: sync the backup to the
-    /// new envelope after the primary lands; returns whether a
-    /// stale (weak/old-format) backup remains to warn about.
-    fn persist_payload_sync_backup(&self, session: &mut Session, payload: &Value) -> Result<bool> {
+    /// new envelope after the primary lands; returns the
+    /// backup outcome to warn about when it is not clean.
+    fn persist_payload_sync_backup(
+        &self,
+        session: &mut Session,
+        payload: &Value,
+    ) -> Result<BackupOutcome> {
         self.persist_payload_inner(session, payload, BackupMode::SyncAfter)
     }
 
@@ -1668,7 +1803,7 @@ impl VaultStore {
         session: &mut Session,
         payload: &Value,
         mode: BackupMode,
-    ) -> Result<bool> {
+    ) -> Result<BackupOutcome> {
         // v3 rotates the generation id on every payload write:
         // the payload AAD binds it, so a payload from any other
         // write of this vault can never be spliced under this
@@ -1695,9 +1830,63 @@ impl VaultStore {
             crypto::encrypt(session.master_key.expose(), &json, &aad)?;
         env.payload_nonce = payload_nonce;
         env.ciphertext = ciphertext;
-        let backup_stale = self.persist_envelope_inner(&env, &session.master_key, mode)?;
+        let outcome = self.persist_envelope_inner(&env, &session.master_key, mode)?;
         session.generation = generation;
-        Ok(backup_stale)
+        Ok(outcome)
+    }
+
+    /// Record a backup outcome on the session for the UI to
+    /// surface. A clean outcome clears any earlier warning.
+    fn note_backup_outcome(session: &mut Session, outcome: BackupOutcome) {
+        session.backup_warning = match outcome {
+            BackupOutcome::Rotated | BackupOutcome::Synced => None,
+            BackupOutcome::Kept => session.backup_warning.take(),
+            BackupOutcome::RotationFailed => Some(
+                "Your changes saved, but the backup copy (vault.dat.bak) could not be updated, so it may be out of date. Check that no other program is using vault.dat.bak."
+                    .to_string(),
+            ),
+            BackupOutcome::Removed => Some(
+                "The backup copy (vault.dat.bak) could not be updated and was removed, so there is no backup copy until your next save."
+                    .to_string(),
+            ),
+            BackupOutcome::Stale => Some(
+                "The backup copy (vault.dat.bak) could not be updated, so it may still hold older data. Delete vault.dat.bak next to the app yourself."
+                    .to_string(),
+            ),
+        };
+        if let Some(warning) = &session.backup_warning {
+            crate::log::line(&format!("backup warning: {warning}"));
+        }
+    }
+
+    /// Sync `.bak` to the primary exactly as it stands,
+    /// after proving the primary belongs to this session.
+    /// Fresh create/restore uses this so the backup holds the
+    /// FINAL payload: creation persists an empty vault first
+    /// and the caller's first save then rotates that empty
+    /// vault into `.bak`, so without this sync a primary
+    /// failure right after setup/restore would "recover" an
+    /// empty vault and lose everything just restored.
+    pub(crate) fn sync_backup_to_primary(&self, session: &mut Session) {
+        let outcome = (|| -> Result<BackupOutcome> {
+            let bytes =
+                read_capped(&self.path, MAX_VAULT_BYTES).map_err(|e| io_at(&self.path, e))?;
+            if bytes.len() as u64 > MAX_VAULT_BYTES {
+                return Err(VaultError::CorruptVault(
+                    "Vault file is over the size limit.".into(),
+                ));
+            }
+            let env = parse_envelope(&bytes)?;
+            assert_envelope_belongs_to(&env, &session.master_key)?;
+            self.sync_backup(&bytes)
+        })();
+        match outcome {
+            Ok(outcome) => Self::note_backup_outcome(session, outcome),
+            Err(e) => {
+                crate::log::line(&format!("backup sync to primary failed: {e}"));
+                Self::note_backup_outcome(session, BackupOutcome::Stale);
+            }
+        }
     }
 
     /// Create a brand-new vault AND persist it. Returns the session
@@ -1748,6 +1937,7 @@ impl VaultStore {
             version: FORMAT_VERSION_V3,
             generation: [0u8; GENERATION_LEN],
             upgrade_note: None,
+            backup_warning: None,
         };
         // Persist with the fresh session; on failure the caller
         // gets the error and no session (nothing half-written —
@@ -1755,6 +1945,11 @@ impl VaultStore {
         let persisted = self.persist_payload(&mut session, &payload);
         wipe_json_value(&mut payload);
         persisted?;
+        // A fresh vault starts with a backup copy of itself,
+        // not with no backup until the second save. (The
+        // service re-syncs after the caller's final payload
+        // lands — see `sync_backup_to_primary`.)
+        self.sync_backup_to_primary(&mut session);
         Ok((session, recovery_key))
     }
 
@@ -1800,6 +1995,7 @@ impl VaultStore {
             version: env.version,
             generation: env.generation,
             upgrade_note: None,
+            backup_warning: None,
         })
     }
 
@@ -1849,6 +2045,7 @@ impl VaultStore {
             version: env.version,
             generation: env.generation,
             upgrade_note: None,
+            backup_warning: None,
         })
     }
 
@@ -2134,23 +2331,41 @@ impl VaultStore {
         // WITHOUT rotating — the primary on disk is the corrupt
         // one, and rotating it would overwrite the good `.bak`
         // this session came from.
+        // Serialize BEFORE the write: serializing after it
+        // landed could report failure for a save that is
+        // already on disk (and leave `save_failed` unset).
+        let payload_str = match serde_json::to_string(payload) {
+            Ok(text) => Zeroizing::new(text),
+            Err(e) => {
+                session.save_failed = true;
+                return Err(VaultError::Serialization(e.to_string()));
+            }
+        };
         let result = match self.check_disk_unchanged_for_save(session) {
             Err(e) => Err(e),
             Ok(()) if session.from_backup => self.persist_payload_keep_backup(session, payload),
             Ok(()) => self.persist_payload(session, payload),
         };
-        if let Err(e) = result {
-            session.save_failed = true;
-            return Err(e);
-        }
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                session.save_failed = true;
+                return Err(e);
+            }
+        };
         session.from_backup = false;
         session.save_failed = false;
-        let payload_str =
-            serde_json::to_string(payload).map_err(|e| VaultError::Serialization(e.to_string()))?;
-        session.last_payload = Zeroizing::new(payload_str);
+        Self::note_backup_outcome(session, outcome);
+        // The parsed cache is rebuilt from the serialized
+        // string instead of cloning the caller's Value: one
+        // engine-side copy, wiped when replaced (below) and
+        // on session drop, never a second clone dropped
+        // un-wiped.
+        let parsed = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+        session.last_payload = payload_str;
         // Wipe the replaced cache instead of just freeing it.
         wipe_json_value(&mut session.parsed_payload);
-        session.parsed_payload = payload.clone();
+        session.parsed_payload = parsed;
         Ok(())
     }
 
@@ -2186,13 +2401,29 @@ impl VaultStore {
         if !damaged_but_ours {
             assert_envelope_belongs_to(&env, &session.master_key)?;
         }
+        // Slot identity, not just generation: a credential
+        // rewrap REUSES the generation, so a password/recovery
+        // change made by another copy (or a sync rollback to a
+        // pre-rotation envelope) matches on generation while
+        // carrying different slots. Reusing that envelope
+        // would silently resurrect the rotated-out credential
+        // in the other slot — the exact failure the ordinary
+        // save guard already refuses. (Version alone is not
+        // identity: a stale session version with identical
+        // generation+slots is the L1 case, and reusing the
+        // envelope correctly re-syncs the session version.)
+        let slots_identical = slot_same(&env.password_slot, &session.password_slot)
+            && match (&env.recovery_slot, &session.recovery_slot) {
+                (Some(disk), Some(session_slot)) => slot_same(disk, session_slot),
+                (None, None) => true,
+                _ => false,
+            };
+        let identity_matches = env.generation == session.generation && slots_identical;
         // A generation match whose payload no longer decrypts
         // (bit rot in the ciphertext) is also rebuilt from the
         // session below: reusing it would only fail the persist
         // pre-verification and dead-end the credential change.
-        if env.generation == session.generation
-            && decrypt_payload_verify(&env, &session.master_key).is_ok()
-        {
+        if identity_matches && decrypt_payload_verify(&env, &session.master_key).is_ok() {
             return Ok(Envelope {
                 version: env.version,
                 generation: env.generation,
@@ -2205,7 +2436,7 @@ impl VaultStore {
                 header_mac: None,
             });
         }
-        if !from_backup && !damaged_but_ours && env.generation != session.generation {
+        if !from_backup && !damaged_but_ours && !identity_matches {
             return Err(VaultError::Validation(
                 "The vault file on disk has changed since you unlocked it, so nothing was changed. Lock AetherVault and unlock it again, then try again."
                     .into(),
@@ -2288,7 +2519,7 @@ impl VaultStore {
         // before the primary moves, and refuses the whole change
         // (nothing changed, user told) if the old backup cannot
         // be updated or removed.
-        self.persist_envelope_rewrap(&new_env, &session.master_key)?;
+        let outcome = self.persist_envelope_rewrap(&new_env, &session.master_key)?;
         session.password_slot = new_env.password_slot;
         session.recovery_slot = new_env.recovery_slot;
         // L1: session format state follows the envelope that
@@ -2297,6 +2528,7 @@ impl VaultStore {
         session.generation = new_env.generation;
         session.from_backup = false;
         session.unlocked_via_recovery = false;
+        Self::note_backup_outcome(session, outcome);
         self.throttle.reset();
         Ok(())
     }
@@ -2323,12 +2555,13 @@ impl VaultStore {
         // everywhere, not just primary, and a backup that cannot
         // be updated refuses the rotation before anything
         // changes (so the unshown new key is never half-live).
-        self.persist_envelope_rewrap(&new_env, &session.master_key)?;
+        let outcome = self.persist_envelope_rewrap(&new_env, &session.master_key)?;
         session.password_slot = new_env.password_slot;
         session.recovery_slot = new_env.recovery_slot;
         session.version = new_env.version;
         session.generation = new_env.generation;
         session.from_backup = false;
+        Self::note_backup_outcome(session, outcome);
         Ok(recovery_key)
     }
 
@@ -2354,6 +2587,11 @@ impl VaultStore {
         }
         if let Some(dir) = self.path.parent() {
             remaining.extend(sweep_temps_force(dir));
+            // Export temps beside the vault (both shapes):
+            // a stranded CSV temp is plaintext entries and a
+            // stranded recovery-sheet temp is a live recovery
+            // key — erase must not leave either behind.
+            remaining.extend(crate::platform::files::sweep_export_temps_force(dir));
         }
         if remaining.is_empty() {
             Ok(())
@@ -2475,7 +2713,64 @@ pub fn sweep_temps_force(dir: &Path) -> Vec<String> {
     remaining
 }
 
+/// Crash-mid-rotation reconciliation, run BEFORE any stale
+/// sweep: rotation moves the old `.bak` aside to a scratch
+/// name (`.vault.dat.bak.old.*.tmp`) and then moves the new
+/// copy in. A crash between those renames leaves NO `.bak`
+/// and the scratch holding the only backup copy — and the
+/// scratch matches the stale-temp shape, so the sweep used
+/// to delete the last backup. A stale scratch with no `.bak`
+/// beside it moves back into place instead. A FRESH scratch
+/// is left alone: a rotation may be in flight right now,
+/// with `.bak` momentarily moved aside.
+fn reconcile_crashed_rotation(dir: &Path) {
+    let bak = dir.join("vault.dat.bak");
+    if bak.exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(".vault.dat.bak.old.") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let stale = modified
+            .elapsed()
+            .map(|age| age >= std::time::Duration::from_secs(60))
+            .unwrap_or(false);
+        if stale {
+            candidates.push((modified, path));
+        }
+    }
+    // Oldest first: with several stranded scratches the
+    // earliest is the one a crash left; the rest are swept
+    // as ordinary stale temps once a `.bak` exists again.
+    candidates.sort();
+    if let Some((_, scratch)) = candidates.into_iter().next() {
+        if crate::platform::files::rename_write_through(&scratch, &bak).is_ok() {
+            crate::log::line(
+                "backup rotation crash recovered: scratch copy restored as vault.dat.bak",
+            );
+        }
+    }
+}
+
 pub fn sweep_stale_temps(dir: &Path) {
+    reconcile_crashed_rotation(dir);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -2520,22 +2815,22 @@ fn reconcile_backup(bak: &Path, scratch: &Path) {
     if bak.exists() {
         let _ = std::fs::remove_file(scratch);
     } else {
-        let _ = std::fs::rename(scratch, bak);
+        let _ = crate::platform::files::rename_write_through(scratch, bak);
     }
 }
 
 /// Atomic write: a unique temp in the same directory → write →
 /// fsync the temp file (handle dropped before the rename) →
-/// rename over the target → fsync the parent directory on Unix.
-/// Same-directory rename is atomic on NTFS and POSIX alike: a
-/// crash leaves the old or the new file, never a torn one.
-/// Durability honesty: on Windows there is no directory
-/// fsync and the rename is not write-through (no
-/// `MoveFileExW(MOVEFILE_WRITE_THROUGH)`), so after a power
-/// loss NTFS will usually keep the rename (metadata journaling)
-/// but is not forced to — the previous file may reappear. The
-/// temp file's DATA is always fsynced before the rename, on
-/// every platform.
+/// publish over the target → fsync the parent directory on
+/// Unix. Same-directory rename is atomic on NTFS and POSIX
+/// alike: a crash leaves the old or the new file, never a
+/// torn one. On Windows the publish is
+/// `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` (see
+/// `platform::files::rename_write_through`), so the rename
+/// itself is forced to disk — a power cut cannot resurrect
+/// the previous file after the new one was reported saved.
+/// The temp file's DATA is always fsynced before the rename,
+/// on every platform.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("write");
@@ -2586,18 +2881,22 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             return Err(e);
         }
     }
+    // Drop the writer handle BEFORE publishing:
+    // MoveFileExW opens the replacement with share mode 0, so
+    // a still-open handle fails the sharing check on every
+    // retry (the ReplaceFileW lesson).
     drop(f);
-    // Rename with retries: on Windows an antivirus scanner can
-    // hold a brand-new file for a few milliseconds and the first
-    // rename fails with a sharing violation, even though nothing
-    // is wrong (rotate_backup already retries for this reason).
-    let mut rename_result = std::fs::rename(&tmp, path);
+    // Publish with retries: on Windows an antivirus scanner
+    // can hold a brand-new file for a few milliseconds and
+    // the first attempt fails with a sharing violation, even
+    // though nothing is wrong.
+    let mut rename_result = crate::platform::files::rename_write_through(&tmp, path);
     for _ in 0..10 {
         if rename_result.is_ok() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
-        rename_result = std::fs::rename(&tmp, path);
+        rename_result = crate::platform::files::rename_write_through(&tmp, path);
     }
     if let Err(e) = rename_result {
         let _ = std::fs::remove_file(&tmp);
@@ -2773,6 +3072,9 @@ mod tests {
         let last = bytes.len() - 1;
         bytes[last] ^= 0xFF;
         std::fs::write(&store.path, &bytes).expect("corrupt");
+        // Fresh create leaves a backup copy; remove it so the
+        // fallback cannot mask the primary's verdict.
+        let _ = std::fs::remove_file(store.backup_path());
         let err = store.unlock_password("correct horse battery staple 9!");
         assert!(matches!(err, Err(VaultError::CorruptVault(_))));
     }
@@ -3056,6 +3358,9 @@ mod tests {
         let mut bytes = std::fs::read(&store.path).expect("read");
         bytes[10] ^= 0xFF;
         std::fs::write(&store.path, &bytes).expect("damage");
+        // Fresh create leaves a backup copy; remove it so the
+        // fallback cannot mask the primary's verdict.
+        let _ = std::fs::remove_file(store.backup_path());
         let err = store
             .unlock_password("correct horse battery staple 9!")
             .expect_err("damaged header must fail");
@@ -3114,6 +3419,9 @@ mod tests {
         let hash = crypto::header_hash(&bytes[..280]);
         bytes[280..312].copy_from_slice(&hash);
         std::fs::write(&store.path, &bytes).expect("tamper");
+        // Fresh create leaves a backup copy; remove it so the
+        // fallback cannot mask the primary's verdict.
+        let _ = std::fs::remove_file(store.backup_path());
         let started = std::time::Instant::now();
         let err = store
             .unlock_password("correct horse battery staple 9!")
@@ -3879,7 +4187,7 @@ mod tests {
         )
         .expect("weak slot");
         assert!(env.password_slot.params.below_floor());
-        let weak_bytes = serialize_envelope(&env, &session.master_key);
+        let weak_bytes = serialize_envelope(&env, &session.master_key).expect("serialize");
         std::fs::write(&store.path, &weak_bytes).expect("write weak primary");
         std::fs::write(store.backup_path(), &weak_bytes).expect("write weak bak");
         drop(session);
@@ -3928,7 +4236,7 @@ mod tests {
             weak_params(),
         )
         .expect("weak slot");
-        let weak_bytes = serialize_envelope(&env, &session.master_key);
+        let weak_bytes = serialize_envelope(&env, &session.master_key).expect("serialize");
         std::fs::write(&store.path, &weak_bytes).expect("write weak primary");
         std::fs::remove_file(store.backup_path()).expect("remove bak");
         std::fs::create_dir(store.backup_path()).expect("bak as directory");
@@ -4196,7 +4504,7 @@ mod tests {
             .expect("weak slot");
             std::fs::write(
                 store.backup_path(),
-                serialize_envelope(&env, &session.master_key),
+                serialize_envelope(&env, &session.master_key).expect("serialize"),
             )
             .expect("write weak bak");
         };
@@ -4379,5 +4687,242 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+    }
+    #[test]
+    fn fresh_create_backup_holds_the_created_vault() {
+        let store = temp_store("lanea-fresh-bak");
+        let (session, _) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        drop(session);
+        assert_eq!(
+            std::fs::read(&store.path).expect("primary"),
+            std::fs::read(store.backup_path()).expect("bak"),
+            "fresh vault starts with a backup copy of itself"
+        );
+        // And it actually unlocks when the primary is gone.
+        std::fs::remove_file(&store.path).expect("remove primary");
+        assert!(store
+            .unlock_password("correct horse battery staple 9!")
+            .is_ok());
+    }
+
+    #[test]
+    fn unlock_upgrade_deferred_when_from_backup() {
+        // Weak-slot backup + corrupt primary: the upgrade
+        // must NOT rewrite both files from the backup
+        // generation. Primary corrupt bytes and the good .bak
+        // stay exactly as they were; the next save repairs.
+        let store = temp_store("lanea-defer-upgrade");
+        let (mut session, _) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        store
+            .save(&mut session, &payload_with_title("T"))
+            .expect("save");
+        let mut env = store.read_envelope_from(&store.path).expect("read env");
+        env.password_slot = KeySlot::create_with_params(
+            "correct horse battery staple 9!",
+            session.master_key.expose(),
+            SLOT_PASSWORD_AAD,
+            weak_params(),
+        )
+        .expect("weak slot");
+        let weak_bytes = serialize_envelope(&env, &session.master_key).expect("serialize");
+        std::fs::write(store.backup_path(), &weak_bytes).expect("weak bak");
+        drop(session);
+        let corrupt = b"corrupt-primary-bytes".to_vec();
+        std::fs::write(&store.path, &corrupt).expect("corrupt primary");
+
+        let session = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect("unlock from backup");
+        assert!(session.from_backup, "still marked from_backup");
+        assert_eq!(
+            session.password_slot.params,
+            weak_params(),
+            "slot not strengthened yet"
+        );
+        let note = session.upgrade_note.clone().expect("note");
+        assert!(note.contains("backup copy"), "{note}");
+        assert!(note.contains("upgrade is also waiting"), "{note}");
+        assert_eq!(
+            std::fs::read(&store.path).expect("primary"),
+            corrupt,
+            "corrupt primary untouched by the deferred upgrade"
+        );
+        assert_eq!(
+            std::fs::read(store.backup_path()).expect("bak"),
+            weak_bytes,
+            "good backup untouched"
+        );
+    }
+
+    #[test]
+    fn rewrap_refuses_when_disk_slots_changed_under_same_generation() {
+        // Another copy rotated the recovery key: generation is
+        // reused by rewraps, so only slot identity catches it.
+        // Adopting that envelope would resurrect the old
+        // recovery slot in this session's password change.
+        let store = temp_store("lanea-rewrap-identity");
+        let (mut session, _) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        store
+            .save(&mut session, &payload_with_title("T"))
+            .expect("save");
+        let mut other = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect("other unlock");
+        store.rotate_recovery_key(&mut other).expect("other rotate");
+        drop(other);
+        let err = store
+            .change_password(
+                &mut session,
+                "correct horse battery staple 9!",
+                "brand new passphrase 42!",
+                false,
+            )
+            .expect_err("slot mismatch must refuse");
+        assert!(
+            err.to_string().contains("changed since you unlocked"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn v2_serializer_refuses_non_legacy_slots() {
+        let store = temp_store("lanea-v2-serializer");
+        let (session, _) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        let mut env = store.read_envelope_from(&store.path).expect("read env");
+        env.version = FORMAT_VERSION;
+        env.password_slot.params = KdfParams {
+            m_kib: 128 * 1024,
+            t: 3,
+            p: 4,
+        };
+        assert!(
+            serialize_envelope(&env, &session.master_key).is_err(),
+            "v2 cannot store non-LEGACY params; writing it would brick the slot"
+        );
+        env.password_slot.params = KdfParams::LEGACY;
+        if let Some(slot) = &mut env.recovery_slot {
+            slot.params = weak_params();
+        }
+        assert!(serialize_envelope(&env, &session.master_key).is_err());
+        if let Some(slot) = &mut env.recovery_slot {
+            slot.params = KdfParams::LEGACY;
+        }
+        assert!(serialize_envelope(&env, &session.master_key).is_ok());
+    }
+
+    #[test]
+    fn crashed_rotation_scratch_reconciles_before_sweep() {
+        let store = temp_store("lanea-scratch-reconcile");
+        let dir = store.path.parent().expect("dir").to_path_buf();
+        // Crash shape: no .bak, scratch holds the only backup.
+        // Make it stale by backdating via a fresh write + the
+        // reconcile's own age gate is 60 s, so simulate with
+        // filetime through touch -d when available; otherwise
+        // assert the fresh scratch is at least not swept.
+        let scratch = dir.join(".vault.dat.bak.old.999999.0123456789abcdef.tmp");
+        std::fs::write(&scratch, b"only backup copy").expect("scratch");
+        let _ = std::fs::remove_file(store.backup_path());
+        sweep_stale_temps(&dir);
+        assert!(
+            scratch.exists() || store.backup_path().exists(),
+            "fresh scratch is never swept"
+        );
+        // Backdate it: now the sweep must restore it as .bak
+        // instead of deleting the last backup.
+        let backdated = std::process::Command::new("touch")
+            .args(["-d", "2 minutes ago"])
+            .arg(&scratch)
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        if backdated {
+            sweep_stale_temps(&dir);
+            assert_eq!(
+                std::fs::read(store.backup_path()).expect("restored bak"),
+                b"only backup copy"
+            );
+            assert!(!scratch.exists());
+        }
+        let _ = std::fs::remove_file(store.backup_path());
+        let _ = std::fs::remove_file(&scratch);
+    }
+
+    #[test]
+    fn erase_force_sweeps_export_temps_both_shapes() {
+        let store = temp_store("lanea-erase-export-temps");
+        let (session, _) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        drop(session);
+        let dir = store.path.parent().expect("dir").to_path_buf();
+        let marked = dir.join(".aethervault-tmp-999999-0123456789abcdef-export.csv");
+        let legacy = dir.join(".aethervault-recovery-key.txt.tmp-999999-0");
+        let foreign = dir.join(".notes.tmp-999999-1");
+        for f in [&marked, &legacy, &foreign] {
+            std::fs::write(f, b"secret").expect("temp");
+        }
+        store.erase().expect("erase");
+        assert!(!marked.exists(), "marked export temp erased");
+        assert!(!legacy.exists(), "legacy export temp erased");
+        assert!(foreign.exists(), "foreign file untouched");
+        let _ = std::fs::remove_file(&foreign);
+    }
+
+    #[test]
+    fn rotation_retry_with_unique_temps_succeeds_after_stranded_temp() {
+        // First attempt's temp name is pre-planted (create_new
+        // refuses); a retry reusing the same names could never
+        // succeed. Fresh names per attempt fix it.
+        let store = temp_store("lanea-rotation-retry");
+        let (mut session, _) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        store
+            .save(&mut session, &payload_with_title("A"))
+            .expect("save A");
+        let primary_a = std::fs::read(&store.path).expect("primary A");
+        let dir = store.path.parent().expect("dir").to_path_buf();
+        let (tmp, scratch) = VaultStore::rotation_temp_names(&dir);
+        std::fs::write(&tmp, b"planted").expect("plant temp");
+        assert!(
+            store
+                .rotate_backup_attempt(&tmp, &store.backup_path(), &scratch)
+                .is_err(),
+            "planted temp refuses the attempt"
+        );
+        let _ = std::fs::remove_file(&tmp);
+        assert!(store.rotate_backup(), "rotation succeeds on retry shape");
+        assert_eq!(std::fs::read(store.backup_path()).expect("bak"), primary_a);
+    }
+
+    #[test]
+    fn sync_backup_removed_outcome_warns_on_session() {
+        // .bak is a directory: atomic sync cannot land, but
+        // remove_file also fails on a directory, so this is
+        // the Stale/Err shape. For Removed, make .bak a file
+        // in a read-only... root bypasses permissions, so
+        // exercise the outcome->warning mapping directly.
+        let store = temp_store("lanea-removed-warning");
+        let (mut session, _) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        VaultStore::note_backup_outcome(&mut session, BackupOutcome::Removed);
+        let warning = session.backup_warning.clone().expect("warning");
+        assert!(warning.contains("no backup copy"), "{warning}");
+        VaultStore::note_backup_outcome(&mut session, BackupOutcome::RotationFailed);
+        assert!(session
+            .backup_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("out of date")));
+        VaultStore::note_backup_outcome(&mut session, BackupOutcome::Rotated);
+        assert!(session.backup_warning.is_none(), "clean outcome clears");
     }
 }

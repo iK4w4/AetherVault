@@ -4,7 +4,7 @@
 
 use super::csv::{parse_rows, Columns};
 use super::time::parse_imported_time_str;
-use super::{check_size, field, normalize_totp, ImportResult, Imported};
+use super::{check_size, field, normalize_expiry, normalize_totp, ImportResult, Imported};
 use crate::logic::ids::{new_id, now_ms};
 use crate::logic::validate::has_no_visible_characters;
 use crate::model::{Category, VaultEntry};
@@ -86,6 +86,122 @@ fn hostname(url: &str) -> Option<String> {
     Some(host.to_lowercase())
 }
 
+/// A LastPass secure note's structured body. LastPass packs
+/// typed notes into the `extra` cell as `NoteType:Credit Card`
+/// followed by `Key:Value` lines (card number, security code,
+/// bank account number, passport number, …). Landing that blob
+/// in plain notes put every secret in it into search; instead a
+/// credit card becomes a Card entry with real card slots and
+/// every other type's pairs become hidden custom fields.
+struct StructuredNote {
+    is_card: bool,
+    fields: Vec<crate::model::CustomField>,
+    cardholder: String,
+    number: String,
+    expiry: String,
+    cvv: String,
+    pin: String,
+}
+
+fn parse_lastpass_structured(notes: &str) -> Option<StructuredNote> {
+    let mut lines = notes.lines();
+    let first = lines.next()?.trim();
+    let note_type = first
+        .strip_prefix("NoteType:")
+        .or_else(|| first.strip_prefix("notetype:"))?
+        .trim()
+        .to_string();
+    // Key:Value pairs; a line with no plausible key continues
+    // the previous value (multi-line Notes), and free text
+    // before the first pair is kept as its own pair.
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        let key_end = line.find(':').filter(|&i| {
+            let key = &line[..i];
+            !key.is_empty()
+                && key.len() <= 48
+                && key.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && key.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, ' ' | '/' | '(' | ')' | '&' | '-' | '\'')
+                })
+        });
+        match key_end {
+            Some(i) => pairs.push((
+                line[..i].trim().to_string(),
+                line[i + 1..].trim().to_string(),
+            )),
+            None if !line.trim().is_empty() => match pairs.last_mut() {
+                Some((_, value)) => {
+                    if !value.is_empty() {
+                        value.push('\n');
+                    }
+                    value.push_str(line.trim());
+                }
+                None => pairs.push(("Note".to_string(), line.trim().to_string())),
+            },
+            None => {}
+        }
+    }
+    let lower_type = note_type.to_lowercase();
+    let has = |keys: &[&str]| {
+        pairs
+            .iter()
+            .any(|(k, v)| keys.contains(&k.to_lowercase().as_str()) && !v.is_empty())
+    };
+    let is_card = lower_type.contains("credit card")
+        || (has(&["number", "card number"])
+            && has(&["security code", "cvv", "expiration date", "expiry date"]));
+    let mut out = StructuredNote {
+        is_card,
+        fields: Vec::new(),
+        cardholder: String::new(),
+        number: String::new(),
+        expiry: String::new(),
+        cvv: String::new(),
+        pin: String::new(),
+    };
+    if !is_card && !note_type.is_empty() && lower_type != "generic" {
+        out.fields
+            .push(field("Note type", note_type.clone(), false));
+    }
+    for (key, value) in pairs {
+        if has_no_visible_characters(&value) {
+            continue;
+        }
+        let slot = if is_card {
+            match key.to_lowercase().as_str() {
+                "name on card" | "cardholder name" | "cardholder" => Some(&mut out.cardholder),
+                "number" | "card number" => Some(&mut out.number),
+                "expiration date" | "expiry date" | "expiration" | "expiry" => {
+                    Some(&mut out.expiry)
+                }
+                "security code" | "cvv" | "cvc" => Some(&mut out.cvv),
+                "pin" => Some(&mut out.pin),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match slot {
+            Some(slot) if slot.is_empty() => *slot = value,
+            // A duplicate slot value, the card brand, and every
+            // non-card pair: hidden, except the brand, which
+            // the detail view shows in plain text for cards
+            // imported from everywhere else too.
+            _ if is_card && key.eq_ignore_ascii_case("type") => {
+                out.fields.push(field("Brand", value, false));
+            }
+            _ => out.fields.push(field(key, value, true)),
+        }
+    }
+    if is_card && !out.expiry.is_empty() {
+        out.expiry = normalize_expiry(&out.expiry);
+    }
+    Some(out)
+}
+
 pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
     if raw.trim().is_empty() {
@@ -100,7 +216,41 @@ pub fn import(raw: &str) -> Imported {
         return Err("That CSV file doesn't match a LastPass, KeePassXC, Chrome, Firefox, Dashlane, or Safari export. Bitwarden and 1Password have their own options in the list above.".into());
     };
     let now = now_ms();
-    let (mut entries, mut skipped) = (Vec::new(), Vec::new());
+    // Columns the mapping consumes, built once: the extra-column
+    // sweep below is a HashSet lookup per header, not a linear
+    // scan of a Vec rebuilt for every row.
+    let mut consumed: std::collections::HashSet<&str> = [
+        "username",
+        "password",
+        "url",
+        "timecreated",
+        "timelastused",
+        "timepasswordchanged",
+        "created",
+        "last modified",
+        "totp seed",
+        "totpseed",
+        "totp_seed",
+        "otp seed",
+        "totp settings",
+    ]
+    .into_iter()
+    .collect();
+    for k in [map.title, map.notes, map.totp, map.group, map.fav] {
+        if !k.is_empty() {
+            consumed.insert(k);
+        }
+    }
+    match map.kind {
+        // Icon is KeePassXC's own artwork, not user data.
+        Kind::KeePassXc => {
+            consumed.insert("icon");
+        }
+        Kind::Firefox => consumed.extend(["httprealm", "formactionorigin"]),
+        Kind::Dashlane => consumed.extend(["username2", "username3"]),
+        _ => {}
+    }
+    let (mut entries, mut skipped, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
     for (i, r) in rows.iter().enumerate().skip(1) {
         let g = |k: &str| {
             if k.is_empty() {
@@ -142,7 +292,7 @@ pub fn import(raw: &str) -> Imported {
         // space, BOM, ...) is no title at all — `trim` misses
         // them, so the old `is_empty` check kept the invisible
         // title and the entry landed with a title nobody can see,
-        // the same hole the editor closed in run 28. Fall back to
+        // the same hole the editor closed earlier. Fall back to
         // the host / URL / "Imported Login" instead.
         if has_no_visible_characters(&title) {
             title = match hostname(&url) {
@@ -156,7 +306,7 @@ pub fn import(raw: &str) -> Imported {
         // space, BOM, ...) is not a tag — `trim` misses them, so
         // the old check kept it and the entry landed with an
         // invisible tag chip, unseeable and unremovable by name;
-        // same hole the editor closed for typed tags in run 30.
+        // same hole the editor closed for typed tags earlier.
         let group = if has_no_visible_characters(&group) {
             String::new()
         } else {
@@ -203,16 +353,47 @@ pub fn import(raw: &str) -> Imported {
         // KeePassXC TOTP Settings ("60;8" or with algorithm):
         // fold them into an otpauth URI so codes use the right
         // period/digits instead of silently using defaults.
+        // Settings that cannot be folded exactly — no seed to
+        // attach them to, the TOTP cell already an otpauth URI
+        // (whose own parameters win), an out-of-range or
+        // unreadable part, extra parts — are preserved as a
+        // hidden field with a warning, never dropped because
+        // the column counts as "consumed".
         let totp_settings = g("totp settings");
-        if !totp_value.trim().is_empty()
-            && !totp_value.trim().starts_with("otpauth://")
-            && !totp_settings.trim().is_empty()
-        {
+        let mut preserved_totp_settings = false;
+        if !has_no_visible_characters(&totp_settings) {
             let parts: Vec<&str> = totp_settings.split(';').map(str::trim).collect();
-            let period = parts.first().and_then(|v| v.parse::<u32>().ok());
-            let digits = parts.get(1).and_then(|v| v.parse::<u32>().ok());
-            let algorithm = parts.get(2).map(|v| v.to_uppercase());
-            if period.is_some() || digits.is_some() || algorithm.is_some() {
+            let period = match parts.first() {
+                Some(v) if !v.is_empty() => {
+                    v.parse::<u32>().ok().filter(|p| (1..=86400).contains(p))
+                }
+                _ => None,
+            };
+            let digits = match parts.get(1) {
+                Some(v) if !v.is_empty() => v.parse::<u32>().ok().filter(|d| (6..=8).contains(d)),
+                _ => None,
+            };
+            let algorithm = match parts.get(2) {
+                Some(v) if !v.is_empty() => {
+                    let a: String = v
+                        .to_uppercase()
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                    matches!(a.as_str(), "SHA1" | "SHA256" | "SHA512").then_some(a)
+                }
+                _ => None,
+            };
+            let part_ok =
+                |idx: usize, parsed: bool| parts.get(idx).is_none_or(|v| v.is_empty()) || parsed;
+            let foldable = !totp_value.trim().is_empty()
+                && !totp_value.trim().to_lowercase().starts_with("otpauth://")
+                && parts.len() <= 3
+                && part_ok(0, period.is_some())
+                && part_ok(1, digits.is_some())
+                && part_ok(2, algorithm.is_some())
+                && (period.is_some() || digits.is_some() || algorithm.is_some());
+            if foldable {
                 let mut uri = format!(
                     "otpauth://totp/Imported?secret={}",
                     totp_value.trim().replace(' ', "")
@@ -223,13 +404,22 @@ pub fn import(raw: &str) -> Imported {
                 if let Some(digits) = digits {
                     uri.push_str(&format!("&digits={digits}"));
                 }
-                if let Some(algorithm) = algorithm.filter(|a| !a.is_empty()) {
+                if let Some(algorithm) = algorithm {
                     uri.push_str(&format!("&algorithm={algorithm}"));
                 }
                 totp_value = uri;
+            } else {
+                preserved_totp_settings = true;
             }
         }
         let mut extra = Vec::new();
+        if preserved_totp_settings {
+            extra.push(field("TOTP Settings", totp_settings.clone(), true));
+            warnings.push(format!(
+                "\"{title}\" was imported, but its TOTP settings ({}) couldn't be applied to its 2FA secret. They are kept as a hidden field on the entry.",
+                totp_settings.trim()
+            ));
+        }
         if !totp_from_seed && !seed.is_empty() && seed.trim() != totp_value.trim() {
             extra.push(field("TOTP Seed", seed.clone(), true));
         }
@@ -255,65 +445,17 @@ pub fn import(raw: &str) -> Imported {
         // Preserve everything the mapping does not consume:
         // unknown columns, duplicate headers (2nd+ occurrence —
         // Columns::get only ever reads the first), and cells
-        // beyond the header row. Sensitive-looking columns are
-        // hidden so they stay out of search.
+        // beyond the header row. Unknown extras are hidden by
+        // default: the importer cannot know a column it does
+        // not recognise is safe to index, and a duplicate of a
+        // known column may hold the secret the first one did
+        // not. Known mapped extras (HTTP realm, secondary
+        // usernames) stay visible below.
         {
-            let mut consumed: Vec<&str> = vec![
-                "username",
-                "password",
-                "url",
-                "timecreated",
-                "timelastused",
-                "timepasswordchanged",
-                "created",
-                "last modified",
-                "totp seed",
-                "totpseed",
-                "totp_seed",
-                "otp seed",
-                "totp settings",
-            ];
-            for k in [map.title, map.notes, map.totp, map.group, map.fav] {
-                if !k.is_empty() {
-                    consumed.push(k);
-                }
-            }
-            match map.kind {
-                // Icon is KeePassXC's own artwork, not user data.
-                Kind::KeePassXc => consumed.push("icon"),
-                Kind::Firefox => consumed.extend(["httprealm", "formactionorigin"]),
-                Kind::Dashlane => consumed.extend(["username2", "username3"]),
-                _ => {}
-            }
-            let sensitive = |lower: &str| {
-                [
-                    "password",
-                    "totp",
-                    "otp",
-                    "secret",
-                    "pin",
-                    "cvv",
-                    "recovery",
-                    "backup",
-                    "key",
-                    "token",
-                    "passphrase",
-                    "seed",
-                    "ssn",
-                    "passport",
-                    "license",
-                    "card",
-                    "auth",
-                    "answer",
-                ]
-                .iter()
-                .any(|n| lower.contains(n))
-            };
-            let mut seen: Vec<&str> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for (idx, (lower, orig)) in cols.headers().enumerate() {
-                let duplicate = seen.contains(&lower);
-                seen.push(lower);
-                if !duplicate && consumed.contains(&lower) {
+                let duplicate = !seen.insert(lower);
+                if !duplicate && consumed.contains(lower) {
                     continue;
                 }
                 let v = r.get(idx).cloned().unwrap_or_default();
@@ -332,7 +474,7 @@ pub fn import(raw: &str) -> Imported {
                 } else {
                     orig.to_string()
                 };
-                extra.push(field(label, v, sensitive(lower)));
+                extra.push(field(label, v, true));
             }
             for (idx, v) in r.iter().enumerate().skip(cols.headers().count()) {
                 if !has_no_visible_characters(v) {
@@ -364,6 +506,13 @@ pub fn import(raw: &str) -> Imported {
                 extra.push(field("Third username", u3, false));
             }
         }
+        // LastPass structured secure notes (NoteType:…) become
+        // a Card or hidden fields, never a searchable notes blob.
+        let structured = if map.kind == Kind::LastPass {
+            parse_lastpass_structured(&notes_cell)
+        } else {
+            None
+        };
         let time = |k: &str| {
             if cols.has(k) {
                 parse_imported_time_str(&g(k))
@@ -381,7 +530,9 @@ pub fn import(raw: &str) -> Imported {
             .unwrap_or(created);
         let pw_updated = time("timepasswordchanged").unwrap_or(updated);
         let mut e = VaultEntry::new(
-            if note_only || lastpass_note {
+            if structured.as_ref().is_some_and(|s| s.is_card) {
+                Category::Card
+            } else if note_only || lastpass_note || structured.is_some() {
                 Category::Note
             } else {
                 Category::Login
@@ -396,8 +547,22 @@ pub fn import(raw: &str) -> Imported {
         } else {
             vec![group]
         };
-        e.notes = notes_cell;
+        e.notes = if structured.is_some() {
+            String::new()
+        } else {
+            notes_cell
+        };
         e.custom_fields = extra;
+        if let Some(structured) = structured {
+            e.custom_fields.extend(structured.fields);
+            e.cardholder_name = structured.cardholder;
+            e.card_number = structured.number;
+            e.card_expiry = Some(structured.expiry);
+            e.card_cvv = Some(structured.cvv);
+            if !structured.pin.is_empty() {
+                e.card_pin = Some(structured.pin);
+            }
+        }
         e.username = username;
         e.password = Some(password);
         e.url = if lastpass_note { String::new() } else { url };
@@ -410,7 +575,7 @@ pub fn import(raw: &str) -> Imported {
     Ok(ImportResult {
         entries,
         skipped,
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -794,5 +959,115 @@ mod tests {
         assert_eq!(r.entries[0].created_at, 1609459200000);
         assert_eq!(r.entries[0].updated_at, 1640995200000);
         assert_eq!(r.entries[0].password_updated_at, Some(1625097600000));
+    }
+
+    #[test]
+    fn lastpass_structured_credit_card_becomes_card_not_notes() {
+        let r = run(&[
+            "url,username,password,extra,name,grouping,fav",
+            "http://sn,,,\"NoteType:Credit Card\nName on Card:Ada Lovelace\nType:Visa\nNumber:4111111111111111\nSecurity Code:321\nStart Date:01/2024\nExpiration Date:12/2030\nNotes:main card\",My Card,,0",
+        ]);
+        let e = &r.entries[0];
+        assert_eq!(e.category, Category::Card);
+        assert_eq!(e.cardholder_name, "Ada Lovelace");
+        assert_eq!(e.card_number, "4111111111111111");
+        assert_eq!(e.card_cvv.as_deref(), Some("321"));
+        assert_eq!(e.card_expiry.as_deref(), Some("12/30"));
+        assert!(
+            e.notes.is_empty(),
+            "structured blob in notes: {:?}",
+            e.notes
+        );
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Brand" && f.value == "Visa" && !f.hidden));
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Notes" && f.value == "main card" && f.hidden));
+    }
+
+    #[test]
+    fn lastpass_structured_bank_account_becomes_hidden_fields() {
+        let r = run(&[
+            "url,username,password,extra,name,grouping,fav",
+            "http://sn,,,\"NoteType:Bank Account\nBank Name:Example Bank\nAccount Number:123456789\nRouting Number:021000021\nPin:9876\nNotes:joint\nsecond line\",Bank,,0",
+        ]);
+        let e = &r.entries[0];
+        assert_eq!(e.category, Category::Note);
+        assert!(e.notes.is_empty());
+        for (label, value) in [
+            ("Account Number", "123456789"),
+            ("Routing Number", "021000021"),
+            ("Pin", "9876"),
+            ("Bank Name", "Example Bank"),
+        ] {
+            assert!(
+                e.custom_fields
+                    .iter()
+                    .any(|f| f.label == label && f.value == value && f.hidden),
+                "{label}"
+            );
+        }
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Notes" && f.value == "joint\nsecond line" && f.hidden));
+    }
+
+    #[test]
+    fn keepass_totp_settings_that_cannot_fold_are_preserved_with_warning() {
+        // Settings with no seed, settings beside an otpauth URI,
+        // and unreadable settings all used to vanish (the column
+        // is "consumed").
+        for (totp, settings) in [
+            ("", "60;8"),
+            ("otpauth://totp/X?secret=JBSWY3DPEHPK3PXP", "60;8"),
+            ("JBSWY3DPEHPK3PXP", "abc;def"),
+            ("JBSWY3DPEHPK3PXP", "0;5"),
+            ("JBSWY3DPEHPK3PXP", "30;6;SHA256;extra"),
+        ] {
+            let r = run(&[
+                "Group,Title,Username,Password,URL,Notes,TOTP,TOTP Settings",
+                &format!("Web,K Site,kuser,kpass,https://k.example.com,,{totp},{settings}"),
+            ]);
+            let e = &r.entries[0];
+            assert!(
+                e.custom_fields
+                    .iter()
+                    .any(|f| f.label == "TOTP Settings" && f.value == settings && f.hidden),
+                "{totp} {settings}"
+            );
+            assert_eq!(r.warnings.len(), 1, "{totp} {settings}");
+            assert!(r.warnings[0].contains("TOTP settings"));
+        }
+        // Foldable settings still fold, algorithm normalised.
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP,TOTP Settings",
+            "Web,K Site,kuser,kpass,https://k.example.com,,JBSWY3DPEHPK3PXP,60;8;SHA-256",
+        ]);
+        assert!(r.entries[0].totp().contains("period=60"));
+        assert!(r.entries[0].totp().contains("digits=8"));
+        assert!(r.entries[0].totp().contains("algorithm=SHA256"));
+        assert!(r.warnings.is_empty());
+    }
+
+    #[test]
+    fn unknown_extra_columns_are_hidden_by_default() {
+        let r = run(&[
+            "name,url,username,password,note,Mystery Column,note",
+            "C Site,https://c.example.com,cuser,cpass,first,mystery-value,second note",
+        ]);
+        let e = &r.entries[0];
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Mystery Column" && f.value == "mystery-value" && f.hidden));
+        // A duplicate of a known column is an unknown extra too.
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "note" && f.value == "second note" && f.hidden));
     }
 }

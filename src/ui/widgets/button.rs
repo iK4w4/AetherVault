@@ -38,6 +38,7 @@ pub struct Button<'a> {
     icon_color: Option<Color32>,
     width: Option<f32>,
     enabled: bool,
+    focusable: bool,
     pressed: bool,
     tooltip: Option<&'a str>,
     trailing_icon: bool,
@@ -59,6 +60,7 @@ impl<'a> Button<'a> {
             icon_color: None,
             width: None,
             enabled: true,
+            focusable: true,
             pressed: false,
             tooltip: None,
             trailing_icon: false,
@@ -131,6 +133,12 @@ impl<'a> Button<'a> {
         self.enabled = e;
         self
     }
+    /// Roving-tabindex groups: only the group's tab stop stays
+    /// focusable; the rest still take mouse clicks.
+    pub fn focusable(mut self, f: bool) -> Self {
+        self.focusable = f;
+        self
+    }
     pub fn pressed(mut self, p: bool) -> Self {
         self.pressed = p;
         self
@@ -188,7 +196,7 @@ impl<'a> Button<'a> {
         let (rect, resp) = ui.allocate_exact_size(
             Vec2::new(w, self.height),
             if self.enabled {
-                Sense::click()
+                super::group_sense(self.focusable)
             } else {
                 Sense::hover()
             },
@@ -199,13 +207,15 @@ impl<'a> Button<'a> {
             self.enabled,
             &self.accessible_name(),
         );
-        self.paint(ui, th, rect, &resp);
+        let elided = self.paint(ui, th, rect, &resp);
         let resp = if self.enabled {
             resp.on_hover_cursor(CursorIcon::PointingHand)
         } else {
             resp
         };
-        if let Some(t) = self.tooltip {
+        // An elided label offers its full text; an explicit
+        // tooltip always wins.
+        if let Some(t) = self.tooltip.or(elided.then_some(self.label)) {
             tooltip::show(ui, th, &resp, t, false);
         }
         resp
@@ -217,7 +227,7 @@ impl<'a> Button<'a> {
             rect,
             id,
             if self.enabled {
-                Sense::click()
+                super::group_sense(self.focusable)
             } else {
                 Sense::hover()
             },
@@ -228,19 +238,20 @@ impl<'a> Button<'a> {
             self.enabled,
             &self.accessible_name(),
         );
-        self.paint(ui, th, rect, &resp);
+        let elided = self.paint(ui, th, rect, &resp);
         let resp = if self.enabled {
             resp.on_hover_cursor(CursorIcon::PointingHand)
         } else {
             resp
         };
-        if let Some(t) = self.tooltip {
+        if let Some(t) = self.tooltip.or(elided.then_some(self.label)) {
             tooltip::show(ui, th, &resp, t, false);
         }
         resp
     }
 
-    fn paint(&self, ui: &Ui, th: &Theme, rect: Rect, resp: &Response) {
+    /// Returns whether the label elided inside `rect`.
+    fn paint(&self, ui: &Ui, th: &Theme, rect: Rect, resp: &Response) -> bool {
         let hovered = self.enabled && resp.hovered();
         let down = self.enabled && (resp.is_pointer_button_down_on() || self.pressed);
         let lift =
@@ -251,60 +262,72 @@ impl<'a> Button<'a> {
             };
         let rect = rect.translate(Vec2::new(0.0, lift));
         let painter = ui.painter().clone();
-        let mut painter = painter;
-        if !self.enabled {
-            painter.multiply_opacity(0.48);
-        }
-        let glow = match self.kind {
-            Kind::Primary => Some(th.accent),
-            Kind::Danger => Some(th.danger),
-            _ => None,
+        // Disabled is explicit colours, never an opacity wash:
+        // a wash's contrast depends on whatever is underneath,
+        // and it faded the surface and shadows along with the text.
+        let glow = if self.enabled {
+            match self.kind {
+                Kind::Primary => Some(th.accent),
+                Kind::Danger => Some(th.danger),
+                _ => None,
+            }
+        } else {
+            None
         };
         if !down && matches!(self.kind, Kind::Neu | Kind::Primary | Kind::Danger) {
             painter.add(neu::button_depth(th, rect, self.radius, glow, hovered));
         }
-        let (fg, icon_fg) = match self.kind {
-            Kind::Neu => {
-                neu::surface(
-                    &painter,
-                    th,
-                    rect,
-                    self.radius,
-                    if down {
-                        Depth::InsetSm
+        let (fg, icon_fg) = if !self.enabled {
+            if matches!(self.kind, Kind::Neu | Kind::Primary | Kind::Danger) {
+                neu::surface(&painter, th, rect, self.radius, Depth::InsetSm, th.bg);
+            }
+            (th.disabled, th.disabled)
+        } else {
+            match self.kind {
+                Kind::Neu => {
+                    neu::surface(
+                        &painter,
+                        th,
+                        rect,
+                        self.radius,
+                        if down {
+                            Depth::InsetSm
+                        } else {
+                            Depth::RaisedSm
+                        },
+                        th.bg,
+                    );
+                    (
+                        self.text_color.unwrap_or(th.text),
+                        self.icon_color.or(self.text_color).unwrap_or(th.text),
+                    )
+                }
+                Kind::Primary => {
+                    let fill = if hovered { th.accent_hover } else { th.accent };
+                    neu::primary(&painter, th, rect, self.radius, fill, down);
+                    (th.on_accent, th.on_accent)
+                }
+                Kind::Danger => {
+                    neu::surface(&painter, th, rect, self.radius, Depth::RaisedSm, th.danger);
+                    (th.on_danger, th.on_danger)
+                }
+                Kind::Ghost => {
+                    let c = if hovered {
+                        th.text
                     } else {
-                        Depth::RaisedSm
-                    },
-                    th.bg,
-                );
-                (
-                    self.text_color.unwrap_or(th.text),
-                    self.icon_color.or(self.text_color).unwrap_or(th.text),
-                )
-            }
-            Kind::Primary => {
-                let fill = if hovered { th.accent_hover } else { th.accent };
-                neu::primary(&painter, th, rect, self.radius, fill, down);
-                (th.on_accent, th.on_accent)
-            }
-            Kind::Danger => {
-                neu::surface(&painter, th, rect, self.radius, Depth::RaisedSm, th.danger);
-                (th.on_danger, th.on_danger)
-            }
-            Kind::Ghost => {
-                let c = if hovered {
-                    th.text
-                } else {
-                    self.text_color.unwrap_or(th.muted)
-                };
-                (c, self.icon_color.unwrap_or(c))
-            }
-            Kind::Link => {
-                let c = self.text_color.unwrap_or(th.accent);
-                (c, self.icon_color.unwrap_or(c))
+                        self.text_color.unwrap_or(th.muted)
+                    };
+                    (c, self.icon_color.unwrap_or(c))
+                }
+                Kind::Link => {
+                    let c = self.text_color.unwrap_or(th.accent);
+                    (c, self.icon_color.unwrap_or(c))
+                }
             }
         };
-        let content = self.content_width(ui);
+        let content = self
+            .content_width(ui)
+            .min((rect.width() - 2.0 * space::XXS).max(0.0));
         // A caller-fixed width narrower than the content clips
         // inside the button; it never paints over neighbours.
         let painter = painter.with_clip_rect(rect.expand(1.0));
@@ -331,8 +354,36 @@ impl<'a> Button<'a> {
         if !self.trailing_icon {
             draw_icon(&mut x);
         }
+        let mut elided = false;
         if !self.label.is_empty() {
             let g = super::galley(ui, self.label, self.font.clone(), fg);
+            // Room left for the label inside the button, after
+            // the icon column already drawn (or still to come).
+            let icon_room = if self.icon.is_some() {
+                self.icon_column() + space::XS
+            } else {
+                0.0
+            };
+            let room = (rect.width() - 2.0 * space::XXS - icon_room).max(0.0);
+            let g = if g.size().x > room {
+                elided = true;
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = room;
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                job.append(
+                    self.label,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: self.font.clone(),
+                        color: fg,
+                        ..Default::default()
+                    },
+                );
+                painter.layout_job(job)
+            } else {
+                g
+            };
             let w = g.size().x;
             painter.galley(Pos2::new(x, cy - g.size().y / 2.0), g, fg);
             x += w + space::XS;
@@ -343,5 +394,6 @@ impl<'a> Button<'a> {
         if resp.has_focus() && self.enabled {
             super::focus_ring(ui, th, rect, self.radius);
         }
+        elided
     }
 }

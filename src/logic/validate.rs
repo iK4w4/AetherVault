@@ -19,14 +19,14 @@ pub fn entry_errors(e: &VaultEntry) -> Vec<(&'static str, &'static str)> {
         Category::Login => {
             // An empty username is fine, but one made only of
             // invisible paste marks is not: it shows as blank
-            // in the list/detail (same hole run 28 closed for
+            // in the list/detail (same hole an earlier fix closed for
             // titles), while still stored as non-empty text.
             if !e.username.is_empty() && has_no_visible_characters(&e.username) {
                 errors.push(("username", "Usernames can't be only invisible characters."));
             }
             // A password made only of invisible paste marks is
             // invisible in the masked field and cannot be retyped
-            // anywhere — same hole run 26 closed for the master
+            // anywhere — same hole an earlier fix closed for the master
             // and backup passwords. Empty stays fine: not every
             // login stores a password.
             if let Some(pw) = e.password.as_deref() {
@@ -105,7 +105,7 @@ pub fn entry_errors(e: &VaultEntry) -> Vec<(&'static str, &'static str)> {
     // A custom-field label made only of invisible paste marks
     // shows as blank in the detail view while still stored as
     // non-empty text, so the value's meaning is lost — the same
-    // hole run 28 closed for titles. Empty labels stay fine: a
+    // hole an earlier fix closed for titles. Empty labels stay fine: a
     // field with a value and no label is a deliberate unlabeled
     // field, not a mistake.
     if e.custom_fields
@@ -176,7 +176,7 @@ fn has_invisible(s: &str) -> bool {
 }
 
 /// Combining marks (Unicode Mn): U+0300–U+036F Combining
-/// Diacritical Marks plus the extended blocks run 14 named for
+/// Diacritical Marks plus the extended blocks an earlier fix named for
 /// `search::normalize` (U+1AB0–U+1AFF, U+1DC0–U+1DFF,
 /// U+20D0–U+20F0, U+FE20–U+FE2F). With no base character they
 /// render as nothing visible on their own — a lone U+0301 is not
@@ -397,8 +397,8 @@ mod tests {
     fn username_of_only_invisible_characters_is_rejected() {
         // A username made only of zero-width spaces / BOM / ZWNJ
         // shows as blank in the list and detail views, while
-        // still stored as non-empty text (same hole run 28
-        // closed for titles, run 26 for passwords).
+        // still stored as non-empty text (same hole an earlier fix
+        // closed for titles, an earlier fix for passwords).
         let mut login = VaultEntry::new(Category::Login, 0);
         login.title = "GitHub".into();
         login.username = "\u{200b}\u{200b}".into();
@@ -422,7 +422,7 @@ mod tests {
     fn password_of_only_invisible_characters_is_rejected() {
         // A password made only of zero-width spaces / BOM / ZWNJ
         // is invisible in the masked field and cannot be retyped
-        // anywhere — same hole run 26 closed for the master and
+        // anywhere — same hole an earlier fix closed for the master and
         // backup passwords.
         let mut login = VaultEntry::new(Category::Login, 0);
         login.title = "GitHub".into();
@@ -450,7 +450,7 @@ mod tests {
         // A custom-field label made only of zero-width spaces /
         // BOM / ZWNJ shows as blank in the detail view while
         // still stored as non-empty text, so the value's meaning
-        // is lost — same hole run 28 closed for titles.
+        // is lost — same hole an earlier fix closed for titles.
         let mut login = VaultEntry::new(Category::Login, 0);
         login.title = "GitHub".into();
         login.custom_fields.push(crate::model::CustomField {
@@ -489,7 +489,7 @@ mod tests {
         // BOM / ZWNJ shows as blank in the detail view while
         // still stored as non-empty text — and a hidden one is a
         // secret the user can see nothing of and cannot retype
-        // (same hole run 32 closed for labels, run 31 for login
+        // (same hole an earlier fix closed for labels, an earlier fix for login
         // passwords).
         let mut login = VaultEntry::new(Category::Login, 0);
         login.title = "GitHub".into();
@@ -528,8 +528,8 @@ mod tests {
         // A note made only of zero-width spaces / BOM / ZWNJ
         // shows as blank in the detail view while still stored
         // as non-empty text — the user thinks they wrote a note
-        // and sees nothing (same hole run 28 closed for titles,
-        // run 36 for custom-field values; the address was missed
+        // and sees nothing (same hole an earlier fix closed for titles,
+        // an earlier fix for custom-field values; the address was missed
         // and is closed by the address check).
         let mut login = VaultEntry::new(Category::Login, 0);
         login.title = "GitHub".into();
@@ -555,7 +555,7 @@ mod tests {
         // An address made only of zero-width spaces / BOM / ZWNJ
         // shows as blank in the detail view while still stored
         // as non-empty text — the user thinks they wrote an
-        // address and sees nothing. Run 37's notes check called
+        // address and sees nothing. An earlier notes check called
         // notes the last free-text field; the address was missed.
         let mut identity = VaultEntry::new(Category::Identity, 0);
         identity.title = "Me".into();
@@ -581,8 +581,8 @@ mod tests {
         // A cardholder name / full name / phone / ID number made
         // only of zero-width spaces / BOM / ZWNJ shows as blank
         // in the detail view while still stored as non-empty
-        // text — same hole run 28 closed for titles and run 29
-        // for usernames. Card number / CVV / PIN are immune:
+        // text — same hole an earlier fix closed for titles and
+        // usernames. Card number / CVV / PIN are immune:
         // `card::digits` extracts only ASCII digits.
         let mut card = VaultEntry::new(Category::Card, 0);
         card.title = "Visa".into();

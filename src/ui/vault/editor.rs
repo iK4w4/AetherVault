@@ -856,7 +856,7 @@ impl Editor {
         }
         let trimmed = secret.trim().to_string();
         self.draft.totp_secret = Some(secret);
-        // The detail view (run 131), list (134) and search (133) already
+        // The detail view, list and search already
         // flag a site offering 2FA with no saved key, but the editor — where
         // the key gets added — showed nothing. A hint, not an error: the
         // save is not blocked. A saved (even broken) key shows no hint here;
@@ -1233,10 +1233,10 @@ impl Editor {
 
 /// Warning under the expiry field when the draft card is already
 /// expired, expires within the next two months, or is not a valid
-/// MM/YY date — the detail view (run 98) and the list row (run 100)
+/// MM/YY date — the detail view and the list row
 /// flag expired cards, but the editor, where the user would fix it,
-/// showed nothing (run 102), and nothing anywhere flagged a card
-/// about to expire (run 104) or an invalid format (run 118: the
+/// showed nothing, and nothing anywhere flagged a card
+/// about to expire or an invalid format (the
 /// save gate only speaks at save time). A warning, not an error:
 /// the save is not blocked, the card may just be kept for reference.
 fn expiry_warning(expiry: &Option<String>) -> Option<&'static str> {
@@ -1333,7 +1333,7 @@ mod tests {
     fn editor_warns_when_the_draft_card_is_expired() {
         // Expired (01/20) and live (12/99) bracket any real "now",
         // so the test does not depend on the clock — same bracket
-        // the list-row test (run 100) uses.
+        // the list-row test uses.
         assert_eq!(
             expiry_warning(&Some("01/20".to_string())),
             Some("This card has expired.")
@@ -1354,8 +1354,8 @@ mod tests {
             expiry_warning(&Some(format!("{:02}/{:02}", fm, fy % 100))),
             None
         );
-        // Invalid format: the detail view (run 117), list (115),
-        // search (114) and audit (113) all flag it, but the editor
+        // Invalid format: the detail view, list,
+        // search and audit all flag it, but the editor
         // — where the user would fix it — shows nothing until the
         // save gate (valid_expiry) speaks at save time.
         assert_eq!(
@@ -1374,7 +1374,7 @@ mod tests {
 
     #[test]
     fn editor_hints_when_the_draft_site_offers_2fa_without_a_saved_key() {
-        // The shared hint (detail.rs, run 131) fed with the editor's own
+        // The shared hint (detail.rs) fed with the editor's own
         // draft: github.com with no key typed hints, a saved key (valid or
         // broken) does not, and a non-directory domain does not.
         let mut ed = Editor::new(None, Category::Login, None);

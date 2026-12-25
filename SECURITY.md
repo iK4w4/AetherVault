@@ -34,6 +34,11 @@ check would pass. There is no separate signing key. The
 previous version is kept beside the app and restored
 automatically if the new version never unlocks the vault.
 
+Release 2.3.0:
+
+- Size: 12,243,968 bytes
+- SHA-256: `11f230bcbd7831c7e204813b453068eaf8ae20da0b69c0d21b7f6deb852c9ff2`
+
 Release 2.2.0:
 
 - Size: 12,014,592 bytes

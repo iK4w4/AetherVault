@@ -27,15 +27,34 @@ pub fn title_accessible_text(title: &str) -> String {
 /// The one word that confirms a destructive action, everywhere.
 pub const CONFIRM_WORD: &str = "CONFIRM";
 
-/// A modal card `width` wide. Returns the content's result and
-/// whether Escape / a backdrop click asked to close.
-pub fn modal<R>(
+/// Which slice of a sticky dialog is being painted. The header
+/// (title) and footer (buttons) stay put; only the body scrolls,
+/// so a tall dialog on a short window never scrolls its title
+/// or its Cancel button off-screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DialogPart {
+    Header,
+    Body,
+    Footer,
+}
+
+/// Height `dialog_footer` occupies, gap included: the reserve a
+/// `modal_parts` caller passes for a standard footer.
+pub const DIALOG_FOOTER_H: f32 = space::L + layout::BTN_H;
+
+/// A modal card `width` wide with a sticky header and footer.
+/// `add` is called once per part, in order; `footer_reserve` is
+/// the footer's height (see `DIALOG_FOOTER_H`), reserved before
+/// the body is measured so the card never outgrows the window.
+/// Returns whether Escape / a backdrop click asked to close.
+pub fn modal_parts(
     ctx: &Context,
     th: &Theme,
     id: Id,
     width: f32,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> (R, bool) {
+    footer_reserve: f32,
+    mut add: impl FnMut(&mut Ui, DialogPart),
+) -> bool {
     let overlay_was_open = super::menu::is_open(ctx) || super::widgets::select::any_open(ctx);
     // Never wider or taller than the window: at 150% zoom the
     // logical window can be ~613x413, where a fixed 640-wide
@@ -47,16 +66,13 @@ pub fn modal<R>(
     // inside the card. Title, body and footer all live in the
     // same content column, so their edges line up.
     let width = width.min((screen.width() - 2.0 * space::M).max(240.0));
-    let max_body_h = (screen.height() - 2.0 * space::M - 2.0 * layout::DIALOG_PAD).max(120.0);
+    let max_card_h = (screen.height() - 2.0 * space::M).max(120.0);
     // The area's sizing pass caps content at egui's default area
     // size (~400 tall) and the measured size then sticks: the
     // editor opened half-height with Save/Cancel below the fold.
     // Seed the sizing pass with the full height we allow; small
     // dialogs still shrink to their content.
-    let area = Modal::default_area(id).default_size(egui::vec2(
-        width,
-        (screen.height() - 2.0 * space::M).max(120.0),
-    ));
+    let area = Modal::default_area(id).default_size(egui::vec2(width, max_card_h));
     let resp = Modal::new(id)
         .area(area)
         .backdrop_color(th.scrim)
@@ -67,30 +83,67 @@ pub fn modal<R>(
                 .inner_margin(Margin::same(layout::DIALOG_PAD as i8))
                 .show(ui, |ui| {
                     ui.set_width(width - 2.0 * layout::DIALOG_PAD);
+                    // XS reserved for the body's scrollbar so it
+                    // never paints over the content column; the
+                    // header and footer share the narrower column
+                    // so all three edges line up.
+                    let col_w = width - 2.0 * layout::DIALOG_PAD - space::XS;
+                    let top = ui.cursor().min.y;
+                    ui.scope(|ui| {
+                        ui.set_width(col_w);
+                        add(ui, DialogPart::Header);
+                    });
+                    let header_h = ui.cursor().min.y - top;
+                    let max_body_h =
+                        (max_card_h - 2.0 * layout::DIALOG_PAD - header_h - footer_reserve)
+                            .max(80.0);
                     ScrollArea::vertical()
                         .id_salt(id.with("modal-body"))
                         .max_height(max_body_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            // XS reserved for the scrollbar so it
-                            // never paints over the content column.
-                            ui.set_width(width - 2.0 * layout::DIALOG_PAD - space::XS);
-                            add(ui)
-                        })
-                        .inner
+                            ui.set_width(col_w);
+                            add(ui, DialogPart::Body);
+                        });
+                    ui.scope(|ui| {
+                        ui.set_width(col_w);
+                        add(ui, DialogPart::Footer);
+                    });
                 });
             let rect = inner.response.rect;
             ui.painter().set(
                 bg,
                 neu::surface_shape(th, rect, layout::RADIUS_CARD, Depth::Raised, th.bg),
             );
-            inner.inner
         });
     // Escape (or a backdrop click) that only closed the
     // right-click menu / an open dropdown must not also close
     // the dialog underneath it.
-    let close = resp.should_close() && !overlay_was_open;
-    (resp.inner, close)
+    resp.should_close() && !overlay_was_open
+}
+
+/// A modal card `width` wide, whole content in the scrolling
+/// body. Prefer `modal_parts` for dialogs with a title and a
+/// button footer, so neither scrolls away. Returns the
+/// content's result and whether Escape / a backdrop click
+/// asked to close.
+pub fn modal<R>(
+    ctx: &Context,
+    th: &Theme,
+    id: Id,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let mut add = Some(add);
+    let mut result = None;
+    let close = modal_parts(ctx, th, id, width, 0.0, |ui, part| {
+        if part == DialogPart::Body {
+            if let Some(add) = add.take() {
+                result = Some(add(ui));
+            }
+        }
+    });
+    (result.expect("modal body painted"), close)
 }
 
 pub fn title_row(ui: &mut Ui, th: &Theme, icon: Icon, title: &str, danger: bool) {
@@ -167,6 +220,63 @@ fn footer_btn_w(ui: &Ui, label: &str) -> f32 {
         + 4.0
 }
 
+pub enum FooterAction {
+    None,
+    Cancel,
+    Action,
+}
+
+/// The one dialog footer: Cancel and the action, same BTN_H,
+/// S gap, right edge on the content edge, L gap above. Every
+/// dialog footer goes through here so they cannot drift apart
+/// in height, gap or alignment. Occupies `DIALOG_FOOTER_H`.
+#[allow(clippy::too_many_arguments)]
+pub fn dialog_footer(
+    ui: &mut Ui,
+    th: &Theme,
+    cancel_label: &str,
+    action_label: &str,
+    action_icon: Option<Icon>,
+    kind: Kind,
+    action_enabled: bool,
+    cancel_enabled: bool,
+) -> FooterAction {
+    ui.add_space(space::L);
+    let mut out = FooterAction::None;
+    ui.horizontal(|ui| {
+        let cancel_w = footer_btn_w(ui, cancel_label);
+        let mut action_w = footer_btn_w(ui, action_label);
+        if action_icon.is_some() {
+            action_w += layout::ICON_BTN_GLYPH + space::XS;
+        }
+        ui.add_space((ui.available_width() - cancel_w - space::S - action_w).max(0.0));
+        if Button::new(cancel_label)
+            .width(cancel_w)
+            .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+            .font(sans(12.0, Weight::SemiBold))
+            .enabled(cancel_enabled)
+            .show(ui, th)
+            .clicked()
+        {
+            out = FooterAction::Cancel;
+        }
+        ui.add_space(space::S);
+        let mut b = Button::new(action_label)
+            .kind(kind)
+            .width(action_w)
+            .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+            .font(sans(12.0, Weight::SemiBold))
+            .enabled(action_enabled);
+        if let Some(icon) = action_icon {
+            b = b.icon(icon);
+        }
+        if b.show(ui, th).clicked() {
+            out = FooterAction::Action;
+        }
+    });
+    out
+}
+
 #[derive(Default)]
 pub struct ConfirmState {
     typed: String,
@@ -209,79 +319,80 @@ pub fn confirm(
         state.opened_frame = Some(frame);
     }
     state.last_shown_frame = Some(frame);
-    let (out, close) = modal(ctx, th, Id::unique(spec.id), 440.0, |ui| {
-        title_row(
-            ui,
-            th,
-            if spec.destructive {
-                Icon::TriangleAlert
-            } else {
-                Icon::CircleCheck
-            },
-            spec.title,
-            spec.destructive,
-        );
-        super::widgets::para(ui, spec.description, 13.0, th.muted);
-        let mut submit = false;
-        if spec.destructive {
-            ui.add_space(space::M);
-            field::label(ui, th, &format!("Type {CONFIRM_WORD} to continue"));
-            let first = !state.focused;
-            state.focused = true;
-            let out = Field::new((spec.id, "confirm"), &mut state.typed)
-                .hint(CONFIRM_WORD)
-                .mono()
-                .size(layout::FIELD_H, 13.0)
-                .focus(first)
-                .show(ui, th);
-            submit = out.submitted;
-        }
-        let ready = !spec.destructive || state.typed == CONFIRM_WORD;
-        ui.add_space(space::L);
-        let mut result = ConfirmOutcome::Pending;
-        // Footer: same BTN_H, S gap, right edge on the content edge.
-        ui.horizontal(|ui| {
-            let cancel_w = footer_btn_w(ui, "Cancel");
-            let confirm_w = footer_btn_w(ui, spec.confirm_label);
-            ui.add_space((ui.available_width() - cancel_w - space::S - confirm_w).max(0.0));
-            if Button::new("Cancel")
-                .width(cancel_w)
-                .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
-                .font(sans(12.0, Weight::SemiBold))
-                .show(ui, th)
-                .clicked()
-            {
-                result = ConfirmOutcome::Cancel;
+    let mut result = ConfirmOutcome::Pending;
+    let mut submit = false;
+    let close = modal_parts(
+        ctx,
+        th,
+        Id::unique(spec.id),
+        440.0,
+        DIALOG_FOOTER_H,
+        |ui, part| match part {
+            DialogPart::Header => title_row(
+                ui,
+                th,
+                if spec.destructive {
+                    Icon::TriangleAlert
+                } else {
+                    Icon::CircleCheck
+                },
+                spec.title,
+                spec.destructive,
+            ),
+            DialogPart::Body => {
+                super::widgets::para(ui, spec.description, 13.0, th.muted);
+                if spec.destructive {
+                    ui.add_space(space::M);
+                    field::label(ui, th, &format!("Type {CONFIRM_WORD} to continue"));
+                    let first = !state.focused;
+                    state.focused = true;
+                    let out = Field::new((spec.id, "confirm"), &mut state.typed)
+                        .hint(CONFIRM_WORD)
+                        .mono()
+                        .size(layout::FIELD_H, 13.0)
+                        .focus(first)
+                        .show(ui, th);
+                    submit = out.submitted;
+                }
             }
-            ui.add_space(space::S);
-            let kind = if spec.destructive {
-                Kind::Danger
-            } else {
-                Kind::Primary
-            };
-            let b = Button::new(spec.confirm_label)
-                .kind(kind)
-                .width(confirm_w)
-                .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
-                .font(sans(12.0, Weight::SemiBold))
-                .enabled(ready)
-                .show(ui, th);
-            if (b.clicked() || (submit && ready)) && ready {
-                result = ConfirmOutcome::Confirm;
+            DialogPart::Footer => {
+                let ready = !spec.destructive || state.typed == CONFIRM_WORD;
+                let kind = if spec.destructive {
+                    Kind::Danger
+                } else {
+                    Kind::Primary
+                };
+                match dialog_footer(
+                    ui,
+                    th,
+                    "Cancel",
+                    spec.confirm_label,
+                    None,
+                    kind,
+                    ready,
+                    true,
+                ) {
+                    FooterAction::Cancel => result = ConfirmOutcome::Cancel,
+                    FooterAction::Action => result = ConfirmOutcome::Confirm,
+                    FooterAction::None => {}
+                }
+                if submit && ready {
+                    result = ConfirmOutcome::Confirm;
+                }
             }
-        });
-        // Enter confirms only when it did not just activate a
-        // focused button (egui clicks the focused control on
-        // Enter): a focused Cancel must stay a cancel.
-        if !spec.destructive
-            && !first_frame
-            && matches!(result, ConfirmOutcome::Pending)
-            && ui.input(|i| i.key_pressed(Key::Enter))
-        {
-            result = ConfirmOutcome::Confirm;
-        }
-        result
-    });
+        },
+    );
+    // Enter confirms only when it did not just activate a
+    // focused button (egui clicks the focused control on
+    // Enter): a focused Cancel must stay a cancel.
+    if !spec.destructive
+        && !first_frame
+        && matches!(result, ConfirmOutcome::Pending)
+        && ctx.input(|i| i.key_pressed(Key::Enter))
+    {
+        result = ConfirmOutcome::Confirm;
+    }
+    let out = result;
     if close {
         state.typed.clear();
         state.focused = false;
@@ -380,148 +491,135 @@ pub fn credential(
     } else {
         spec.description
     };
-    let (out, close) = modal(ctx, th, Id::unique(spec.id), 460.0, |ui| {
-        title_row(
-            ui,
-            th,
-            if spec.destructive {
-                Icon::TriangleAlert
-            } else {
-                Icon::Lock
-            },
-            title,
-            spec.destructive,
-        );
-        super::widgets::para(ui, description, 13.0, th.muted);
-        ui.add_space(space::M);
-        field::label(
-            ui,
-            th,
-            if recovery {
-                "Recovery Key"
-            } else {
-                "Master Password"
-            },
-        );
-        let focus_once = !st.focused;
-        st.focused = true;
-        let submitted = if recovery {
-            let out = Field::new((spec.id, "rk"), &mut st.secret)
-                .size(layout::FIELD_H, 14.0)
-                .hint("AEV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
-                .mono()
-                .error(!st.error.is_empty())
-                .enabled(!st.busy)
-                .focus(focus_once)
-                .show(ui, th);
-            if out.changed {
-                let formatted = crate::logic::recovery_input::format_input(&st.secret);
-                st.secret = formatted;
-                st.error.clear();
-            }
-            out.submitted
-        } else {
-            let mut reveal = st.reveal;
-            let out = Field::new((spec.id, "pw"), &mut st.secret)
-                .size(layout::FIELD_H, 14.0)
-                .hint("Enter master password")
-                .password(&mut reveal)
-                .error(!st.error.is_empty())
-                .enabled(!st.busy)
-                .focus(focus_once)
-                .show(ui, th);
-            st.reveal = reveal;
-            if out.changed {
-                st.error.clear();
-            }
-            out.submitted
-        };
-        if !st.error.is_empty() {
-            field::message(ui, th.danger, &st.error);
-        }
-        if spec.destructive {
-            ui.add_space(space::M);
-            field::label(ui, th, &format!("Type {CONFIRM_WORD} to continue"));
-            Field::new((spec.id, "confirm"), &mut st.typed_confirm)
-                .hint(CONFIRM_WORD)
-                .mono()
-                .size(layout::FIELD_H, 13.0)
-                .enabled(!st.busy)
-                .show(ui, th);
-        }
-        if spec.allow_recovery {
-            ui.add_space(space::XS);
-            let label = if st.use_recovery {
-                "Use master password instead"
-            } else {
-                "Use recovery key instead"
-            };
-            if Button::new(label)
-                .kind(Kind::Link)
-                .size(layout::TEXT_ROW_H, 0.0, layout::RADIUS_S)
-                .font(sans(12.0, Weight::SemiBold))
-                .enabled(!st.busy)
-                .show(ui, th)
-                .clicked()
-            {
-                st.use_recovery = !st.use_recovery;
-                super::wipe(&mut st.secret);
-                field::clear_all_undoers(ui.ctx());
-                st.error.clear();
-                st.focused = false;
-            }
-        }
-        ui.add_space(space::L);
-        let ready = !st.secret.trim().is_empty()
-            && !st.busy
-            && (!spec.destructive || st.typed_confirm == CONFIRM_WORD);
-        let mut result = CredentialOutcome::Pending;
-        // Footer: same BTN_H, S gap, right edge on the content edge.
-        ui.horizontal(|ui| {
-            let cancel_w = footer_btn_w(ui, "Cancel");
-            let action_w = footer_btn_w(
+    let mut result = CredentialOutcome::Pending;
+    let mut submitted = false;
+    let close = modal_parts(
+        ctx,
+        th,
+        Id::unique(spec.id),
+        460.0,
+        DIALOG_FOOTER_H,
+        |ui, part| match part {
+            DialogPart::Header => title_row(
                 ui,
-                if st.busy {
+                th,
+                if spec.destructive {
+                    Icon::TriangleAlert
+                } else {
+                    Icon::Lock
+                },
+                title,
+                spec.destructive,
+            ),
+            DialogPart::Body => {
+                super::widgets::para(ui, description, 13.0, th.muted);
+                ui.add_space(space::M);
+                field::label(
+                    ui,
+                    th,
+                    if recovery {
+                        "Recovery Key"
+                    } else {
+                        "Master Password"
+                    },
+                );
+                let focus_once = !st.focused;
+                st.focused = true;
+                submitted = if recovery {
+                    let out = Field::new((spec.id, "rk"), &mut st.secret)
+                        .size(layout::FIELD_H, 14.0)
+                        .hint("AEV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
+                        .mono()
+                        .error(!st.error.is_empty())
+                        .enabled(!st.busy)
+                        .focus(focus_once)
+                        .show(ui, th);
+                    if out.changed {
+                        let formatted = crate::logic::recovery_input::format_input(&st.secret);
+                        st.secret = formatted;
+                        st.error.clear();
+                    }
+                    out.submitted
+                } else {
+                    let mut reveal = st.reveal;
+                    let out = Field::new((spec.id, "pw"), &mut st.secret)
+                        .size(layout::FIELD_H, 14.0)
+                        .hint("Enter master password")
+                        .password(&mut reveal)
+                        .error(!st.error.is_empty())
+                        .enabled(!st.busy)
+                        .focus(focus_once)
+                        .show(ui, th);
+                    st.reveal = reveal;
+                    if out.changed {
+                        st.error.clear();
+                    }
+                    out.submitted
+                };
+                if !st.error.is_empty() {
+                    field::message(ui, th.danger, &st.error);
+                }
+                if spec.destructive {
+                    ui.add_space(space::M);
+                    field::label(ui, th, &format!("Type {CONFIRM_WORD} to continue"));
+                    Field::new((spec.id, "confirm"), &mut st.typed_confirm)
+                        .hint(CONFIRM_WORD)
+                        .mono()
+                        .size(layout::FIELD_H, 13.0)
+                        .enabled(!st.busy)
+                        .show(ui, th);
+                }
+                if spec.allow_recovery {
+                    ui.add_space(space::XS);
+                    let label = if st.use_recovery {
+                        "Use master password instead"
+                    } else {
+                        "Use recovery key instead"
+                    };
+                    if Button::new(label)
+                        .kind(Kind::Link)
+                        .size(layout::TEXT_ROW_H, 0.0, layout::RADIUS_S)
+                        .font(sans(12.0, Weight::SemiBold))
+                        .enabled(!st.busy)
+                        .show(ui, th)
+                        .clicked()
+                    {
+                        st.use_recovery = !st.use_recovery;
+                        super::wipe(&mut st.secret);
+                        field::clear_all_undoers(ui.ctx());
+                        st.error.clear();
+                        st.focused = false;
+                    }
+                }
+            }
+            DialogPart::Footer => {
+                let ready = !st.secret.trim().is_empty()
+                    && !st.busy
+                    && (!spec.destructive || st.typed_confirm == CONFIRM_WORD);
+                let kind = if spec.destructive {
+                    Kind::Danger
+                } else {
+                    Kind::Primary
+                };
+                let label = if st.busy {
                     "Verifying..."
                 } else {
                     spec.action_label
-                },
-            );
-            ui.add_space((ui.available_width() - cancel_w - space::S - action_w).max(0.0));
-            if Button::new("Cancel")
-                .width(cancel_w)
-                .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
-                .font(sans(12.0, Weight::SemiBold))
-                .enabled(!st.busy)
-                .show(ui, th)
-                .clicked()
-            {
-                result = CredentialOutcome::Cancel;
+                };
+                match dialog_footer(ui, th, "Cancel", label, None, kind, ready, !st.busy) {
+                    FooterAction::Cancel => result = CredentialOutcome::Cancel,
+                    FooterAction::Action => {
+                        result = CredentialOutcome::Submit(st.secret.clone(), recovery)
+                    }
+                    FooterAction::None => {}
+                }
+                if ready && submitted {
+                    result = CredentialOutcome::Submit(st.secret.clone(), recovery);
+                }
             }
-            ui.add_space(space::S);
-            let kind = if spec.destructive {
-                Kind::Danger
-            } else {
-                Kind::Primary
-            };
-            let label = if st.busy {
-                "Verifying..."
-            } else {
-                spec.action_label
-            };
-            let b = Button::new(label)
-                .kind(kind)
-                .width(action_w)
-                .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
-                .font(sans(12.0, Weight::SemiBold))
-                .enabled(ready)
-                .show(ui, th);
-            if ready && (b.clicked() || submitted) {
-                result = CredentialOutcome::Submit(st.secret.clone(), recovery);
-            }
-        });
-        result
-    });
+        },
+    );
+    let out = result;
     if close && !st.busy {
         st.clear();
         return CredentialOutcome::Cancel;
@@ -535,6 +633,65 @@ pub fn credential(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_header_and_footer_stay_on_screen_with_a_tall_body() {
+        let ctx = Context::default();
+        super::super::fonts::install(&ctx);
+        let th = Theme::new("classic", false);
+        let mut header_top = f32::NAN;
+        let mut footer_bottom = f32::NAN;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                modal_parts(
+                    ui.ctx(),
+                    &th,
+                    Id::unique("sticky-test"),
+                    440.0,
+                    DIALOG_FOOTER_H,
+                    |ui, part| match part {
+                        DialogPart::Header => {
+                            header_top = ui.cursor().min.y;
+                            title_row(ui, &th, Icon::Lock, "Tall Dialog", false);
+                        }
+                        DialogPart::Body => {
+                            ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 2000.0),
+                                Sense::hover(),
+                            );
+                        }
+                        DialogPart::Footer => {
+                            dialog_footer(
+                                ui,
+                                &th,
+                                "Cancel",
+                                "Save",
+                                None,
+                                Kind::Primary,
+                                true,
+                                true,
+                            );
+                            footer_bottom = ui.cursor().min.y;
+                        }
+                    },
+                );
+            });
+            out.textures_delta.clear();
+        }
+        assert!(header_top >= space::M, "header top {header_top}");
+        assert!(
+            footer_bottom <= 400.0 - space::M + 0.5,
+            "footer bottom {footer_bottom} past the window"
+        );
+        assert!(footer_bottom > header_top);
+    }
 
     #[test]
     fn title_accessible_text_names_the_dialog() {

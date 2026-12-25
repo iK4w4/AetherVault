@@ -327,9 +327,9 @@ pub fn empty(ui: &mut Ui, th: &Theme) {
 /// honest reading (the editor refuses new invisible-only values,
 /// but old vaults still carry them).
 /// Display text for a card expiry: flags an expired card, one
-/// expiring soon, and one whose format cannot be read, same wording the editor warning (run 104) uses —
+/// expiring soon, and one whose format cannot be read, same wording the editor warning uses —
 /// the detail view is where the card is actually read, and it only
-/// flagged expired (run 98) while the editor + search already
+/// flagged expired while the editor + search already
 /// flagged expiring-soon (runs 104–105).
 fn expiry_display(expiry: &str, year: u32, month: u32) -> String {
     if card::expiry_is_expired(expiry, year, month) {

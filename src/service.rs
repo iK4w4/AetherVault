@@ -49,6 +49,31 @@ pub struct TotpReading {
     pub remaining_secs: u64,
     pub step: u64,
     pub steam: bool,
+    /// When this code stops being current, derived from the
+    /// same clock sample that generated it. The UI cache
+    /// expires at this instant, not at "whenever it asked,
+    /// plus the remaining seconds".
+    pub valid_until_unix: u64,
+}
+
+/// Cache key for a TOTP reading: a truncated SHA-256 of the
+/// secret and the parameters that shape the code. Keying the
+/// UI cache on the entry id served the old code for the rest
+/// of the window after the secret was edited; keying on the
+/// secret itself would hold a plaintext copy in the view.
+/// Only the hash is kept.
+pub fn totp_cache_key(secret: &str, period: u32, digits: u32, algorithm: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"aethervault-totp-cache-v1");
+    h.update((secret.len() as u64).to_le_bytes());
+    h.update(secret.as_bytes());
+    h.update(period.to_le_bytes());
+    h.update(digits.to_le_bytes());
+    h.update((algorithm.len() as u64).to_le_bytes());
+    h.update(algorithm.as_bytes());
+    let digest = h.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"))
 }
 
 pub type Outcome<T> = std::result::Result<T, String>;
@@ -207,6 +232,16 @@ impl Service {
         self.guard().is_some()
     }
 
+    /// Take the pending backup warning (stale/removed/
+    /// un-rotated `vault.dat.bak`), if the last write left
+    /// one. The save itself succeeded, so this is a toast,
+    /// not an error; taking it clears it.
+    pub fn take_backup_warning(&self) -> Option<String> {
+        self.guard()
+            .as_mut()
+            .and_then(|session| session.backup_warning.take())
+    }
+
     pub fn unlocked_via_recovery(&self) -> bool {
         self.guard()
             .as_ref()
@@ -250,6 +285,17 @@ impl Service {
                 Ok(()) => e,
                 Err(_) => "Your vault was created, but setup didn't finish and it couldn't be removed. Unlock it with the master password you just chose, then make a new recovery key in Settings.".to_string(),
             });
+        }
+        // The backup copy must hold the FINAL payload (the
+        // restored entries), not the empty vault creation
+        // persisted first and this save rotated into `.bak`:
+        // a primary failure right after a restore would
+        // otherwise "recover" an empty vault.
+        {
+            let mut guard = self.guard();
+            if let Some(session) = guard.as_mut() {
+                self.store.sync_backup_to_primary(session);
+            }
         }
         // Hold the new key like a rotated one: quit is refused
         // and it is re-presented after a lock until the user
@@ -321,9 +367,31 @@ impl Service {
         self.store.verify_recovery_throttled(key)
     }
 
+    /// Mark the live session's last save as failed, unless a
+    /// lock/erase (epoch move) already replaced it — marking
+    /// a fresh session for a stale save's failure would block
+    /// its backups for no reason.
+    fn mark_save_failed(&self, epoch_at_start: u64) {
+        if self.epoch.load(Ordering::SeqCst) != epoch_at_start {
+            return;
+        }
+        if let Some(session) = self.guard().as_mut() {
+            session.save_failed = true;
+        }
+    }
+
     /// Persist the payload. Same shape and size gates as 1.1.0.
+    /// A gate refusal is still a FAILED SAVE: the interface
+    /// already applied the edit, so `save_failed` must be set
+    /// or `export_backup` would hand out the stale on-disk
+    /// payload as if it included the refused change.
     pub fn save(&self, payload: &Value) -> Outcome<()> {
+        let epoch_at_start = self.epoch.load(Ordering::SeqCst);
+        if !self.is_unlocked() {
+            return Err("Vault is locked.".to_string());
+        }
         if !payload.is_object() || !payload.get("entries").is_some_and(Value::is_array) {
+            self.mark_save_failed(epoch_at_start);
             return Err("Those changes couldn't be saved. Try again.".to_string());
         }
         struct CountingWriter(usize);
@@ -338,9 +406,11 @@ impl Service {
         }
         let mut counter = CountingWriter(0);
         if serde_json::to_writer(&mut counter, payload).is_err() {
+            self.mark_save_failed(epoch_at_start);
             return Err("Those changes couldn't be saved. Try again.".to_string());
         }
         if counter.0 > MAX_PAYLOAD_BYTES {
+            self.mark_save_failed(epoch_at_start);
             return Err(
                 "Your vault has grown too large to save. Remove some entries and try again."
                     .to_string(),
@@ -506,14 +576,15 @@ impl Service {
         if !self.is_unlocked() {
             return Err("Vault is locked.".to_string());
         }
-        let (code, remaining_secs, step) =
-            totp::code_with_params(secret, period, digits, algorithm)
+        let (code, remaining_secs, step, sampled_at) =
+            totp::code_with_params_sampled(secret, period, digits, algorithm)
                 .map_err(|e| plain_error(&e))?;
         Ok(TotpReading {
             code: Zeroizing::new(code),
             remaining_secs,
             step,
             steam: is_steam(secret),
+            valid_until_unix: sampled_at + remaining_secs,
         })
     }
 
@@ -528,14 +599,34 @@ impl Service {
                 .entry_field(entry_id, "totpSecret")
                 .ok_or_else(|| "This entry has no 2FA setup key saved.".to_string())?
         };
-        let (code, remaining_secs, step) =
-            totp::code_with_params(&secret, 30, 6, "SHA1").map_err(|e| plain_error(&e))?;
+        let (code, remaining_secs, step, sampled_at) =
+            totp::code_with_params_sampled(&secret, 30, 6, "SHA1").map_err(|e| plain_error(&e))?;
         Ok(TotpReading {
             code: Zeroizing::new(code),
             remaining_secs,
             step,
             steam: is_steam(&secret),
+            valid_until_unix: sampled_at + remaining_secs,
         })
+    }
+
+    /// The UI cache key for an entry's TOTP reading: a hash of
+    /// its current secret (see `totp_cache_key`), so editing
+    /// the secret changes the key and the stale code is never
+    /// served. A locked vault or an entry without a secret
+    /// keys on the entry id instead — the reading itself will
+    /// be the error, cached only briefly.
+    pub fn totp_cache_key_for_entry(&self, entry_id: &str) -> u64 {
+        let secret = {
+            let guard = self.guard();
+            guard
+                .as_ref()
+                .and_then(|session| session.entry_field(entry_id, "totpSecret"))
+        };
+        match secret {
+            Some(secret) => totp_cache_key(&secret, 30, 6, "SHA1"),
+            None => totp_cache_key(&format!("no-secret:{entry_id}"), 30, 6, "SHA1"),
+        }
     }
 
     /// Copy one field of one saved entry straight from the session's
@@ -873,5 +964,49 @@ mod tests {
             "the URI's digits must be a whole number from 6 to 8".into(),
         ));
         assert!(digits.contains("6 to 8"), "{digits}");
+    }
+    #[test]
+    fn shape_and_size_save_refusals_mark_save_failed() {
+        let (svc, dir) = temp_service("lanea-save-failed-gates");
+        svc.create("Tr7!mango#Quiz9", &empty_payload()).unwrap();
+        // Shape refusal: the edit was applied in the UI but
+        // never reached disk, so a backup now would be stale.
+        assert!(svc.save(&serde_json::json!({"entries": {}})).is_err());
+        let err = svc
+            .export_backup("dragon-shadow-monkey-ninja-castle-river-7")
+            .unwrap_err();
+        assert!(err.contains("didn't save"), "{err}");
+        // A good save clears the flag.
+        svc.save(&empty_payload()).unwrap();
+        assert!(svc
+            .export_backup("dragon-shadow-monkey-ninja-castle-river-7")
+            .is_ok());
+        // Size refusal marks it too.
+        let huge = serde_json::json!({
+            "entries": [{"id": "1", "notes": "x".repeat(11 * 1024 * 1024)}]
+        });
+        assert!(svc.save(&huge).is_err());
+        assert!(svc
+            .export_backup("dragon-shadow-monkey-ninja-castle-river-7")
+            .unwrap_err()
+            .contains("didn't save"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_restore_backup_holds_final_payload_not_empty() {
+        let (svc, dir) = temp_service("lanea-restore-bak");
+        let payload = serde_json::json!({
+            "entries": [{"id": "1", "category": "login", "title": "Restored", "password": "x"}],
+            "settings": {"theme": "light"}
+        });
+        svc.create("Tr7!mango#Quiz9", &payload).unwrap();
+        svc.lock();
+        // Primary gone: the backup must recover the restored
+        // entries, not the empty vault creation persisted.
+        std::fs::remove_file(dir.join("vault.dat")).unwrap();
+        let unlocked = svc.unlock_password("Tr7!mango#Quiz9").unwrap();
+        assert_eq!(unlocked.payload["entries"][0]["title"], "Restored");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -49,14 +49,95 @@ pub fn galley(ui: &Ui, text: &str, font: FontId, color: Color32) -> Arc<Galley> 
     ui.painter().layout_no_wrap(text.to_string(), font, color)
 }
 
-/// Paint text left-aligned and vertically centred in `rect`,
-/// clipped with an ellipsis-free hard clip (like `truncate`).
-pub fn text_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) {
-    let g = galley(ui, text, font, color);
+/// Paint text left-aligned and vertically centred in `rect`.
+/// Text wider than the rect elides with "…" instead of a hard
+/// mid-glyph clip; returns whether it elided, so the caller can
+/// offer the full text as a tooltip on its own response.
+pub fn text_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> bool {
+    let g = galley(ui, text, font.clone(), color);
+    let elided = g.size().x > rect.width();
+    let g = if elided {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = rect.width().max(0.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color,
+                ..Default::default()
+            },
+        );
+        ui.painter().layout_job(job)
+    } else {
+        g
+    };
     let pos = Pos2::new(rect.left(), rect.center().y - g.size().y / 2.0);
     ui.painter()
         .with_clip_rect(rect.intersect(ui.clip_rect()))
         .galley(pos, g, color);
+    elided
+}
+
+/// Click sense for one member of a roving-tabindex group: only
+/// the group's single tab stop is focusable, the rest still take
+/// mouse clicks (`Sense::CLICK` without `FOCUSABLE`).
+pub fn group_sense(tab_stop: bool) -> Sense {
+    if tab_stop {
+        Sense::click()
+    } else {
+        Sense::CLICK
+    }
+}
+
+/// Where an arrow/Home/End key lands in a one-dimensional group
+/// of `len` items, wrapping at both ends. `delta` is -1/+1 for
+/// the arrows; Home/End pass `home`/`end`. Pure, so every
+/// group's keyboard behaviour is testable without a frame.
+pub fn group_next(current: usize, len: usize, delta: i32, home: bool, end: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if home {
+        0
+    } else if end {
+        len - 1
+    } else if delta < 0 {
+        (current + len - 1) % len
+    } else if delta > 0 {
+        (current + 1) % len
+    } else {
+        current.min(len - 1)
+    }
+}
+
+/// The arrow/Home/End keys pressed this frame, as
+/// `(dx, dy, home, end)`, consumed so no other handler (the
+/// entry list's arrow navigation) also acts on the same press.
+/// One-dimensional groups use `dx + dy` as the `group_next`
+/// delta; grids use the axes separately.
+pub fn group_keys(ui: &Ui) -> (i32, i32, bool, bool) {
+    ui.ctx().input_mut(|i| {
+        let dx = if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+            1
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+            -1
+        } else {
+            0
+        };
+        let dy = if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            1
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            -1
+        } else {
+            0
+        };
+        let home = i.consume_key(egui::Modifiers::NONE, egui::Key::Home);
+        let end = i.consume_key(egui::Modifiers::NONE, egui::Key::End);
+        (dx, dy, home, end)
+    })
 }
 
 /// One line of inline text: allocates exactly its measured size
@@ -248,4 +329,27 @@ pub fn divider(ui: &mut Ui, color: Color32) {
         egui::Sense::hover(),
     );
     ui.painter().rect_filled(rect, 0.0, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_next_wraps_and_homes() {
+        assert_eq!(group_next(0, 4, -1, false, false), 3);
+        assert_eq!(group_next(3, 4, 1, false, false), 0);
+        assert_eq!(group_next(2, 4, 1, false, false), 3);
+        assert_eq!(group_next(2, 4, 0, true, false), 0);
+        assert_eq!(group_next(2, 4, 0, false, true), 3);
+        assert_eq!(group_next(9, 4, 0, false, false), 3);
+        assert_eq!(group_next(0, 0, 1, false, false), 0);
+    }
+
+    #[test]
+    fn group_sense_only_tab_stop_is_focusable() {
+        assert!(group_sense(true).is_focusable());
+        assert!(!group_sense(false).is_focusable());
+        assert!(group_sense(false).senses_click());
+    }
 }

@@ -32,14 +32,31 @@ impl TrayEvents {
     }
 }
 
-/// The tray window's unique class and title. The single-instance
-/// poke (platform::instance) finds the running app by THESE —
+/// The tray window's class and title, suffixed with the
+/// vault-folder hash. The single-instance poke
+/// (platform::instance) finds the running app by THESE —
 /// never by the bare app title, which any other window could
-/// also carry.
+/// also carry. The hash matters with two portable copies
+/// running: a second launch of copy B must poke copy B's
+/// tray, not whichever copy's identically-named tray window
+/// FindWindowW happens to return first.
+#[cfg(any(windows, test))]
+fn tray_names(folder_hash: u64) -> (String, String) {
+    (
+        format!("AetherVaultTrayWindow-{folder_hash:016x}"),
+        format!("AetherVault Tray {folder_hash:016x}"),
+    )
+}
+
 #[cfg(windows)]
-pub(crate) const TRAY_CLASS: &str = "AetherVaultTrayWindow";
+pub(crate) fn tray_class() -> String {
+    tray_names(super::instance::folder_hash()).0
+}
+
 #[cfg(windows)]
-pub(crate) const TRAY_TITLE: &str = "AetherVault Tray";
+pub(crate) fn tray_title() -> String {
+    tray_names(super::instance::folder_hash()).1
+}
 /// Second instance → tray thread: show the app window
 /// (WM_APP + 5; the tray's own messages live in `win`).
 #[cfg(windows)]
@@ -333,7 +350,7 @@ mod win {
     ) {
         // SAFETY: null name = this process's executable module.
         let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
-        let class_name = wide(super::TRAY_CLASS);
+        let class_name = wide(&super::tray_class());
         // SAFETY: zeroed WNDCLASSW with the fields below set; the
         // class name outlives the registration call.
         let atom = unsafe {
@@ -357,7 +374,7 @@ mod win {
         // needs for correct dismissal. WS_EX_TOOLWINDOW keeps it
         // out of the taskbar and Alt-Tab. The title deliberately
         // differs from the app window's, which is found by title.
-        let title = wide(super::TRAY_TITLE);
+        let title = wide(&super::tray_title());
         // SAFETY: registered class, NUL-terminated strings, no parent.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -436,7 +453,24 @@ mod win {
 
     // Safe fn: coerces to the unsafe WNDPROC pointer type, and the
     // unsafe blocks inside stay meaningful (edition 2021).
+    // A panic must never unwind across this FFI boundary into
+    // the OS message dispatch (undefined behaviour, and in
+    // practice a dead tray thread with the window hidden):
+    // catch it here, log it, and answer as handled. The tray
+    // thread's outer catch_unwind remains as a backstop.
     extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wnd_proc_inner(hwnd, msg, wparam, lparam)
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                crate::log::line("tray: window procedure panicked; message dropped");
+                0
+            }
+        }
+    }
+
+    fn wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let Some(state) = state() else {
             // SAFETY: default handling for our own window.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -649,10 +683,23 @@ mod win {
     fn set_version(state: &State, data: &NOTIFYICONDATAW) {
         // SAFETY: data identifies our icon; uVersion is set.
         let ok = unsafe { Shell_NotifyIconW(NIM_SETVERSION, data) } != 0;
-        if !ok {
-            crate::log::line("tray: NIM_SETVERSION failed; legacy callbacks");
+        if ok {
+            state.version4.set(true);
+        } else {
+            // Do NOT clear version4 on failure: for an icon
+            // already in VERSION_4 mode (the NIM_MODIFY
+            // refresh path) a transient SETVERSION failure
+            // does not change the shell's callback format,
+            // and clearing the flag would make the handler
+            // honour the legacy click pair while the shell
+            // keeps sending VERSION_4 messages — a dead tray.
+            // A fresh icon starts with version4 false, so a
+            // genuine legacy shell still reads as legacy.
+            crate::log::line(&format!(
+                "tray: NIM_SETVERSION failed; keeping version4={}",
+                state.version4.get()
+            ));
         }
-        state.version4.set(ok);
     }
 
     fn remove_icon(state: &State, hwnd: HWND) -> bool {
@@ -701,6 +748,20 @@ mod win {
             found: HWND,
         }
         extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+            // Same FFI rule as wnd_proc: never unwind into
+            // EnumWindows. A panic stops the enumeration.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                enum_proc_inner(hwnd, lparam)
+            })) {
+                Ok(result) => result,
+                Err(_) => {
+                    crate::log::line("tray: window search panicked; stopping");
+                    0
+                }
+            }
+        }
+
+        fn enum_proc_inner(hwnd: HWND, lparam: LPARAM) -> i32 {
             // SAFETY: lparam is the Search from show_app_window,
             // alive for the whole EnumWindows call.
             let search = unsafe { &mut *(lparam as *mut Search) };
@@ -751,8 +812,16 @@ mod win {
             return;
         }
         state.menu_open.set(true);
-        show_menu_inner(state, hwnd);
+        // Reset even if the menu/wake path panics (caught in
+        // wnd_proc): a stuck menu_open would refuse every
+        // later right-click for the life of the tray.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            show_menu_inner(state, hwnd)
+        }));
         state.menu_open.set(false);
+        if result.is_err() {
+            crate::log::line("tray: menu handling panicked");
+        }
     }
 
     fn show_menu_inner(state: &State, hwnd: HWND) {
@@ -947,4 +1016,20 @@ impl Tray {
     }
 
     pub fn hide(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tray_names;
+
+    #[test]
+    fn tray_names_carry_the_folder_hash() {
+        let (class_a, title_a) = tray_names(0x1111);
+        let (class_b, title_b) = tray_names(0x2222);
+        assert_ne!(class_a, class_b, "two copies, two tray classes");
+        assert_ne!(title_a, title_b);
+        assert!(class_a.starts_with("AetherVaultTrayWindow-"));
+        assert!(title_a.starts_with("AetherVault Tray "));
+        assert_eq!(tray_names(0x1111), (class_a, title_a), "stable per folder");
+    }
 }

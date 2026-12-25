@@ -52,6 +52,23 @@ use crate::errors::{Result, VaultError};
 /// holds. `ct_eq` touches every byte of the longer input's
 /// length class — the only leak left is the length itself, which
 /// is not a secret the comparison is guarding here.
+/// Largest text this module will copy or hand back from a
+/// paste read. Entry fields, generated passwords, TOTP codes
+/// and recovery keys are all far below this; the cap stops a
+/// multi-megabyte field (or a hostile clipboard) from being
+/// multiplied into tracked/reaper copies and stalling every
+/// sweep comparison. 1 MiB is generous for a notes field.
+pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+
+fn check_clipboard_cap(text: &str) -> Result<()> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err(VaultError::Clipboard(
+            "That text is too large to copy.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn clipboard_eq(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
@@ -456,9 +473,13 @@ fn verify_exclusion_formats(names: &[&str]) -> Result<()> {
 /// one deliberate plain-String copy: the user asked to paste
 /// this text into a field.
 pub fn read_clipboard_text() -> Result<String> {
-    clip_get()
-        .map(|z| (*z).clone())
-        .ok_or_else(|| VaultError::Clipboard("Clipboard is empty or unavailable".to_string()))
+    let text = clip_get()
+        .ok_or_else(|| VaultError::Clipboard("Clipboard is empty or unavailable".to_string()))?;
+    // The OS read already allocated it; the cap still stops
+    // the paste path from multiplying a huge clipboard into
+    // field state. The Zeroizing buffer wipes on drop.
+    check_clipboard_cap(&text)?;
+    Ok((*text).clone())
 }
 
 /// Drop tracking for `expected`, but only while `gen` is still
@@ -564,6 +585,10 @@ fn arm_failed_write_cleanup(text: &str) {
 /// module docs). The TTL is unchanged (settings
 /// `clipboard_clear_seconds`, default 20 s).
 pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
+    // Refuse before touching anything: a refused copy must
+    // leave the previous secret's reaper armed, exactly like
+    // a failed write does.
+    check_clipboard_cap(secret)?;
     let _inflight = InflightGuard::new();
     // Write FIRST, and touch the generation counter and the
     // tracking only after the write lands:
@@ -629,6 +654,7 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
 /// recovery key must not leave the machine via the user's
 /// Microsoft account. Never call this for entry data.
 pub fn copy_persistent(secret: &str) -> Result<()> {
+    check_clipboard_cap(secret)?;
     let _inflight = InflightGuard::new();
     // Write first, then bump the generation so any pending
     // clearable-secret reaper stands down, and drop tracking:
@@ -995,5 +1021,23 @@ mod tests {
         copy_persistent("persist-placeholder").unwrap();
         clear_clipboard();
         assert_eq!(clip_now(), None);
+    }
+    #[test]
+    fn oversize_copy_is_refused_and_previous_reaper_stays_armed() {
+        let _g = lock_tests();
+        reset();
+        copy_secret("small-placeholder", Duration::from_millis(30)).unwrap();
+        let huge = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert!(copy_secret(&huge, Duration::from_secs(60)).is_err());
+        assert!(copy_persistent(&huge).is_err());
+        // Clipboard and tracking still hold the small secret,
+        // and its TTL reaper still clears it.
+        assert_eq!(clip_now().as_deref(), Some("small-placeholder"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(clip_now(), None);
+        // A huge clipboard is refused on the paste read too.
+        *TEST_CLIPBOARD.lock().unwrap() = Some(huge);
+        assert!(read_clipboard_text().is_err());
+        reset();
     }
 }

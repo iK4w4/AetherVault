@@ -69,9 +69,36 @@ pub fn meter(ui: &mut Ui, th: &Theme, strength: Option<&Strength>, compact: bool
     let left = s.label.to_string();
     let lg = super::galley(ui, &left, sans(12.0, Weight::SemiBold), color);
     let lw = lg.size().x.min(width);
+    if width - lw - space::S < 80.0 {
+        // Too narrow side by side: label, then feedback wrapped
+        // under it at the full width — never clipped or painted
+        // past the card edge.
+        let fg = super::wrap_galley(
+            ui,
+            &s.feedback,
+            sans(12.0, Weight::Regular),
+            th.muted,
+            width.max(40.0),
+        );
+        let row_h = lg.size().y + fg.size().y;
+        let (row, row_resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+        let elided = super::text_in(
+            ui,
+            Rect::from_min_size(row.min, Vec2::new(width, lg.size().y)),
+            &left,
+            sans(12.0, Weight::SemiBold),
+            color,
+        );
+        if elided {
+            super::tooltip::show(ui, th, &row_resp, &left, false);
+        }
+        ui.painter()
+            .galley(Pos2::new(row.left(), row.top() + lg.size().y), fg, th.muted);
+        return;
+    }
     // Feedback wraps in the space right of the label; as one
     // right-aligned line it ran off the card ("...or two. Uncon").
-    let feedback_w = (width - lw - space::S).max(40.0);
+    let feedback_w = width - lw - space::S;
     let fg = super::wrap_galley(
         ui,
         &s.feedback,

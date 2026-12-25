@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn invisible_only_password_is_not_kept_in_history() {
         // Explicit \u escapes — no invisible chars in source.
-        // An entry from before the editor check (run 31) can still
+        // An entry from before the editor check can still
         // carry an invisible-only password; changing it, or
         // restoring over it, must not preserve that un-retypable
         // credential in password history.

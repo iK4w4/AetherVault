@@ -7,7 +7,7 @@ use std::time::Instant;
 use eframe::egui::{self, Context, OutputCommand, UiBuilder, ViewportCommand};
 
 use super::lock::{LockOutcome, LockScreen};
-use super::notices::Notices;
+use super::notices::{Notices, ToastAction};
 use super::prefs::Prefs;
 use super::style::Theme;
 use super::update_ui::{UpdateEvent, UpdateUi};
@@ -34,6 +34,17 @@ const WINDOW_MAX_H: f32 = 1060.0;
 const WINDOW_MIN_W: f32 = 920.0;
 const WINDOW_MIN_H: f32 = 620.0;
 
+/// Inner size that keeps `content` (logical points at the
+/// old zoom) the same logical size at `zoom`, clamped to the
+/// window's opening bounds so a zoom-in on a small screen
+/// cannot push the window past them.
+fn zoomed_inner_size(content: egui::Vec2, zoom: f64) -> egui::Vec2 {
+    egui::vec2(
+        (content.x * zoom as f32).clamp(WINDOW_MIN_W, WINDOW_MAX_W),
+        (content.y * zoom as f32).clamp(WINDOW_MIN_H, WINDOW_MAX_H),
+    )
+}
+
 enum Screen {
     Lock(Box<LockScreen>),
     Vault(Box<Vault>),
@@ -47,12 +58,18 @@ pub struct AetherApp {
     zoom: f64,
     screen: Screen,
     notices: Notices,
+    /// A toast action clicked after the vault painted (notices
+    /// paint last, over modals); handed to the vault next frame.
+    pending_toast_action: Option<ToastAction>,
     tray: Tray,
     hidden: bool,
     last_activity: Instant,
     started: Instant,
     first_frame_logged: bool,
     update: UpdateUi,
+    /// Rollback / interrupted-swap notice from before this
+    /// window existed, shown once on the first frame.
+    update_notice: Option<String>,
     /// The update is installed and the new copy is reopening:
     /// closing now is the plan, not a quit to second-guess.
     update_quitting: bool,
@@ -94,12 +111,14 @@ impl AetherApp {
             prefs,
             theme,
             notices: Notices::default(),
+            pending_toast_action: None,
             tray,
             hidden: false,
             last_activity: Instant::now(),
             started,
             first_frame_logged: false,
             update,
+            update_notice: crate::update::take_update_notice(),
             update_quitting: false,
         }
     }
@@ -108,7 +127,10 @@ impl AetherApp {
         if let Screen::Vault(v) = &mut self.screen {
             v.wipe();
         }
-        self.notices.clear_pill();
+        // Lock clears the toast too, not only the pill: an Undo
+        // or save-failure notice belongs to the unlocked session.
+        self.notices.clear_all();
+        self.pending_toast_action = None;
         super::menu::close(ctx);
         super::widgets::select::close_all(ctx);
         // egui keeps per-field undo snapshots of typed secrets;
@@ -171,7 +193,14 @@ impl AetherApp {
     }
 
     /// Why installing must wait right now, or None when safe.
+    /// On the lock screen install always waits: setup, restore
+    /// and unlock forms there may hold typed work that quitting
+    /// for the swap would wipe, and the shell cannot tell a
+    /// plain unlock prompt from a half-filled setup form.
     fn update_block_reason(&self) -> Option<&'static str> {
+        if matches!(self.screen, Screen::Lock(_)) && !self.update.installing() {
+            return Some("Unlock your vault first, then install the update. Nothing was changed.");
+        }
         let (locked, unsaved) = match &self.screen {
             Screen::Lock(_) => (true, false),
             Screen::Vault(v) => (false, v.has_unsaved_work()),
@@ -190,6 +219,17 @@ impl AetherApp {
                     self.notices.toast(reason);
                     return;
                 }
+                // Preflight + recheck first, vault still open:
+                // a blocked or changed release never locks the
+                // user out for nothing.
+                self.update.begin_install(ctx);
+            }
+            UpdateEvent::InstallReady => {
+                if let Some(reason) = self.update_block_reason() {
+                    self.update.abort_install();
+                    self.notices.toast(reason);
+                    return;
+                }
                 // Lock before downloading: the vault stays locked
                 // through the swap and the reopen, and nothing
                 // unlocked is in memory while files move.
@@ -197,6 +237,9 @@ impl AetherApp {
                     self.lock(ctx);
                 }
                 self.update.start_install(ctx);
+            }
+            UpdateEvent::Notice(message) => {
+                self.notices.toast(message);
             }
             UpdateEvent::Installed(exe) => {
                 crate::log::line("update installed; reopening");
@@ -230,8 +273,23 @@ impl AetherApp {
             self.theme_key = key;
         }
         if (self.prefs.zoom - self.zoom).abs() > f64::EPSILON {
+            // Resize with the zoom so the layout keeps the
+            // logical size it had: content points times the
+            // new zoom is the new inner size, clamped to the
+            // same bounds the window opens within. A maximized
+            // or fullscreen window is left alone.
+            let content = ctx.content_rect().size();
+            let maximized = ctx.input(|i| {
+                let v = i.viewport();
+                v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false)
+            });
             self.zoom = self.prefs.zoom;
             ctx.set_zoom_factor(self.zoom as f32);
+            if !maximized {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(zoomed_inner_size(
+                    content, self.zoom,
+                )));
+            }
         }
     }
 
@@ -341,6 +399,9 @@ impl eframe::App for AetherApp {
         if let Some(event) = self.update.poll() {
             self.handle_update_event(ctx, event);
         }
+        // 24h periodic / 1h retry while the app stays open.
+        let checks_enabled = self.prefs.update_check;
+        self.update.maybe_periodic(ctx, checks_enabled);
         let active = ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO);
         if active && self.last_activity.elapsed().as_secs() >= 5 {
             self.last_activity = Instant::now();
@@ -366,20 +427,7 @@ impl eframe::App for AetherApp {
             self.quit(&ctx);
         }
         let body = egui::Rect::from_min_max(egui::pos2(full.left(), bar.bottom()), full.max);
-        let (toast_action, pill_cleared) = self.notices.show(&ctx, &th);
-        if pill_cleared {
-            // Tracked sweep only: the pill stands for a clearable
-            // copy, and Clear must not wipe whatever replaced it
-            // (a persistent recovery-key copy, foreign content).
-            // The pill also shows for lock-screen copies, where
-            // the session-gated clear would do nothing.
-            if matches!(self.screen, Screen::Vault(_)) {
-                self.svc.clear_tracked_clipboard();
-            } else {
-                crate::vault::clipboard::clear_tracked_secret();
-            }
-            self.notices.clear_pill();
-        }
+        let toast_action = self.pending_toast_action.take();
         match &mut self.screen {
             Screen::Lock(lock) => {
                 let outcome = ui
@@ -396,6 +444,10 @@ impl eframe::App for AetherApp {
                         // frame — rendering proves nothing about
                         // opening the vault.
                         crate::update::confirm_update_started();
+                        // A long-locked app checks again on use
+                        // when the last check is stale.
+                        let checks_enabled = self.prefs.update_check;
+                        self.update.maybe_periodic(&ctx, checks_enabled);
                         // The typed master password / recovery key
                         // must not survive in field undo history.
                         super::widgets::field::clear_all_undoers(&ctx);
@@ -468,15 +520,56 @@ impl eframe::App for AetherApp {
         self.route_copies(&ctx);
         let dismissed = self.prefs.update_dismissed.clone();
         let checks_enabled = self.prefs.update_check;
-        if let Some(event) = self.update.banner(&ctx, &th, &dismissed, checks_enabled) {
+        // No banner over the lock/setup screen, a menu, or a
+        // dropdown; it waits for a quiet vault screen.
+        let banner_allowed = matches!(self.screen, Screen::Vault(_))
+            && !super::menu::is_open(&ctx)
+            && !super::widgets::select::any_open(&ctx);
+        if let Some(event) =
+            self.update
+                .banner(&ctx, &th, &dismissed, checks_enabled, banner_allowed)
+        {
             self.handle_update_event(&ctx, event);
         }
+        // A non-urgent update dialog queues behind a vault
+        // modal instead of stacking over it.
+        let queued = matches!(self.screen, Screen::Vault(_))
+            && ctx.memory(|m| m.top_modal_layer().is_some())
+            && !self.update.dialog_shown_last_frame(&ctx);
         let block_reason = self.update_block_reason();
-        if let Some(event) = self.update.dialog(&ctx, &th, block_reason) {
+        if let Some(event) = self.update.dialog(&ctx, &th, block_reason, queued) {
             self.handle_update_event(&ctx, event);
+        }
+        // Notices paint after the vault and the update dialog:
+        // a sticky failure toast stays visible over a modal, and
+        // ordinary toasts/pill are suppressed by this frame's
+        // modal state, not last frame's. A clicked toast action
+        // is handed to the vault on the next frame.
+        let (toast_action, pill_cleared) = self.notices.show(&ctx, &th);
+        if matches!(self.screen, Screen::Vault(_)) {
+            self.pending_toast_action = toast_action;
+        }
+        if pill_cleared {
+            // Tracked sweep only: the pill stands for a clearable
+            // copy, and Clear must not wipe whatever replaced it
+            // (a persistent recovery-key copy, foreign content).
+            // The pill also shows for lock-screen copies, where
+            // the session-gated clear would do nothing.
+            if matches!(self.screen, Screen::Vault(_)) {
+                self.svc.clear_tracked_clipboard();
+            } else {
+                crate::vault::clipboard::clear_tracked_secret();
+            }
+            self.notices.clear_pill();
         }
         if !self.first_frame_logged {
             self.first_frame_logged = true;
+            // The new exe reached the UI: it starts, so it is
+            // never rolled back for being closed while locked.
+            crate::update::mark_update_started();
+            if let Some(notice) = self.update_notice.take() {
+                self.notices.toast(notice);
+            }
             crate::log::line(&format!(
                 "startup: first frame after {} ms",
                 self.started.elapsed().as_millis()
@@ -491,6 +584,18 @@ impl eframe::App for AetherApp {
 
 /// Start the app. Returns when the window closes.
 pub fn run(started: Instant) {
+    // Swap watcher copy: no window, no instance claim, just
+    // restore-and-reopen if the parent died mid-swap.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == crate::update::WATCH_ARG) {
+        if let (Some(pid), Some(exe)) = (
+            args.get(pos + 1).and_then(|p| p.parse::<u32>().ok()),
+            args.get(pos + 2),
+        ) {
+            crate::update::run_swap_watcher(pid, std::path::Path::new(exe));
+        }
+        return;
+    }
     crate::log::install_panic_hook();
     crate::log::line(concat!(
         "app starting (AetherVault ",
@@ -520,12 +625,23 @@ pub fn run(started: Instant) {
     }
     // A crash mid-swap can leave no exe, only the marked .old
     // copy. If that copy is what got launched, restore it to the
-    // exe name and reopen from there.
+    // exe name and reopen from there. A .failed copy (the new
+    // exe a rollback set aside) is never run as the app either:
+    // reopen the real exe beside it, or exit.
     if let Ok(running) = std::env::current_exe() {
         let name = running
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
-        if let Some(exe_name) = name.as_deref().and_then(|n| n.strip_suffix(".old")) {
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = name
+            .strip_suffix(".old")
+            .or_else(|| name.strip_suffix(".failed"))
+            .or_else(|| {
+                // .failed2, .failed3, ... from repeated rollbacks.
+                let (base, digits) = name.rsplit_once(".failed")?;
+                (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(base)
+            });
+        if let Some(exe_name) = stem {
             let exe = running.with_file_name(exe_name);
             if crate::update::recover_interrupted_swap(&exe) {
                 crate::log::line("update swap was interrupted; restored the previous version");
@@ -533,6 +649,14 @@ pub fn run(started: Instant) {
                     return;
                 }
             }
+            if exe.exists() && crate::update::relaunch_updated(&exe).is_ok() {
+                crate::log::line("launched a set-aside update copy; reopened the real app");
+                return;
+            }
+            crate::log::line(
+                "launched a set-aside update copy with no real app beside it; exiting",
+            );
+            return;
         }
     }
     // With the claim held, count this start against a pending
@@ -604,5 +728,33 @@ pub fn run(started: Instant) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => crate::log::line(&format!("app failed to run: {e}")),
         Err(_) => crate::log::line("app stopped after an unexpected error"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoomed_inner_size_keeps_logical_size_and_clamps() {
+        // Opening layout at the 125 % default, zoomed to 100 %:
+        // the window shrinks by the same ratio.
+        assert_eq!(
+            zoomed_inner_size(egui::vec2(1180.0, 900.0), 1.0),
+            egui::vec2(1180.0, 900.0)
+        );
+        assert_eq!(
+            zoomed_inner_size(egui::vec2(1180.0, 900.0), 1.25),
+            egui::vec2(1475.0, 1060.0)
+        );
+        // Past the bounds both ways the clamp wins.
+        assert_eq!(
+            zoomed_inner_size(egui::vec2(2000.0, 2000.0), 1.5),
+            egui::vec2(WINDOW_MAX_W, WINDOW_MAX_H)
+        );
+        assert_eq!(
+            zoomed_inner_size(egui::vec2(500.0, 400.0), 0.8),
+            egui::vec2(WINDOW_MIN_W, WINDOW_MIN_H)
+        );
     }
 }

@@ -6,7 +6,8 @@ use serde_json::Value;
 use super::csv::{parse_rows, Columns};
 use super::time::parse_imported_time;
 use super::{
-    check_size, field, normalize_expiry, normalize_totp, ImportError, ImportResult, Imported,
+    check_size, field, is_sensitive_label, normalize_expiry, normalize_totp, ImportError,
+    ImportResult, Imported,
 };
 use crate::logic::ids::{new_id, now_ms};
 use crate::logic::validate::has_no_visible_characters;
@@ -97,6 +98,7 @@ fn import_json(data: &Value) -> Imported {
     }
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
     let empty = Value::Object(Default::default());
     for item in &raw_items {
         if !item.is_object() {
@@ -187,15 +189,19 @@ fn import_json(data: &Value) -> Imported {
                 continue;
             }
             let label = text_or(f.get("name"), &text_or(f.get("designation"), "Field"));
+            // A duplicate password-designated field is a secret
+            // whatever its label/type say; a secret-named label
+            // is hidden like in every other importer.
             let hidden = text_or(f.get("type"), "").eq_ignore_ascii_case("concealed")
-                || label.to_lowercase().contains("password");
+                || is_sensitive_label(&label)
+                || f.get("designation").and_then(Value::as_str) == Some("password");
             match f.get("designation").and_then(Value::as_str) {
                 Some("username") if username.is_empty() => username = value,
                 Some("password") if password.is_empty() => password = value,
                 _ => login_field_extras.push((label, value, hidden)),
             }
         }
-        let password_history: Vec<HistoryItem> = details
+        let mut password_history: Vec<HistoryItem> = details
             .get("passwordHistory")
             .and_then(Value::as_array)
             .map(|list| {
@@ -219,6 +225,14 @@ fn import_json(data: &Value) -> Imported {
                     .collect()
             })
             .unwrap_or_default();
+        if password_history.len() > 15 {
+            warnings.push(format!(
+                "\"{title}\" was imported with its newest 15 old passwords; {} older one{} in its 1Password password history couldn't be kept.",
+                password_history.len() - 15,
+                if password_history.len() - 15 == 1 { "" } else { "s" },
+            ));
+            password_history.truncate(15);
+        }
         let created = parse_imported_time(item.get("createdAt")).unwrap_or(now);
         let updated = parse_imported_time(item.get("updatedAt")).unwrap_or(created);
         let (mut card_number, mut cardholder, mut expiry, mut cvv, mut card_pin) = (
@@ -234,6 +248,7 @@ fn import_json(data: &Value) -> Imported {
         let mut totp_fields: Vec<(String, String)> = Vec::new();
         // (label, value, hidden, consumed by a card slot)
         let mut all_fields: Vec<(String, String, bool, bool)> = Vec::new();
+        let mut has_file_field = false;
         for s in details
             .get("sections")
             .and_then(Value::as_array)
@@ -249,6 +264,9 @@ fn import_json(data: &Value) -> Imported {
                 .filter(|f| f.is_object())
             {
                 let value = f.get("value");
+                if value.and_then(|v| v.get("file")).is_some() {
+                    has_file_field = true;
+                }
                 let vget = |k: &str| value.and_then(|v| v.get(k));
                 let id = text_or(f.get("id"), "");
                 let ftitle = text_or(f.get("title"), &id);
@@ -337,6 +355,13 @@ fn import_json(data: &Value) -> Imported {
                 } else {
                     None
                 };
+                // Card-slot fields are hidden wherever they land:
+                // the consumed first value is excluded from the
+                // card's custom fields, a duplicate second value
+                // (or the same field on a non-card item) stays
+                // only as a hidden field, never searchable plain
+                // text under an innocent label like "number".
+                let hidden = hidden || slot.is_some() || is_sensitive_label(&ftitle);
                 let mut consumed = false;
                 if let Some(slot) = slot {
                     if slot.is_empty() || *slot == val {
@@ -473,7 +498,29 @@ fn import_json(data: &Value) -> Imported {
                 }
             }
         };
-        if cat_hint == "003" || cat_hint.contains("NOTE") {
+        let is_document = cat_hint == "006"
+            || cat_hint.contains("DOCUMENT")
+            || details.get("documentAttributes").is_some()
+            || has_file_field;
+        if is_document {
+            // The item's fields import as a note; the document
+            // file itself cannot come over.
+            warnings.push(format!(
+                "\"{title}\" was imported as a note, but its document file couldn't come with it. Documents can't be moved into AetherVault, so save the file from 1Password separately if you still need it."
+            ));
+            let mut e = entry(
+                Category::Note,
+                &title,
+                favorite,
+                tags,
+                notes,
+                created,
+                updated,
+            );
+            e.custom_fields = as_fields(false);
+            login_extras(&mut e.custom_fields);
+            entries.push(e);
+        } else if cat_hint == "003" || cat_hint.contains("NOTE") {
             let mut e = entry(
                 Category::Note,
                 &title,
@@ -610,7 +657,7 @@ fn import_json(data: &Value) -> Imported {
     Ok(ImportResult {
         entries,
         skipped,
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -624,7 +671,26 @@ fn import_csv(raw: &str) -> Imported {
         return Err("That CSV file doesn't look like a 1Password export. Check the format you picked above matches the file.".into());
     }
     let now = now_ms();
-    let (mut entries, mut skipped) = (Vec::new(), Vec::new());
+    let (mut entries, mut skipped, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+    // Built once: HashSet sweep, not a linear scan per header
+    // per row.
+    let consumed: std::collections::HashSet<&str> = [
+        "title",
+        "url",
+        "website",
+        "username",
+        "password",
+        "otpauth",
+        "one-time password",
+        "tags",
+        "notes",
+        "type",
+        "favorite",
+        "trashed",
+        "archived",
+    ]
+    .into_iter()
+    .collect();
     for r in &rows[1..] {
         let g = |k: &str| cols.get(r, k).to_string();
         let first = |ks: &[&str]| {
@@ -666,36 +732,17 @@ fn import_csv(raw: &str) -> Imported {
             "true" | "yes" | "1"
         );
         // Preserve unknown/duplicate/overflow columns.
-        let consumed = [
-            "title",
-            "url",
-            "website",
-            "username",
-            "password",
-            "otpauth",
-            "one-time password",
-            "tags",
-            "notes",
-            "type",
-            "favorite",
-            "trashed",
-            "archived",
-        ];
         let mut extra_fields = Vec::new();
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (idx, (lower, orig)) in cols.headers().enumerate() {
-            let duplicate = seen.contains(&lower);
-            seen.push(lower);
-            if !duplicate && consumed.contains(&lower) {
+            let duplicate = !seen.insert(lower);
+            if !duplicate && consumed.contains(lower) {
                 continue;
             }
             let value = r.get(idx).cloned().unwrap_or_default();
             if !has_no_visible_characters(&value) {
-                let sensitive = [
-                    "password", "secret", "token", "key", "pin", "cvv", "card", "recovery",
-                ]
-                .iter()
-                .any(|n| lower.contains(n));
+                // Unknown/duplicate columns are hidden by
+                // default: unrecognised data is not indexed.
                 extra_fields.push(field(
                     if orig.is_empty() {
                         format!("Extra column {}", idx + 1)
@@ -703,7 +750,7 @@ fn import_csv(raw: &str) -> Imported {
                         orig.to_string()
                     },
                     value,
-                    sensitive,
+                    true,
                 ));
             }
         }
@@ -737,7 +784,14 @@ fn import_csv(raw: &str) -> Imported {
             ));
             continue;
         }
-        let category = if type_col.contains("identity") {
+        if type_col.contains("document") {
+            warnings.push(format!(
+                "\"{title}\" was imported as a note, but its document file couldn't come with it. Documents can't be moved into AetherVault, so save the file from 1Password separately if you still need it."
+            ));
+        }
+        let category = if type_col.contains("document") {
+            Category::Note
+        } else if type_col.contains("identity") {
             Category::Identity
         } else if type_col.contains("credit") || type_col.contains("card") {
             Category::Card
@@ -758,7 +812,7 @@ fn import_csv(raw: &str) -> Imported {
     Ok(ImportResult {
         entries,
         skipped,
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -852,7 +906,7 @@ mod tests {
         // land raw — `normalize_expiry` only split on '/' and
         // '-', and a side with a space failed the digit check —
         // and `valid_expiry` rejects the raw value the first
-        // time the card is edited. Same failure mode run 88
+        // time the card is edited. Same failure mode an earlier fix
         // closed for compact MMYYYY.
         for (raw, want) in [
             ("12.28", "12/28"),
@@ -1138,5 +1192,89 @@ mod tests {
             .custom_fields
             .iter()
             .any(|f| has_no_visible_characters(&f.value)));
+    }
+
+    #[test]
+    fn card_slot_duplicates_hidden_and_consumed_excluded() {
+        let data = json!({"items": [{"categoryUuid": "002", "overview": {"title": "Card"},
+        "details": {"sections": [{"fields": [
+            {"id": "ccnum", "title": "number", "value": {"string": "4111111111111111"}},
+            {"id": "ccnum", "title": "number", "value": {"string": "5500005555555559"}},
+            {"title": "Recovery code", "value": {"string": "REC-9"}},
+            {"title": "Bank", "value": {"string": "Example Bank"}}
+        ]}]}}]});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.card_number, "4111111111111111");
+        // Consumed slot value excluded from custom fields; the
+        // duplicate stays, hidden despite the innocent label.
+        assert!(!e
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "4111111111111111"));
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "5500005555555559" && f.hidden));
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Recovery code" && f.hidden));
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Bank" && !f.hidden));
+        // Duplicate password-designated login field hidden too.
+        let data = json!({"items": [{"categoryUuid": "001", "overview": {"title": "Site"},
+        "details": {"loginFields": [
+            {"designation": "password", "name": "password", "value": "current"},
+            {"designation": "password", "name": "second", "value": "other-secret"}
+        ]}}]});
+        let r = import(&data.to_string()).unwrap();
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "other-secret" && f.hidden));
+    }
+
+    #[test]
+    fn document_items_warn_and_history_truncation_warns() {
+        let history: Vec<_> = (0..16)
+            .map(|i| json!({"value": format!("old-{i}"), "time": 1700000000}))
+            .collect();
+        let data = json!({"items": [
+            {"categoryUuid": "006", "overview": {"title": "Passport scan"},
+             "details": {"notesPlain": "scan", "documentAttributes": {"fileName": "passport.pdf"}}},
+            {"categoryUuid": "001", "overview": {"title": "Site"},
+             "details": {"loginFields": [{"designation": "password", "value": "pw"}],
+                         "passwordHistory": history}}
+        ]});
+        let r = import(&data.to_string()).unwrap();
+        assert_eq!(r.entries[0].category, Category::Note);
+        assert_eq!(r.entries[1].password_history.len(), 15);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("document file")),
+            "{:?}",
+            r.warnings
+        );
+        assert!(
+            r.warnings.iter().any(|w| w.contains("newest 15")),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn csv_unknown_extra_hidden_and_document_warns() {
+        let r = import(
+            "title,url,username,password,notes,type,Mystery\nDoc,,,,note,Document,mystery-value\n",
+        )
+        .unwrap();
+        assert_eq!(r.entries[0].category, Category::Note);
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Mystery" && f.hidden));
+        assert!(r.warnings.iter().any(|w| w.contains("document file")));
     }
 }

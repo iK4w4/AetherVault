@@ -108,6 +108,130 @@ pub(crate) fn check_size(text: &str) -> Result<(), ImportError> {
     Ok(())
 }
 
+/// The one sensitive-label judge every importer shares. A field
+/// whose label names a secret imports hidden (out of search)
+/// even when the source format marks it plain text: a Bitwarden
+/// text field called "Recovery code", a 1Password string field
+/// called "API key", a Proton text field called "Seed phrase"
+/// are secrets whatever type tag they carry.
+///
+/// Matching is token-based (camelCase, snake_case and spaces all
+/// split) so short needles do not fire inside innocent words —
+/// "shipping" is not a PIN, "author" is not auth, "monkey" is
+/// not a key — plus substring checks for the long unambiguous
+/// needles, which also catch concatenated labels ("otpsecret",
+/// "recoverycode") that tokenising cannot split.
+pub(crate) fn is_sensitive_label(label: &str) -> bool {
+    // Tokenise: boundaries at non-alphanumerics, lower->upper
+    // transitions, and acronym ends ("SSNNumber" -> ssn, number).
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = label.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let boundary = !cur.is_empty()
+            && c.is_uppercase()
+            && (chars[i - 1].is_lowercase()
+                || chars[i - 1].is_ascii_digit()
+                || (chars[i - 1].is_uppercase()
+                    && chars.get(i + 1).is_some_and(|n| n.is_lowercase())));
+        if boundary {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        cur.extend(c.to_lowercase());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    const TOKEN_NEEDLES: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "passcode",
+        "passphrase",
+        "secret",
+        "token",
+        "totp",
+        "otp",
+        "pin",
+        "cvv",
+        "cvc",
+        "ssn",
+        "passport",
+        "license",
+        "licence",
+        "recovery",
+        "backup",
+        "seed",
+        "key",
+        "auth",
+        "answer",
+        "iban",
+        "dob",
+        "birthdate",
+        "credential",
+        "credentials",
+        "private",
+        "mnemonic",
+        "2fa",
+        "cvv2",
+    ];
+    if tokens.iter().any(|t| TOKEN_NEEDLES.contains(&t.as_str())) {
+        return true;
+    }
+    // Phrases whose parts are innocent alone.
+    let joined = tokens.join(" ");
+    const PHRASES: &[&str] = &[
+        "social security",
+        "card number",
+        "account number",
+        "routing number",
+        "security code",
+        "verification number",
+        "verification code",
+        "one time",
+        "two factor",
+        "date of birth",
+        "birth date",
+        "national id",
+        "tax id",
+        "access code",
+        "login code",
+        "security question",
+    ];
+    if PHRASES.iter().any(|p| joined.contains(p)) {
+        return true;
+    }
+    // Concatenated labels with no boundary to split on.
+    let squashed: String = tokens.concat();
+    const SQUASHED_NEEDLES: &[&str] = &[
+        "password",
+        "passphrase",
+        "passcode",
+        "secret",
+        "totp",
+        "recovery",
+        "passport",
+        "token",
+        "seedphrase",
+        "privatekey",
+        "apikey",
+        "backupcode",
+        "socialsecurity",
+        "cardnumber",
+        "accountnumber",
+        "securitycode",
+        "birthdate",
+        "dateofbirth",
+    ];
+    SQUASHED_NEEDLES.iter().any(|n| squashed.contains(n))
+}
+
 pub(crate) fn field(
     label: impl Into<String>,
     value: impl Into<String>,
@@ -202,4 +326,63 @@ pub(crate) fn normalize_expiry(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_sensitive_label;
+
+    #[test]
+    fn sensitive_labels_match_across_spellings() {
+        for label in [
+            "Recovery code",
+            "recoveryCode",
+            "api_key",
+            "API Key",
+            "otpsecret",
+            "OTP secret",
+            "totp_seed",
+            "card_number",
+            "Card Number",
+            "identity_ssn",
+            "SSNNumber",
+            "login_password",
+            "Seed phrase",
+            "privateKey",
+            "Security answer",
+            "PIN",
+            "pin_code",
+            "CVV2",
+            "dateOfBirth",
+            "Social Security Number",
+            "backupCodes",
+            "One-time password",
+            "verification number",
+            "IBAN",
+            "driver's license",
+        ] {
+            assert!(is_sensitive_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn innocent_labels_do_not_match_short_needles() {
+        for label in [
+            "Shipping address",
+            "Author",
+            "Monkey",
+            "Bank",
+            "Nickname",
+            "Cardholder",
+            "Brand",
+            "Additional URL",
+            "HTTP realm",
+            "Secondary username",
+            "Company",
+            "Keyboard layout",
+            "Pinterest",
+        ] {
+            assert!(!is_sensitive_label(label), "{label}");
+        }
+    }
 }

@@ -225,12 +225,33 @@ impl Default for PassphraseOptions {
     }
 }
 
+/// Words that may be drawn for `separator`: a word containing
+/// the separator (the EFF list's "drop-down", "felt-tip",
+/// "t-shirt", "yo-yo" under the default "-") makes the joined
+/// passphrase ambiguous — "yo-yo" + "castle" and "yo" is not a
+/// word, but "drop-down-castle" parses two ways against
+/// "drop" + "down-castle"-shaped draws in general, so distinct
+/// draws collide and the claimed entropy overstates the real
+/// distribution. Excluding those words keeps the entropy
+/// figure exact for the construction.
+fn eligible_words(separator: &str) -> Vec<&'static str> {
+    if separator.is_empty() {
+        return WORDLIST.clone();
+    }
+    WORDLIST
+        .iter()
+        .copied()
+        .filter(|w| !w.contains(separator))
+        .collect()
+}
+
 pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<String> {
     if opts.words == 0 || opts.words > 20 {
         return Err(VaultError::Validation(
             "Passphrase must have between 1 and 20 words.".into(),
         ));
     }
+    let eligible = eligible_words(&opts.separator);
     let mut rng = UnwrapErr(SysRng);
     let mut parts: Vec<String> = Vec::with_capacity(opts.words);
     // Draw without replacement: a repeated word would cost
@@ -240,11 +261,11 @@ pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<String> {
     // at most 20 picks out of 7,776.
     let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();
     while parts.len() < opts.words {
-        let idx = rng.random_range(0..WORDLIST.len());
+        let idx = rng.random_range(0..eligible.len());
         if !used.insert(idx) {
             continue;
         }
-        let mut w = WORDLIST[idx].to_string();
+        let mut w = eligible[idx].to_string();
         if opts.capitalize {
             let mut cs = w.chars();
             if let Some(first) = cs.next() {
@@ -262,14 +283,20 @@ pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<String> {
 }
 
 /// Exact entropy of a passphrase under this generator:
-/// log2(P(7776, words)) — draws are without replacement (run 92),
-/// so each pick has one fewer word to choose from — plus the
-/// optional digit. Capitalising is deterministic, so it adds
-/// nothing.
+/// log2(P(eligible, words)) — draws are without replacement
+///, so each pick has one fewer word to choose from,
+/// and words containing the separator are excluded from the
+/// pool (see `eligible_words`) — plus the optional digit.
+/// Capitalising is deterministic, so it adds nothing. Options
+/// `generate_passphrase` would reject report 0.
 pub fn passphrase_entropy_bits(opts: &PassphraseOptions) -> f64 {
+    if opts.words == 0 || opts.words > 20 {
+        return 0.0;
+    }
+    let pool = eligible_words(&opts.separator).len();
     let mut bits = 0.0;
     for i in 0..opts.words {
-        bits += ((WORDLIST.len() - i) as f64).log2();
+        bits += ((pool - i) as f64).log2();
     }
     if opts.append_digit {
         bits += (10f64).log2();
@@ -517,7 +544,7 @@ mod tests {
 
     #[test]
     fn passphrase_entropy_is_exact_without_replacement() {
-        // Run 92 made draws without replacement, so the exact
+        // Draws are without replacement, so the exact
         // entropy is log2(P(7776, words)) = sum log2(7776 - i),
         // not words * log2(7776): at 20 words the naive figure
         // overstates by ~0.035 bits (258.496 vs 258.461).
@@ -549,6 +576,47 @@ mod tests {
             words.dedup();
             assert_eq!(words.len(), 20, "repeated word in {pp}");
         }
+    }
+
+    #[test]
+    fn hyphenated_words_excluded_under_dash_separator() {
+        // The EFF list's four hyphenated words would make a
+        // dash-joined passphrase ambiguous and the entropy
+        // figure inexact; they are out of the pool under "-",
+        // in it under other separators.
+        let dash = eligible_words("-");
+        assert_eq!(dash.len(), WORDLIST.len() - 4);
+        for w in ["drop-down", "felt-tip", "t-shirt", "yo-yo"] {
+            assert!(!dash.contains(&w), "{w}");
+            assert!(eligible_words("_").contains(&w), "{w}");
+        }
+        let opts = PassphraseOptions {
+            words: 6,
+            separator: "-".to_string(),
+            capitalize: false,
+            append_digit: false,
+        };
+        let exact: f64 = (0..6).map(|i| ((7772 - i) as f64).log2()).sum();
+        assert!((passphrase_entropy_bits(&opts) - exact).abs() < 1e-9);
+        for _ in 0..100 {
+            let pp = generate_passphrase(&opts).expect("gen");
+            assert_eq!(pp.split('-').count(), 6, "{pp}");
+        }
+        // Rejected options report 0, not a figure (or a panic).
+        assert_eq!(
+            passphrase_entropy_bits(&PassphraseOptions {
+                words: 0,
+                ..opts.clone()
+            }),
+            0.0
+        );
+        assert_eq!(
+            passphrase_entropy_bits(&PassphraseOptions {
+                words: 10_000,
+                ..opts
+            }),
+            0.0
+        );
     }
 
     #[test]

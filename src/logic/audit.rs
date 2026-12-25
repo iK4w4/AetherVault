@@ -207,22 +207,107 @@ pub fn normalize_domain(raw_url: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    let no_scheme = match raw.find("://") {
-        Some(p) => raw[p + 3..].split("://").next().unwrap_or(""),
-        None => raw,
+    // The authority part of a hierarchical URL, or None for an
+    // opaque scheme. Backslash is a delimiter everywhere a
+    // slash is: browsers treat "https://example.com\\reset?token=…"
+    // and "https:\\\\example.com" as host + path, so splitting
+    // only on '/' glued the secret path onto the "host" — and
+    // search indexed it. Opaque schemes (mailto:, data:,
+    // javascript:, tel:, otpauth: without //, …) have no host
+    // at all: their body can be a secret, so they yield None
+    // instead of a fake domain like "mailto".
+    const OPAQUE_SCHEMES: &[&str] = &[
+        "mailto",
+        "data",
+        "javascript",
+        "vbscript",
+        "tel",
+        "sms",
+        "about",
+        "chrome",
+        "blob",
+        "file",
+        "urn",
+        "geo",
+        "bitcoin",
+        "magnet",
+        "view-source",
+        "otpauth",
+        "steam",
+    ];
+    const SPECIAL_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp", "ftps"];
+    let rest: &str = if let Some(r) = raw
+        .strip_prefix("//")
+        .or_else(|| raw.strip_prefix("\\\\"))
+        .or_else(|| raw.strip_prefix("/\\"))
+        .or_else(|| raw.strip_prefix("\\/"))
+    {
+        r
+    } else if let Some(colon) = raw.find(':') {
+        let scheme = &raw[..colon];
+        let after = &raw[colon + 1..];
+        let scheme_shaped = scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        if !scheme_shaped {
+            raw
+        } else {
+            let scheme_lower = scheme.to_lowercase();
+            if OPAQUE_SCHEMES.contains(&scheme_lower.as_str()) {
+                return None;
+            }
+            // "example.com:8080/path" / "localhost:8080" is a
+            // host with a port, not a scheme: digits after the
+            // colon, then a delimiter or the end.
+            let port_like = {
+                let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+                digits > 0
+                    && after[digits..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| matches!(c, '/' | '\\' | '?' | '#'))
+            };
+            if port_like && !SPECIAL_SCHEMES.contains(&scheme_lower.as_str()) {
+                raw
+            } else if after.starts_with("//")
+                || after.starts_with("\\\\")
+                || after.starts_with("/\\")
+                || after.starts_with("\\/")
+            {
+                &after[2..]
+            } else if SPECIAL_SCHEMES.contains(&scheme_lower.as_str()) {
+                // Browsers read "https:example.com",
+                // "https:/example.com" and the backslash forms
+                // as the same hierarchical URL.
+                after.trim_start_matches(['/', '\\'])
+            } else {
+                // scheme:path with no authority — opaque.
+                return None;
+            }
+        }
+    } else {
+        raw
     };
-    let mut host = no_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let mut host = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     if let Some(at) = host.rfind('@') {
         host = &host[at + 1..];
     }
     let host = if host.starts_with('[') {
-        match host.find(']') {
-            Some(end) => &host[..=end],
-            None => host,
-        }
+        let end = host.find(']')?;
+        &host[..=end]
     } else {
-        match host.rfind(':') {
-            Some(colon) => &host[..colon],
+        match host.find(':') {
+            Some(colon) => {
+                let port = &host[colon + 1..];
+                if !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                &host[..colon]
+            }
             None => host,
         }
     };
@@ -230,7 +315,14 @@ pub fn normalize_domain(raw_url: &str) -> Option<String> {
     let host = host.strip_prefix("www.").unwrap_or(&host);
     // A trailing dot is the same host ("github.com." == "github.com").
     let host = host.trim_end_matches('.').to_string();
-    (!host.is_empty()).then_some(host)
+    if host.is_empty()
+        || host.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`' | '^' | '{' | '}' | '|')
+        })
+    {
+        return None;
+    }
+    Some(host)
 }
 
 /// True when `domain` or any parent domain supports TOTP.
@@ -430,7 +522,7 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
     // Expired cards: the detail view, list row, editor and search
     // already flag them (runs 98–102), but the health audit never
     // did — `compute` takes no "now", and none existed until
-    // `card::current_year_month` (run 98). Cards are not logins,
+    // `card::current_year_month`. Cards are not logins,
     // so they stay out of the score denominator; the issue
     // carries weight 0 and never charges the score.
     let (year, month) = super::card::current_year_month();
@@ -521,7 +613,7 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
                 .password
                 .as_ref()
                 // An invisible-only password (old vaults can still
-                // hold one — the editor refuses them since run 31)
+                // hold one — the editor refuses them )
                 // is no usable credential, so it reads as "No
                 // password" instead of "· 8 chars": `is_empty`
                 // misses zero-width/BOM marks, none of which is
@@ -600,7 +692,7 @@ pub fn compare_titles(a: &str, b: &str) -> std::cmp::Ordering {
     // A title with no visible characters folds to "" via
     // search::normalize, so it sorted before every real title
     // — while the list row displays it as "Untitled Entry"
-    // (ui/vault/list.rs, run 74). Sort it where it shows.
+    // (ui/vault/list.rs). Sort it where it shows.
     let fold = |s: &str| {
         if super::validate::has_no_visible_characters(s) {
             // Same fallback the list row displays, normalized
@@ -646,6 +738,46 @@ mod tests {
             Some("sub.example.com")
         );
         assert_eq!(normalize_domain(""), None);
+    }
+
+    #[test]
+    fn normalize_domain_backslash_and_opaque_schemes() {
+        // Backslash is a path delimiter to browsers: the secret
+        // path must not glue onto the host.
+        for url in [
+            r"https://example.com\reset?token=sekrit",
+            r"https:\\example.com\login",
+            r"https:\example.com",
+            r"\\example.com\share",
+            "https:example.com/login",
+            "//example.com/login",
+            "example.com:8080/login",
+            "localhost:8080/login",
+        ] {
+            assert_eq!(
+                normalize_domain(url).as_deref(),
+                Some(if url.contains("localhost") {
+                    "localhost"
+                } else {
+                    "example.com"
+                }),
+                "{url}"
+            );
+        }
+        // Opaque schemes have no host; their body may be a secret.
+        for url in [
+            "mailto:alice@example.com",
+            "data:text/plain,sekrit",
+            "javascript:alert(1)",
+            "tel:+15551234567",
+            "about:config",
+            "otpauth://totp/X?secret=JBSWY3DPEHPK3PXP",
+            "steam://JBSWY3DPEHPK3PXP",
+            "custom-scheme:some/path",
+            "file:///home/user/secret.txt",
+        ] {
+            assert_eq!(normalize_domain(url), None, "{url}");
+        }
     }
 
     #[test]
@@ -865,8 +997,7 @@ mod tests {
                 e.title = "Router".into();
                 e.username = "admin".into();
                 // Eight zero-width non-joiners: an old vault can
-                // still hold one (the editor refuses them since
-                // run 31); the member line must read "No password",
+                // still hold one (the editor refuses them now); the member line must read "No password",
                 // not "· 8 chars".
                 e.password =
                     Some("\u{200c}\u{200c}\u{200c}\u{200c}\u{200c}\u{200c}\u{200c}\u{200c}".into());
@@ -1096,7 +1227,7 @@ mod tests {
     #[test]
     fn compare_titles_sorts_invisible_only_titles_as_untitled_entry() {
         // The list row displays an invisible-only title as
-        // "Untitled Entry" (run 74), but compare_titles folded
+        // "Untitled Entry", but compare_titles folded
         // it to "" via search::normalize, so it sorted before
         // every real title instead of under "U" where it shows.
         use std::cmp::Ordering;
@@ -1116,7 +1247,7 @@ mod tests {
     fn health_audit_flags_cards_expiring_soon_without_charging_the_score() {
         // The detail view, list row, editor and search already
         // flag cards expiring soon (runs 104–106, 108), and the
-        // audit flags expired cards (run 103) — but a card
+        // audit flags expired cards — but a card
         // expiring this month got no audit finding. The expiry
         // is built off the real clock so the test holds
         // whenever it runs.
@@ -1139,8 +1270,8 @@ mod tests {
 
     #[test]
     fn health_audit_flags_cards_with_an_invalid_expiry_without_charging_the_score() {
-        // The audit flags expired cards (run 103) and cards
-        // expiring soon (run 109) — but an unparseable expiry
+        // The audit flags expired cards and cards
+        // expiring soon — but an unparseable expiry
         // ("13/29", "28.12") read as not-expired in both checks,
         // so an imported card carrying one got no finding at all:
         // `normalize_expiry` leaves shapes it cannot read raw,
@@ -1199,7 +1330,7 @@ mod tests {
         // The detail view, list row, editor and search already
         // flagged expired cards (runs 98–102), but the health
         // audit never did — `compute` took no "now" until
-        // `card::current_year_month` (run 98). "01/20" expired
+        // `card::current_year_month`. "01/20" expired
         // in 2020 and "12/99" runs to 2099, so the test holds
         // whenever it runs.
         let r = audit(&[card("01/20"), card("12/99")]);

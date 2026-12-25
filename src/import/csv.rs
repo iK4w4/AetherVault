@@ -126,25 +126,34 @@ pub fn parse_rows(raw: &str, unsanitize: bool) -> Vec<Vec<String>> {
 /// as an empty cell (JavaScript's `r[-1] || ''`). The original
 /// header text is kept alongside, for labelling preserved
 /// extra columns as custom fields.
-pub struct Columns(Vec<(String, String)>);
+pub struct Columns {
+    headers: Vec<(String, String)>,
+    /// First occurrence per lowercase name, so `get` is O(1)
+    /// instead of a linear header scan per cell per row (the
+    /// importers read a dozen columns for every row).
+    first: std::collections::HashMap<String, usize>,
+}
 
 impl Columns {
     pub fn new(header: &[String]) -> Self {
-        Self(
-            header
-                .iter()
-                .map(|h| (h.trim().to_lowercase(), h.trim().to_string()))
-                .collect(),
-        )
+        let headers: Vec<(String, String)> = header
+            .iter()
+            .map(|h| (h.trim().to_lowercase(), h.trim().to_string()))
+            .collect();
+        let mut first = std::collections::HashMap::with_capacity(headers.len());
+        for (i, (lower, _)) in headers.iter().enumerate() {
+            first.entry(lower.clone()).or_insert(i);
+        }
+        Self { headers, first }
     }
 
     pub fn idx(&self, name: &str) -> Option<usize> {
-        self.0.iter().position(|(h, _)| h == name)
+        self.first.get(name).copied()
     }
 
     /// `(lowercase name, original header)` per column, in order.
     pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0
+        self.headers
             .iter()
             .map(|(lower, orig)| (lower.as_str(), orig.as_str()))
     }
@@ -206,6 +215,16 @@ pub fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn columns_lookup_reads_first_duplicate() {
+        let cols = Columns::new(&["Name".into(), "note".into(), "NOTE".into()]);
+        let row = vec!["a".to_string(), "first".to_string(), "second".to_string()];
+        assert_eq!(cols.get(&row, "note"), "first");
+        assert_eq!(cols.idx("name"), Some(0));
+        assert_eq!(cols.get(&row, "missing"), "");
+        assert_eq!(cols.headers().count(), 3);
+    }
 
     #[test]
     fn delimiter_sniff_skips_blank_lines() {

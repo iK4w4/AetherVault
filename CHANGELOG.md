@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.3.0
+
+## What's different since 2.2.0
+
+### Added
+
+- **Settings, remade.** Security, Appearance, and Backup & Import now sit in clear sections with plain explanations: Updates shows your version, when it last checked, and a View changes button, appearance shows the light and dark choices and every palette as colour swatches, and backup, import, and CSV export each say exactly what the file holds before you save it.
+- **Health check finds more.** Expired and expiring cards, cards with an expiry or number that cannot be read, and two-factor secrets that cannot make a code are now their own findings, and search understands words like expired, expiring, invalid, favorite, and 2fa.
+- **CSV export warnings.** Saving a plain CSV now tells you when a card expiry cannot be carried in that format or a value needed a protective apostrophe, instead of changing those cells silently.
+
+### Changed
+
+- **Update words, plainly.** The banner, the release-notes dialog, and every installing, verifying, restart, and failure state now say what is happening, what happens to your vault, and what to do next, and a dismissed update stays waiting in Settings instead of disappearing.
+- **Zoom resizes with you.** Changing interface zoom now grows or shrinks the window by the same ratio, within the usual size limits, so the layout keeps its shape instead of folding into a narrower one.
+- **Keyboard and focus.** Dialogs, menus, dropdowns, tabs, switches, and sliders share one keyboard behavior: focus is always visible, Escape closes only the top layer, Enter never confirms something it just opened, and arrow keys move through lists, menus, and options the same way everywhere.
+
+### Fixed
+
+- **Vault and backup safety.** A backup copy that could not be updated now warns you after the save instead of staying silent, auto-lock and clipboard-delay changes only take effect once they are saved, a failed save puts the screen back to what is on disk, and saving a backup, CSV, or recovery key over a protected file name now explains why nothing was saved.
+- **Update hardening.** The release address, every redirect, the download size and checksum, and the downloaded program itself are all checked before anything is replaced, a release that changed since you read its notes is shown again instead of installed unseen, cancelling cleans up after itself, and an interrupted install is detected on the next start and the previous version restored with a plain notice.
+- **Windows behavior.** The tray, the single running copy, save dialogs, and clipboard clearing were hardened against stuck menus, second copies, protected file names, and copies landing at the exact moment the vault locks.
+- **Imports keep more, honestly.** Bitwarden, 1Password, Proton, LastPass, KeePassXC, Dashlane, Safari, Chrome, Firefox, and generic CSV imports keep more fields, dates, hidden values, and warnings, trashed items stay trashed, empty or damaged files say so instead of importing nothing, and invisible-only values no longer land as real data.
+- **Search, codes, and generator.** Search finds entries by category, phone digits, card state, and two-factor state, Steam and authenticator secrets decode in more of the shapes other apps issue, and generated passwords and passphrases report exact strength for the way they were made.
+- **Everyday screens.** Settings, health check, generator, lists, dialogs, menus, and notices line up on one spacing system, long names shorten instead of painting over neighbours, selected and hovered rows keep readable contrast in every palette, and messages say what happened in plain words.
+
 ## 2.2.0
 
 ## What's different since 2.1.0
@@ -15,7 +40,7 @@
 
 ### Fixed
 
-- **Update safety.** An update can now only come from this project's own release download, every redirect on the way is checked, oversized or stalled downloads stop instead of hanging, cancelling works until the final swap, a power cut mid-install no longer leaves you without the app, and a failed restart after installing no longer traps you in a window that will not close.
+- **Update safety.** An update can now only come from this project's own release download, every redirect on the way is checked, oversized or stalled downloads stop instead of hanging, cancelling works until the final swap, an install interrupted mid-swap is detected on the next start and the previous version is restored, and a failed restart after installing no longer traps you in a window that will not close.
 - **Vault safety.** A weaker old backup copy that could not be updated now warns you instead of staying silent, saving refuses when the vault file changed on disk since you unlocked instead of overwriting the newer copy, and a secret copied at the exact moment the vault locks is cleared instead of staying on the clipboard.
 - **Imports keep more.** An empty tags column no longer hides an entry's folder, a second web address or two-factor secret under a different column name is kept instead of dropped, names survive a CSV export and re-import on every entry type, and the import preview shows everything that was skipped, with passkey warnings counted honestly.
 - **Health check layout.** The nine health check cards now wrap onto two rows instead of running off the right edge of the window, and problem rows that could stay invisible at normal window sizes now paint, so every count and problem is visible.

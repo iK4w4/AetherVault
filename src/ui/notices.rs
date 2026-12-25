@@ -64,6 +64,10 @@ pub fn pill_accessible_text(label: &str) -> String {
 pub struct Notices {
     pub toast: Option<Toast>,
     pub pill: Option<Pill>,
+    /// Remaining life of an ordinary toast suppressed under a
+    /// modal, restored when the modal closes so it is reshown
+    /// for its full remaining time instead of expiring unseen.
+    suppressed_remaining: Option<Duration>,
 }
 
 impl Notices {
@@ -72,6 +76,7 @@ impl Notices {
     }
 
     pub fn toast(&mut self, message: impl Into<String>) {
+        self.suppressed_remaining = None;
         // A sticky toast (a failed save) stays until dismissed;
         // an ordinary toast must not replace it.
         if self.sticky_up() {
@@ -85,6 +90,7 @@ impl Notices {
     }
 
     pub fn toast_action(&mut self, message: impl Into<String>, label: &str, action: ToastAction) {
+        self.suppressed_remaining = None;
         if self.sticky_up() {
             return;
         }
@@ -98,6 +104,7 @@ impl Notices {
     /// Stays until dismissed (a failed save must still be on screen
     /// whenever the user next looks).
     pub fn sticky(&mut self, message: impl Into<String>, action: Option<(&str, ToastAction)>) {
+        self.suppressed_remaining = None;
         self.toast = Some(Toast {
             message: message.into(),
             action: action.map(|(l, a)| (l.to_string(), a)),
@@ -117,23 +124,51 @@ impl Notices {
         self.pill = None;
     }
 
+    /// Locking clears every notice: a toast (Undo, a save
+    /// failure with its Lock action) belongs to the unlocked
+    /// session and must not greet the lock screen.
+    pub fn clear_all(&mut self) {
+        self.toast = None;
+        self.pill = None;
+        self.suppressed_remaining = None;
+    }
+
     /// Paint both; returns a clicked toast action and whether the
     /// pill's Clear was pressed.
     pub fn show(&mut self, ctx: &Context, th: &Theme) -> (Option<ToastAction>, bool) {
         let now = Instant::now();
-        if self
-            .toast
-            .as_ref()
-            .is_some_and(|t| t.until.is_some_and(|u| now >= u))
+        // A modal owns the bottom-right corner while it is open:
+        // the pill and ordinary toasts would paint and click over
+        // its footer. A sticky failure toast stays visible.
+        // Painted after the vault (see app.rs), so the sticky
+        // toast really is on top and the modal check sees this
+        // frame's modal, not last frame's.
+        let modal_open = ctx.memory(|m| m.top_modal_layer().is_some());
+        // An ordinary toast under a modal is suppressed and
+        // reshown with its remaining time, never expired unseen.
+        if modal_open {
+            if self.suppressed_remaining.is_none() {
+                if let Some(until) = self.toast.as_ref().and_then(|t| t.until) {
+                    self.suppressed_remaining = Some(until.saturating_duration_since(now));
+                }
+            }
+        } else if let Some(remaining) = self.suppressed_remaining.take() {
+            if let Some(t) = &mut self.toast {
+                if t.until.is_some() {
+                    t.until = Some(now + remaining);
+                }
+            }
+        }
+        if !modal_open
+            && self
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.until.is_some_and(|u| now >= u))
         {
             self.toast = None;
         }
         let mut cleared = false;
         let mut action = None;
-        // A modal owns the bottom-right corner while it is open:
-        // the pill and ordinary toasts would paint and click over
-        // its footer. A sticky failure toast stays visible.
-        let modal_open = ctx.memory(|m| m.top_modal_layer().is_some());
         let screen = ctx.content_rect();
         let mut bottom = screen.bottom() - EDGE;
         if let Some(p) = &self.pill {
@@ -226,6 +261,45 @@ impl Notices {
                                 sans(12.0, Weight::Medium),
                                 th.text,
                             );
+                            // Elide with "…" before the countdown
+                            // and Clear button; the full label is
+                            // the pill's tooltip.
+                            let count_w = super::widgets::galley(
+                                ui,
+                                &format!("{left}s"),
+                                mono(12.0, Weight::SemiBold),
+                                th.text,
+                            )
+                            .size()
+                            .x;
+                            let room = (br.left() - space::XS - text_x - count_w).max(0.0);
+                            let (g, elided) = if g.size().x > room {
+                                let mut job = egui::text::LayoutJob::default();
+                                job.wrap.max_width = room;
+                                job.wrap.max_rows = 1;
+                                job.wrap.break_anywhere = true;
+                                job.append(
+                                    &text,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: sans(12.0, Weight::Medium),
+                                        color: th.text,
+                                        ..Default::default()
+                                    },
+                                );
+                                (ui.painter().layout_job(job), true)
+                            } else {
+                                (g, false)
+                            };
+                            if elided {
+                                super::widgets::tooltip::show(
+                                    ui,
+                                    th,
+                                    &pill_resp,
+                                    &format!("{label} copied"),
+                                    false,
+                                );
+                            }
                             let gw = g.size().x;
                             let ty = rect.center().y - g.size().y / 2.0;
                             // Label + countdown clip before the Clear
@@ -425,6 +499,16 @@ mod tests {
         // A newer sticky may replace it.
         n.sticky("still failing", None);
         assert_eq!(n.toast.as_ref().unwrap().message, "still failing");
+    }
+
+    #[test]
+    fn clear_all_drops_toast_and_pill_for_lock() {
+        let mut n = Notices::default();
+        n.sticky("save failed", Some(("Lock", ToastAction::Relock)));
+        n.copied("Password", 20);
+        n.clear_all();
+        assert!(n.toast.is_none());
+        assert!(n.pill.is_none());
     }
 
     #[test]

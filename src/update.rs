@@ -8,7 +8,11 @@
 //! checked against the digest GitHub publishes with the release,
 //! which proves the bytes match that release metadata — the
 //! trust root is the GitHub account and repository, so a
-//! compromised account would defeat the check. The vault file,
+//! compromised account would defeat the check. There is no
+//! code-signing key and no signature check (NOT FIXING: no
+//! signing identity exists for this app), so the checksum is
+//! an integrity check against GitHub's metadata, never proof
+//! of who built the exe. The vault file,
 //! its backup, and recovery keys are never read, sent, or
 //! touched by anything in this module: an update replaces only
 //! the exe beside them.
@@ -33,7 +37,11 @@ pub struct ReleaseAsset {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
+    /// Version without the tag's leading v/V, for display/compare.
     pub version: String,
+    /// The tag exactly as GitHub published it (original casing):
+    /// the asset download address is pinned to this string.
+    pub tag: String,
     pub notes: String,
     /// Release page on GitHub, for the View release button. Only a
     /// github.com URL from the API is kept; anything else is empty
@@ -55,7 +63,11 @@ pub fn update_offered(release: &Release, current: &str) -> bool {
     if release.draft || !is_newer(&release.version, current) {
         return false;
     }
-    if release.prerelease {
+    // The flag and the tag suffix must both pass: a release
+    // tagged -beta whose prerelease flag was left off is still
+    // a prerelease, and stable copies are never offered it.
+    let suffix_pre = parse_version(&release.version).is_some_and(|(_, pre)| pre);
+    if release.prerelease || suffix_pre {
         let current_is_pre = parse_version(current).is_some_and(|(_, pre)| pre);
         if !current_is_pre {
             return false;
@@ -64,26 +76,25 @@ pub fn update_offered(release: &Release, current: &str) -> bool {
     true
 }
 
-/// SHA-256 named in the release notes, as a fallback when the API
-/// gives the asset no digest: a `SHA-256: <hex>` line, or a
-/// `<hex>  AetherVault.exe` checksum line. Anything else in the
-/// notes is ignored; two different values mean no value.
+/// SHA-256 for AetherVault.exe named in the release notes, as a
+/// fallback when the API gives the asset no digest. Only an
+/// exe-named line counts — `<hex>  AetherVault.exe` (checksum
+/// file form) or `AetherVault.exe SHA-256: <hex>` — because a
+/// bare `SHA-256: <hex>` line may name the .7z or another file,
+/// and installing against the wrong file's checksum is worse
+/// than not installing. Two different values mean no value.
 pub fn notes_checksum(notes: &str) -> Option<String> {
     let mut found: Option<String> = None;
     for line in notes.lines() {
         let line = line.trim().trim_matches('`');
         let candidate = if let Some(rest) = line
-            .strip_prefix("SHA-256:")
-            .or_else(|| line.strip_prefix("SHA256:"))
-            .or_else(|| line.strip_prefix("sha256:"))
+            .strip_prefix("AetherVault.exe SHA-256:")
+            .or_else(|| line.strip_prefix("AetherVault.exe SHA256:"))
         {
             rest.trim().trim_matches('`')
         } else if let Some((hex, name)) = line.split_once(char::is_whitespace) {
-            if name
-                .trim()
-                .trim_start_matches('*')
-                .eq_ignore_ascii_case("AetherVault.exe")
-            {
+            // Exact name, exact case: the asset is exact too.
+            if name.trim().trim_start_matches('*') == "AetherVault.exe" {
                 hex
             } else {
                 continue;
@@ -199,10 +210,10 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 /// A .7z-only release cannot self-install standalone (no archiver is
 /// bundled or called), so it is reported honestly instead of faked.
 pub fn pick_asset(assets: &[ReleaseAsset]) -> Option<ReleaseAsset> {
-    assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("AetherVault.exe"))
-        .cloned()
+    // Exact name, exact case, matching the pinned download
+    // address: a differently-cased asset is not the asset the
+    // address names, so it is never installed.
+    assets.iter().find(|a| a.name == "AetherVault.exe").cloned()
 }
 
 /// Hosts an update URL may ever name: GitHub's API, release download
@@ -317,8 +328,7 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
             };
             // The exe asset is only ever taken from this
             // repository's download address for this exact tag.
-            if name.eq_ignore_ascii_case("AetherVault.exe") && !asset_download_url_allowed(url, tag)
-            {
+            if name == "AetherVault.exe" && !asset_download_url_allowed(url, tag) {
                 continue;
             }
             if !update_url_allowed(url) {
@@ -355,16 +365,22 @@ pub fn parse_release_json(text: &str) -> Result<Release, String> {
             _ => {}
         }
     }
+    // Only this tag's own release page (original casing) or the
+    // releases index; anything else falls back to the index.
+    let tag_page = format!("https://github.com/iK4w4/AetherVault/releases/tag/{tag}");
     let html_url = v
         .get("html_url")
         .and_then(|u| u.as_str())
-        .filter(|u| {
-            u.starts_with("https://github.com/iK4w4/AetherVault/releases/") || *u == RELEASES_PAGE
-        })
+        .filter(|u| *u == tag_page || *u == RELEASES_PAGE)
         .unwrap_or(RELEASES_PAGE)
         .to_string();
     Ok(Release {
-        version: tag.trim_start_matches(['v', 'V']).to_string(),
+        version: tag
+            .strip_prefix('v')
+            .or_else(|| tag.strip_prefix('V'))
+            .unwrap_or(tag)
+            .to_string(),
+        tag: tag.to_string(),
         notes,
         html_url,
         asset,
@@ -547,12 +563,6 @@ pub fn update_banner_visible(
     checks_enabled || found_manually
 }
 
-/// The Settings entry stays while any newer release is waiting,
-/// dismissed or not, so the update is findable without nagging.
-pub fn update_badge_visible(release_version: Option<&str>) -> bool {
-    release_version.is_some()
-}
-
 /// Download/install phases the UI reports, in order. Progress is
 /// real bytes read over the asset size from the release data.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -659,11 +669,17 @@ pub fn read_small_text(path: &Path, cap: usize) -> Option<String> {
     Some(text.trim_start_matches('\u{feff}').to_string())
 }
 
-/// Write a marker file without following a pre-planted symlink:
-/// a link at the marker path is removed first, then the file is
-/// created exclusively or truncated only when it is a regular file.
+/// Write a marker file atomically and without following a
+/// pre-planted symlink: the text goes to a unique temp file
+/// beside the marker (created exclusively, synced), then one
+/// rename replaces the marker. A crash mid-write leaves the
+/// old journal or the new one, never a half-written journal
+/// the next launch would misread. A link at the marker path
+/// is removed first, never written through.
 fn write_marker(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static MARKER_COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             std::fs::remove_file(path)
@@ -672,15 +688,32 @@ fn write_marker(path: &Path, text: &str) -> Result<(), String> {
             return Err("the update marker could not be written".into());
         }
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|_| "the update marker could not be written".to_string())?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|_| "the update marker could not be written".to_string())
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        MARKER_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    let tmp = PathBuf::from(tmp_name);
+    let written = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|_| "the update marker could not be written".to_string())?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "the update marker could not be written".to_string())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("the update marker could not be written".into());
+    }
+    Ok(())
 }
 
 pub fn old_exe_path(exe: &Path) -> PathBuf {
@@ -792,13 +825,16 @@ fn cleanup_old_exe_at(exe: &Path) {
 // recognisable), swaps exe (old -> .old, new -> exe), spawns
 // the new exe with UPDATED_ARG, then closes cleanly. The new
 // copy waits for the single-instance claim and starts; only a
-// successful unlock confirms the update and deletes .old — a
-// first rendered frame proves nothing about opening the vault.
-// If the new exe cannot start or never unlocks, the marker
-// survives: each launch bumps its attempt count, and after
-// MAX_UPDATE_ATTEMPTS unconfirmed launches the launch rolls
-// back to .old and spawns that instead. Never an "already
-// open" dead end, never a silently broken install.
+// successful unlock confirms the update and deletes .old.
+// Reaching the UI marks the journal "started": from then on
+// the exe demonstrably runs, so opening it locked and closing
+// it never rolls back. Only launches that die before the UI
+// count as failed starts; after MAX_UPDATE_ATTEMPTS of those,
+// the next launch rolls back to .old, spawns it, and leaves a
+// plain notice for it to show. A watcher copy covers the
+// parent dying between the two renames; a power cut kills the
+// watcher too, and then the marked .old beside the missing
+// exe is the recovery path (launching it restores it).
 
 pub const MAX_UPDATE_ATTEMPTS: u32 = 3;
 
@@ -808,10 +844,13 @@ fn pending_marker_path(exe: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Marker content: our prefix, target version, launch attempts,
-/// and an optional "confirmed" line once the new copy unlocked
-/// the vault. Anything else at that path is not ours and is
-/// never acted on.
+/// Marker content: our prefix, target version, failed-start
+/// attempts, and an optional state line. "started" means a
+/// launch reached the UI (the exe demonstrably runs, so a user
+/// who opens it locked and closes it again is never rolled
+/// back for that choice); "confirmed" means it unlocked the
+/// vault. Only launches that die before the UI count as failed
+/// starts. Anything else at that path is not ours.
 pub fn write_pending_marker(exe: &Path, version: &str) -> Result<(), String> {
     write_marker(
         &pending_marker_path(exe),
@@ -819,16 +858,99 @@ pub fn write_pending_marker(exe: &Path, version: &str) -> Result<(), String> {
     )
 }
 
-fn read_pending_marker(exe: &Path) -> Option<(String, u32, bool)> {
+#[derive(Clone, Copy, PartialEq)]
+enum PendingState {
+    Fresh,
+    Started,
+    Confirmed,
+}
+
+fn read_pending_marker(exe: &Path) -> Option<(String, u32, PendingState)> {
     let text = read_small_text(&pending_marker_path(exe), 1024)?;
     let mut lines = text.lines();
     if lines.next()?.trim() != "aethervault update pending" {
         return None;
     }
     let version = lines.next()?.trim().to_string();
-    let attempts = lines.next()?.trim().parse::<u32>().ok()?;
-    let confirmed = lines.next().is_some_and(|l| l.trim() == "confirmed");
-    Some((version, attempts, confirmed))
+    // Saturating: a planted huge count clamps instead of
+    // overflowing the bump arithmetic.
+    let attempts = lines
+        .next()?
+        .trim()
+        .parse::<u64>()
+        .ok()?
+        .min(u64::from(u32::MAX)) as u32;
+    let state = match lines.next().map(str::trim) {
+        Some("confirmed") => PendingState::Confirmed,
+        Some("started") => PendingState::Started,
+        _ => PendingState::Fresh,
+    };
+    Some((version, attempts, state))
+}
+
+fn write_pending_state(exe: &Path, version: &str, attempts: u32, state: PendingState) {
+    let line = match state {
+        PendingState::Fresh => "",
+        PendingState::Started => "started\n",
+        PendingState::Confirmed => "confirmed\n",
+    };
+    let _ = write_marker(
+        &pending_marker_path(exe),
+        &format!("aethervault update pending\n{version}\n{attempts}\n{line}"),
+    );
+}
+
+/// This launch reached the UI under the new version: it starts,
+/// so it must never be rolled back for being opened locked and
+/// closed. The previous exe stays until an unlock confirms.
+pub fn mark_update_started() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some((version, attempts, PendingState::Fresh)) = read_pending_marker(&exe) {
+            write_pending_state(&exe, &version, attempts, PendingState::Started);
+        }
+    }
+}
+
+/// One plain notice for the next launch that can show it (a
+/// rollback or an interrupted-swap recovery happened before any
+/// window existed). Read once, then cleared.
+fn notice_path(exe: &Path) -> PathBuf {
+    let mut s = exe.as_os_str().to_os_string();
+    s.push(".update-notice");
+    PathBuf::from(s)
+}
+
+fn write_update_notice(exe: &Path, code: &str) {
+    let _ = write_marker(
+        &notice_path(exe),
+        &format!("aethervault update notice\n{code}\n"),
+    );
+}
+
+pub fn take_update_notice() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    take_update_notice_at(&exe)
+}
+
+fn take_update_notice_at(exe: &Path) -> Option<String> {
+    let path = notice_path(exe);
+    let text = read_small_text(&path, 1024)?;
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "aethervault update notice" {
+        return None;
+    }
+    let code = lines.next()?.trim();
+    let message = match code {
+        "rolled-back" => {
+            "The update did not start, so your previous version was restored. Your vault was not changed."
+        }
+        "swap-recovered" => {
+            "The update was interrupted, so your previous version was restored. Your vault was not changed."
+        }
+        _ => return None,
+    };
+    let _ = std::fs::remove_file(&path);
+    Some(message.to_string())
 }
 
 /// A crash between the two swap renames leaves no exe at all,
@@ -851,41 +973,45 @@ pub fn recover_interrupted_swap(exe: &Path) -> bool {
     }
     let _ = std::fs::remove_file(old_marker_path(exe));
     let _ = std::fs::remove_file(pending_marker_path(exe));
+    write_update_notice(exe, "swap-recovered");
     true
 }
 
 /// Called once per launch before the UI starts. Returns true when
 /// this launch rolled back to the previous exe (caller spawns the
 /// restored exe with UPDATED_ARG and exits without opening a window).
+/// Only failed starts count: a launch that reached the UI marked
+/// the journal "started", and later launches never bump or roll
+/// back over a user opening the app locked and closing it.
 pub fn update_launch_attempt(exe: &Path) -> bool {
     if recover_interrupted_swap(exe) {
         return true;
     }
-    let Some((version, attempts, confirmed)) = read_pending_marker(exe) else {
+    let Some((version, attempts, state)) = read_pending_marker(exe) else {
         return false;
     };
-    if confirmed {
-        // A previous launch unlocked the vault but could not
-        // delete the marker: the update works, never roll it back.
-        let _ = std::fs::remove_file(pending_marker_path(exe));
-        return false;
+    match state {
+        PendingState::Confirmed => {
+            // A previous launch unlocked the vault but could not
+            // delete the marker: the update works, never roll back.
+            let _ = std::fs::remove_file(pending_marker_path(exe));
+            return false;
+        }
+        PendingState::Started => return false,
+        PendingState::Fresh => {}
     }
-    let attempts = attempts + 1;
-    if attempts > MAX_UPDATE_ATTEMPTS
-        && (!old_exe_path(exe).exists()
-            || !read_small_text(&old_marker_path(exe), 1024)
-                .is_some_and(|text| text.trim() == "aethervault update"))
-    {
+    let attempts = attempts.saturating_add(1);
+    let rollback_possible = old_exe_path(exe).exists()
+        && read_small_text(&old_marker_path(exe), 1024)
+            .is_some_and(|text| text.trim() == "aethervault update");
+    if attempts > MAX_UPDATE_ATTEMPTS && !rollback_possible {
         // Nothing left to roll back to: clear the stale marker
         // instead of bumping it forever.
         let _ = std::fs::remove_file(pending_marker_path(exe));
         return false;
     }
     if attempts <= MAX_UPDATE_ATTEMPTS {
-        let _ = write_marker(
-            &pending_marker_path(exe),
-            &format!("aethervault update pending\n{version}\n{attempts}\n"),
-        );
+        write_pending_state(exe, &version, attempts, PendingState::Fresh);
         return false;
     }
     rollback_to_old(exe)
@@ -928,6 +1054,7 @@ pub fn rollback_to_old(exe: &Path) -> bool {
     }
     let _ = std::fs::remove_file(pending_marker_path(exe));
     let _ = std::fs::remove_file(old_marker_path(exe));
+    write_update_notice(exe, "rolled-back");
     true
 }
 
@@ -949,10 +1076,7 @@ fn confirm_update_started_at(exe: &Path) {
         // it, so later launches never roll back a working update
         // just because the marker could not be deleted.
         if let Some((version, attempts, _)) = read_pending_marker(exe) {
-            let _ = write_marker(
-                &marker,
-                &format!("aethervault update pending\n{version}\n{attempts}\nconfirmed\n"),
-            );
+            write_pending_state(exe, &version, attempts, PendingState::Confirmed);
         }
     }
 }
@@ -1002,11 +1126,80 @@ pub fn install_guard(release: &Release, current: &str) -> Result<(), String> {
     }
 }
 
-/// This exact version is already swapped in and waiting for its
-/// first start: installing again would overwrite the previous
-/// exe kept for rollback.
-pub fn already_installed_pending(exe: &Path, version: &str) -> bool {
-    read_pending_marker(exe).is_some_and(|(v, _, confirmed)| v == version && !confirmed)
+/// An update is already swapped in and not yet confirmed by an
+/// unlock: installing anything now would overwrite the previous
+/// exe kept for rollback. Blocks every version, not only the
+/// pending one.
+pub fn pending_unconfirmed(exe: &Path) -> Option<String> {
+    read_pending_marker(exe)
+        .and_then(|(version, _, state)| (state != PendingState::Confirmed).then_some(version))
+}
+
+/// Everything that can be known before the vault locks or a
+/// byte downloads: installable asset, checksum present, size
+/// plausible, address pinned to this tag, no unconfirmed update
+/// pending, no unmarked .old in the way. Returns the plain
+/// reason install must wait. The writable probe is separate
+/// (`preflight_install`) because it touches the folder.
+pub fn install_preflight_reason(release: &Release, exe: &Path) -> Option<String> {
+    if let Err(e) = install_guard(release, CURRENT_VERSION) {
+        return Some(e);
+    }
+    let Some(asset) = &release.asset else {
+        return Some(
+            "This release has no AetherVault.exe to install here. Use View release to download it by hand."
+                .into(),
+        );
+    };
+    if asset.name != "AetherVault.exe" || !asset_download_url_allowed(&asset.url, &release.tag) {
+        return Some(
+            "This release's download address is not the AetherVault release address, so it will not be downloaded."
+                .into(),
+        );
+    }
+    if !asset_size_plausible(asset.size) {
+        return Some(
+            "This release's download size is not plausible for AetherVault.exe, so it will not be downloaded."
+                .into(),
+        );
+    }
+    if asset.sha256.is_none() {
+        return Some(
+            "This release has no SHA-256 checksum for AetherVault.exe, so the download cannot be checked and will not be installed. Use View release to download it by hand."
+                .into(),
+        );
+    }
+    if let Some(pending) = pending_unconfirmed(exe) {
+        return Some(format!(
+            "Version {pending} is already installed and waiting to be confirmed. Close and open AetherVault and unlock your vault first."
+        ));
+    }
+    let old = old_exe_path(exe);
+    if old.exists()
+        && !read_small_text(&old_marker_path(exe), 1024)
+            .is_some_and(|text| text.trim() == "aethervault update")
+    {
+        return Some(format!(
+            "A file named {} already exists next to the app and was not left by an update. Move or delete it, then try again.",
+            file_name_of(&old)
+        ));
+    }
+    None
+}
+
+/// Full preflight at the Install click, before locking: the
+/// static checks above plus a real writable probe of the app
+/// folder (the staging folder is created and removed again).
+pub fn preflight_install(release: &Release) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|_| "this program's own file could not be found".to_string())?;
+    if let Some(reason) = install_preflight_reason(release, &exe) {
+        return Err(reason);
+    }
+    let dir = staging_dir(&exe)?;
+    let prepared = prepare_staging_dir(&dir);
+    let _ = std::fs::remove_dir(&dir);
+    prepared
 }
 
 /// Overall deadline for one update request, redirects included:
@@ -1019,16 +1212,39 @@ fn past_deadline(start: std::time::Instant, limit: std::time::Duration) -> bool 
     start.elapsed() >= limit
 }
 
+/// When the last check finished (epoch ms), for Settings.
+/// 0 = never checked this run.
+static LAST_CHECKED_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub fn last_checked_ms() -> i64 {
+    LAST_CHECKED_MS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn note_checked() {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    LAST_CHECKED_MS.store(ms, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn check_latest() -> Result<Release, String> {
-    let body = https_get(
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = https_get(
         RELEASES_API,
         2 * 1024 * 1024,
         0,
         CHECK_DEADLINE,
+        "update check",
+        &cancel,
         &mut |_, _| true,
-    )?;
-    let text = String::from_utf8(body).map_err(|_| "release data is not text".to_string())?;
-    parse_release_json(&text)
+    )
+    .and_then(|body| {
+        let text = String::from_utf8(body).map_err(|_| "release data is not text".to_string())?;
+        parse_release_json(&text)
+    });
+    note_checked();
+    result
 }
 
 fn staging_dir(exe: &Path) -> Result<PathBuf, String> {
@@ -1078,49 +1294,59 @@ fn prepare_staging_dir(dir: &Path) -> Result<(), String> {
     })
 }
 
-/// Download + verify + install, reporting real phases: bytes downloaded over the asset size,
-/// then verifying, then installing. The UI shows these instead of a
-/// dead "Downloading..." label with no end in sight.
+/// Download + verify + install, reporting real phases: bytes
+/// downloaded over the asset size, then verifying, then
+/// installing. Every exit cleans the staging folder and any
+/// staged exe: a cancelled or failed attempt leaves nothing
+/// behind next to the app.
 pub fn download_and_install_progress(
     release: &Release,
+    cancel: &std::sync::atomic::AtomicBool,
     progress: &mut dyn FnMut(UpdateProgress) -> bool,
 ) -> Result<PathBuf, String> {
-    install_guard(release, CURRENT_VERSION)?;
-    let asset = release.asset.as_ref().ok_or(
-        "this release has no AetherVault.exe to install; use View release to download it by hand",
-    )?;
-    // Re-checked at install time, not only when the release data
-    // was parsed: the download address must be this repository's
-    // for this version, and the published size must be plausible
-    // before a single byte is downloaded.
-    if !asset_download_url_allowed(&asset.url, &format!("v{}", release.version))
-        && !asset_download_url_allowed(&asset.url, &release.version)
-    {
-        return Err(
-            "this release's download address is not the AetherVault release address, so it was not downloaded"
-                .into(),
-        );
-    }
-    if !asset_size_plausible(asset.size) {
-        return Err(
-            "this release's download size is not plausible for AetherVault.exe, so it was not downloaded"
-                .into(),
-        );
-    }
     let exe = std::env::current_exe()
         .map_err(|_| "this program's own file could not be found".to_string())?;
-    if already_installed_pending(&exe, &release.version) {
-        return Err(format!(
-            "version {} is already installed; close and open AetherVault to use it",
-            release.version
-        ));
+    // All preflight again at install time (asset, checksum,
+    // size, pinned address, pending update, unmarked .old):
+    // release data held since the check is not trusted blind.
+    if let Some(reason) = install_preflight_reason(release, &exe) {
+        return Err(reason);
     }
-    // Read-only folder fails here, before any download, with the
-    // fix named — never halfway through the swap.
+    let asset = release.asset.as_ref().expect("preflight checked");
     let dir = staging_dir(&exe)?;
-    prepare_staging_dir(&dir)?;
+    if let Err(e) = prepare_staging_dir(&dir) {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(e);
+    }
+    let result = download_and_install_staged(release, asset, &exe, &dir, cancel, progress);
+    // Cleanup on every exit. After a successful swap the staged
+    // path no longer exists (it became the exe), so removing it
+    // is a no-op; the folder goes only when empty, so a file the
+    // user put there is never deleted.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("AetherVault-new-") && name.ends_with(".exe") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
+    result.map(|()| exe)
+}
+
+fn download_and_install_staged(
+    release: &Release,
+    asset: &ReleaseAsset,
+    exe: &Path,
+    dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &mut dyn FnMut(UpdateProgress) -> bool,
+) -> Result<(), String> {
     let total = asset.size;
-    if !progress(UpdateProgress::Downloading { done: 0, total }) {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst)
+        || !progress(UpdateProgress::Downloading { done: 0, total })
+    {
         return Err("cancelled".into());
     }
     let bytes = https_get(
@@ -1128,16 +1354,18 @@ pub fn download_and_install_progress(
         MAX_EXE_BYTES as usize,
         total,
         DOWNLOAD_DEADLINE,
+        "download",
+        cancel,
         &mut |done, total| progress(UpdateProgress::Downloading { done, total }),
     )?;
     // Cancel is honoured while verifying too: checked before the
     // checksum and again after it, so a cancel pressed during
     // the check still stops the install.
-    if !progress(UpdateProgress::Verifying) {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) || !progress(UpdateProgress::Verifying) {
         return Err("cancelled".into());
     }
     verify_download(&bytes, asset)?;
-    if !progress(UpdateProgress::Verifying) {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) || !progress(UpdateProgress::Verifying) {
         return Err("cancelled".into());
     }
     // Unique staging name, created exclusively: a pre-planted file or
@@ -1166,18 +1394,26 @@ pub fn download_and_install_progress(
     }
     // Re-verify the staged file from disk, not just the bytes in
     // memory, so what gets installed is what was checked.
-    let staged_bytes = std::fs::read(&staged)
-        .map_err(|_| "the downloaded update could not be read back".to_string())?;
+    let staged_bytes = match std::fs::read(&staged) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err("the downloaded update could not be read back".into());
+        }
+    };
     if let Err(e) = verify_download(&staged_bytes, asset) {
         let _ = std::fs::remove_file(&staged);
         return Err(e);
     }
-    let result = install_staged(&exe, &staged, &release.version, progress);
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = std::fs::remove_file(&staged);
+        return Err("cancelled".into());
+    }
+    let result = install_staged(exe, &staged, &release.version, progress);
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
-    let _ = std::fs::remove_dir(&dir);
-    result.map(|()| exe)
+    result
 }
 
 /// The last step: pending marker (swap journal) first, then the
@@ -1198,12 +1434,110 @@ fn install_staged(
     write_pending_marker(exe, version).map_err(|_| {
         "the update could not be prepared next to the app, so it was not installed".to_string()
     })?;
+    // A short-lived watcher copy of this exe: if this process
+    // dies between the two renames (power cut, crash), the
+    // watcher restores the marked .old and reopens it, so the
+    // shortcut never points at a missing exe. Best effort: if
+    // it cannot start, the .old recovery on manual launch and
+    // the pending journal still apply.
+    spawn_swap_watcher(exe);
     let _ = progress(UpdateProgress::Swapping);
     if let Err(e) = replace_exe(exe, staged) {
         let _ = std::fs::remove_file(pending_marker_path(exe));
         return Err(e);
     }
     Ok(())
+}
+
+/// Argument for the swap watcher copy: `--aethervault-update-watch
+/// <parent-pid> <exe-path>`. It never opens a window, never takes
+/// the single-instance claim, and exits within minutes.
+pub const WATCH_ARG: &str = "--aethervault-update-watch";
+
+fn spawn_swap_watcher(exe: &Path) {
+    let _ = std::process::Command::new(exe)
+        .arg(WATCH_ARG)
+        .arg(std::process::id().to_string())
+        .arg(exe)
+        .spawn();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WatchAction {
+    Wait,
+    /// Swap landed (or never started) and the parent is gone.
+    Done,
+    /// Parent died with no exe in place: restore the marked .old.
+    Recover,
+    /// Bounded lifetime over; give up quietly.
+    GiveUp,
+}
+
+fn watch_action(exe_exists: bool, parent_alive: bool, waited_secs: u64) -> WatchAction {
+    if waited_secs > 300 {
+        return WatchAction::GiveUp;
+    }
+    if parent_alive {
+        return WatchAction::Wait;
+    }
+    if exe_exists {
+        WatchAction::Done
+    } else {
+        WatchAction::Recover
+    }
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain handle open/query/close; a failed open means
+    // the process is gone (or not ours to query, treated as gone
+    // only after the exe-missing grace in run_swap_watcher).
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == 259 // STILL_ACTIVE
+    }
+}
+
+#[cfg(not(windows))]
+fn process_alive(_pid: u32) -> bool {
+    false
+}
+
+/// The watcher body, run before any UI or instance claim. It
+/// only ever acts when the parent is dead AND the exe is
+/// missing AND the .old copy carries our marker
+/// (`recover_interrupted_swap` checks the marker), after a
+/// grace period so a slow rename is never raced.
+pub fn run_swap_watcher(parent_pid: u32, exe: &Path) {
+    let start = std::time::Instant::now();
+    let mut missing_since: Option<std::time::Instant> = None;
+    loop {
+        let waited = start.elapsed().as_secs();
+        match watch_action(exe.exists(), process_alive(parent_pid), waited) {
+            WatchAction::Wait => missing_since = None,
+            WatchAction::Done | WatchAction::GiveUp => return,
+            WatchAction::Recover => {
+                let since = *missing_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= std::time::Duration::from_secs(3) {
+                    if recover_interrupted_swap(exe) {
+                        let _ = relaunch_updated(exe);
+                    }
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 /// One HTTPS GET with redirects followed by hand: WinHTTP's own
@@ -1219,6 +1553,8 @@ fn https_get(
     max_bytes: usize,
     expected_total: u64,
     deadline: std::time::Duration,
+    what: &str,
+    cancel: &std::sync::atomic::AtomicBool,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Vec<u8>, String> {
     if !update_url_allowed(url) {
@@ -1227,8 +1563,13 @@ fn https_get(
     let start = std::time::Instant::now();
     let mut current = url.to_string();
     for _hop in 0..=5 {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
         if past_deadline(start, deadline) {
-            return Err("the update request took too long and was stopped".into());
+            return Err(format!(
+                "the {what} took too long and was stopped; nothing was installed"
+            ));
         }
         match https_get_once(
             &current,
@@ -1236,6 +1577,8 @@ fn https_get(
             expected_total,
             start,
             deadline,
+            what,
+            cancel,
             progress,
         )? {
             FetchOutcome::Body(bytes) => return Ok(bytes),
@@ -1245,7 +1588,9 @@ fn https_get(
             }
         }
     }
-    Err("GitHub redirected the update request too many times".into())
+    Err(format!(
+        "GitHub redirected the {what} too many times; nothing was installed"
+    ))
 }
 
 #[cfg(windows)]
@@ -1255,14 +1600,22 @@ enum FetchOutcome {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn https_get_once(
     url: &str,
     max_bytes: usize,
     expected_total: u64,
     start: std::time::Instant,
     deadline: std::time::Duration,
+    what: &str,
+    cancel: &std::sync::atomic::AtomicBool,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<FetchOutcome, String> {
+    // Cancel is checked immediately after every blocking call
+    // returns, so a cancel pressed while connecting or waiting
+    // for headers is honoured at the first moment it can be,
+    // not only between download chunks.
+    let cancelled = || cancel.load(std::sync::atomic::Ordering::SeqCst);
     use windows_sys::Win32::Networking::WinHttp::*;
     let rest = url
         .strip_prefix("https://")
@@ -1342,8 +1695,24 @@ fn https_get_once(
             0,
         );
         let result = (|| -> Result<FetchOutcome, String> {
-            if sent == 0 || WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
-                return Err("no answer from GitHub (offline?)".into());
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            if sent == 0 {
+                return Err(format!(
+                    "could not reach GitHub for the {what} (offline?); nothing was installed"
+                ));
+            }
+            if WinHttpReceiveResponse(request, std::ptr::null_mut()) == 0 {
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                return Err(format!(
+                    "no answer from GitHub during the {what} (offline?); nothing was installed"
+                ));
+            }
+            if cancelled() {
+                return Err("cancelled".into());
             }
             let mut status: u32 = 0;
             let mut len = 4u32;
@@ -1389,23 +1758,29 @@ fn https_get_once(
                 return Ok(FetchOutcome::Redirect(location));
             }
             if status == 404 {
-                return Err("no GitHub release found yet".into());
+                return Err(if what == "download" {
+                    "the download was not found on GitHub (HTTP 404); nothing was installed".into()
+                } else {
+                    "no GitHub release found yet (HTTP 404)".into()
+                });
             }
             if status == 403 || status == 429 {
                 return Err(format!(
-                    "GitHub is rate-limiting update checks (HTTP {status}); try again later"
+                    "GitHub is rate-limiting the {what} (HTTP {status}); try again later. Nothing was installed"
                 ));
             }
             if !(200..300).contains(&status) {
-                return Err(format!("GitHub answered HTTP {status}"));
+                return Err(format!(
+                    "GitHub answered HTTP {status} during the {what}; try again later. Nothing was installed"
+                ));
             }
             let mut out = Vec::new();
             let mut buf = [0u8; 16384];
             loop {
                 if past_deadline(start, deadline) {
-                    return Err(
-                        "the download took too long and was stopped; nothing was installed".into(),
-                    );
+                    return Err(format!(
+                        "the {what} took too long and was stopped; nothing was installed"
+                    ));
                 }
                 let mut read: u32 = 0;
                 if WinHttpReadData(
@@ -1420,16 +1795,26 @@ fn https_get_once(
                 if read == 0 {
                     break;
                 }
+                // Abort on overshoot before buffering it: more
+                // bytes than the release promised (or than the
+                // cap allows) means this is not the asset.
+                let limit = if expected_total > 0 {
+                    (expected_total as usize).min(max_bytes)
+                } else {
+                    max_bytes
+                };
+                if out.len() + read as usize > limit {
+                    return Err(format!(
+                        "the {what} sent more data than expected and was stopped; nothing was installed"
+                    ));
+                }
                 out.extend_from_slice(&buf[..read as usize]);
-                if out.len() > max_bytes {
-                    return Err("the download is larger than allowed; nothing was installed".into());
-                }
                 if past_deadline(start, deadline) {
-                    return Err(
-                        "the download took too long and was stopped; nothing was installed".into(),
-                    );
+                    return Err(format!(
+                        "the {what} took too long and was stopped; nothing was installed"
+                    ));
                 }
-                if !progress(out.len() as u64, expected_total) {
+                if cancelled() || !progress(out.len() as u64, expected_total) {
                     return Err("cancelled".into());
                 }
             }
@@ -1448,9 +1833,16 @@ fn https_get(
     _max_bytes: usize,
     _expected_total: u64,
     _deadline: std::time::Duration,
+    _what: &str,
+    _cancel: &std::sync::atomic::AtomicBool,
     _progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Vec<u8>, String> {
     Err("updates install on Windows only; download the new version by hand".into())
+}
+
+/// Plain size for the dialog and progress: one decimal MB.
+pub fn format_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 /// Where the update flow stands, as the UI reports it.
@@ -1460,6 +1852,11 @@ pub enum UpdateStatus {
     Checking,
     UpToDate,
     Available(Release),
+    /// Install was clicked: latest is being rechecked and
+    /// preflight run before the vault locks or anything downloads.
+    Rechecking {
+        release: Release,
+    },
     Downloading {
         release: Release,
         done: u64,
@@ -1475,6 +1872,10 @@ pub enum UpdateStatus {
     Swapping {
         release: Release,
     },
+    /// Installed, but this copy could not reopen the new one.
+    /// Never reported as up to date: the running copy is still
+    /// the old version until the user closes and opens the app.
+    RestartNeeded(String),
     Failed(String),
 }
 
@@ -1483,6 +1884,7 @@ impl UpdateStatus {
         matches!(
             self,
             UpdateStatus::Checking
+                | UpdateStatus::Rechecking { .. }
                 | UpdateStatus::Downloading { .. }
                 | UpdateStatus::Verifying { .. }
                 | UpdateStatus::Installing { .. }
@@ -1492,6 +1894,7 @@ impl UpdateStatus {
     pub fn release(&self) -> Option<&Release> {
         match self {
             UpdateStatus::Available(r)
+            | UpdateStatus::Rechecking { release: r }
             | UpdateStatus::Downloading { release: r, .. }
             | UpdateStatus::Verifying { release: r }
             | UpdateStatus::Installing { release: r }
@@ -1499,19 +1902,20 @@ impl UpdateStatus {
             _ => None,
         }
     }
-    /// One plain line for Settings and the dialog.
+    /// One plain short line for Settings and the dialog footer.
     pub fn label(&self) -> String {
         match self {
-            UpdateStatus::Idle => format!("AetherVault {CURRENT_VERSION}"),
+            UpdateStatus::Idle => "Not checked yet".into(),
             UpdateStatus::Checking => "Checking for updates…".into(),
-            UpdateStatus::UpToDate => {
-                format!("AetherVault {CURRENT_VERSION} is up to date")
-            }
-            UpdateStatus::Available(r) => format!("AetherVault {} is available", r.version),
+            UpdateStatus::UpToDate => "Up to date".into(),
+            UpdateStatus::Available(r) => format!("Version {} is available", r.version),
+            UpdateStatus::Rechecking { .. } => "Checking again before installing…".into(),
             UpdateStatus::Downloading { done, total, .. } => {
                 if *total > 0 {
                     format!(
-                        "Downloading… {}%",
+                        "Downloading… {} of {} ({}%)",
+                        format_mb(*done),
+                        format_mb(*total),
                         (done.saturating_mul(100) / total).min(100)
                     )
                 } else {
@@ -1520,7 +1924,10 @@ impl UpdateStatus {
             }
             UpdateStatus::Verifying { .. } => "Verifying download…".into(),
             UpdateStatus::Installing { .. } | UpdateStatus::Swapping { .. } => "Installing…".into(),
-            UpdateStatus::Failed(e) => format!("Update failed — {e}"),
+            UpdateStatus::RestartNeeded(v) => {
+                format!("Version {v} is installed. Close and open AetherVault to use it.")
+            }
+            UpdateStatus::Failed(e) => e.clone(),
         }
     }
 }
@@ -1595,6 +2002,9 @@ mod tests {
         assert_eq!(pick_asset(&assets).unwrap().name, "AetherVault.exe");
         assert!(pick_asset(&[mk("AetherVault.7z")]).is_none());
         assert!(pick_asset(&[mk("other.exe")]).is_none());
+        // Exact case only, matching the pinned download address.
+        assert!(pick_asset(&[mk("aethervault.exe")]).is_none());
+        assert!(pick_asset(&[mk("AETHERVAULT.EXE")]).is_none());
     }
 
     #[test]
@@ -1677,19 +2087,17 @@ mod tests {
     }
 
     #[test]
-    fn banner_asks_once_per_version_badge_stays() {
+    fn banner_asks_once_per_version() {
         // New version, checks on: banner.
         assert!(update_banner_visible(Some("0.3.1"), "", true, false));
-        // Dismissed that version: no banner, badge stays.
+        // Dismissed that version: no banner (Settings still shows it).
         assert!(!update_banner_visible(Some("0.3.1"), "0.3.1", true, false));
-        assert!(update_badge_visible(Some("0.3.1")));
         // Newer than dismissed: banner again.
         assert!(update_banner_visible(Some("0.3.2"), "0.3.1", true, false));
         // Checks off: no nag; manual find still answers.
         assert!(!update_banner_visible(Some("0.3.1"), "", false, false));
         assert!(update_banner_visible(Some("0.3.1"), "", false, true));
         assert!(!update_banner_visible(None, "", true, true));
-        assert!(!update_badge_visible(None));
     }
 
     #[test]
@@ -1714,6 +2122,10 @@ mod tests {
             b"MZ-new"
         );
         assert!(!pending_marker_path(&exe).exists());
+        // The rollback left a plain notice for the restored copy.
+        let notice = take_update_notice_at(&exe).unwrap();
+        assert!(notice.contains("previous version was restored"), "{notice}");
+        assert!(take_update_notice_at(&exe).is_none());
         // No marker: ordinary launch, nothing touched.
         assert!(!update_launch_attempt(&exe));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1812,6 +2224,7 @@ mod tests {
     fn release(version: &str, draft: bool, prerelease: bool) -> Release {
         Release {
             version: version.into(),
+            tag: format!("v{version}"),
             notes: String::new(),
             html_url: RELEASES_PAGE.into(),
             asset: None,
@@ -1839,6 +2252,19 @@ mod tests {
         assert!(update_offered(
             &release("2.2.0", false, false),
             "2.2.0-beta"
+        ));
+        // Suffix alone gates it, even with the flag left off.
+        assert!(!update_offered(
+            &release("2.2.0-beta", false, false),
+            "2.1.0"
+        ));
+        assert!(!update_offered(
+            &release("2.2.0-rc.1", false, false),
+            "2.1.0"
+        ));
+        assert!(update_offered(
+            &release("2.2.0-beta", false, false),
+            "2.2.0-alpha"
         ));
         // The install guard repeats the check.
         assert!(install_guard(&release("2.2.0", false, false), "2.1.0").is_ok());
@@ -1870,8 +2296,18 @@ mod tests {
     #[test]
     fn notes_checksum_fills_missing_digest_and_conflict_aborts() {
         let hex = "b".repeat(64);
+        // Bare checksum lines never count: they may name the .7z.
+        assert_eq!(notes_checksum(&format!("SHA-256: {hex}")), None);
+        assert_eq!(
+            notes_checksum(&format!("AetherVault.7z SHA-256: {hex}")),
+            None
+        );
+        assert_eq!(
+            notes_checksum(&format!("AetherVault.exe SHA-256: {hex}")),
+            Some(hex.clone())
+        );
         let text = format!(
-            "{{\"tag_name\":\"v2.2.0\",\"body\":\"notes\\nSHA-256: {hex}\",\"assets\":[{{\"name\":\"AetherVault.exe\",\"browser_download_url\":\"https://github.com/iK4w4/AetherVault/releases/download/v2.2.0/AetherVault.exe\",\"size\":200000}}]}}"
+            "{{\"tag_name\":\"v2.2.0\",\"body\":\"notes\\n{hex}  AetherVault.exe\",\"assets\":[{{\"name\":\"AetherVault.exe\",\"browser_download_url\":\"https://github.com/iK4w4/AetherVault/releases/download/v2.2.0/AetherVault.exe\",\"size\":200000}}]}}"
         );
         let r = parse_release_json(&text).unwrap();
         assert_eq!(r.asset.unwrap().sha256.as_deref(), Some(&hex[..]));
@@ -1881,14 +2317,18 @@ mod tests {
             Some(hex.clone())
         );
         assert_eq!(notes_checksum(&format!("{hex}  other.exe")), None);
+        assert_eq!(notes_checksum(&format!("{hex}  aethervault.exe")), None);
         // Two different values: no value.
         assert_eq!(
-            notes_checksum(&format!("SHA-256: {hex}\nSHA-256: {}", "c".repeat(64))),
+            notes_checksum(&format!(
+                "{hex}  AetherVault.exe\n{}  AetherVault.exe",
+                "c".repeat(64)
+            )),
             None
         );
         // Digest and notes disagree: the whole check aborts.
         let conflict = format!(
-            "{{\"tag_name\":\"v2.2.0\",\"body\":\"SHA-256: {}\",\"assets\":[{{\"name\":\"AetherVault.exe\",\"browser_download_url\":\"https://github.com/iK4w4/AetherVault/releases/download/v2.2.0/AetherVault.exe\",\"size\":200000,\"digest\":\"sha256:{}\"}}]}}",
+            "{{\"tag_name\":\"v2.2.0\",\"body\":\"{}  AetherVault.exe\",\"assets\":[{{\"name\":\"AetherVault.exe\",\"browser_download_url\":\"https://github.com/iK4w4/AetherVault/releases/download/v2.2.0/AetherVault.exe\",\"size\":200000,\"digest\":\"sha256:{}\"}}]}}",
             "c".repeat(64),
             "a".repeat(64)
         );
@@ -2036,14 +2476,21 @@ mod tests {
             size: 10,
             sha256: Some("a".repeat(64)),
         });
-        let err = download_and_install_progress(&r, &mut |_| true).unwrap_err();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let err = download_and_install_progress(&r, &cancel, &mut |_| true).unwrap_err();
         assert!(err.contains("size"), "{err}");
         // And a mis-pointed address likewise.
         r.asset.as_mut().unwrap().size = 200_000;
         r.asset.as_mut().unwrap().url =
             "https://github.com/evil/AetherVault/releases/download/v99.0.0/AetherVault.exe".into();
-        let err = download_and_install_progress(&r, &mut |_| true).unwrap_err();
+        let err = download_and_install_progress(&r, &cancel, &mut |_| true).unwrap_err();
         assert!(err.contains("address"), "{err}");
+        // No checksum: refused in preflight, before any download.
+        r.asset.as_mut().unwrap().url =
+            "https://github.com/iK4w4/AetherVault/releases/download/v99.0.0/AetherVault.exe".into();
+        r.asset.as_mut().unwrap().sha256 = None;
+        let err = download_and_install_progress(&r, &cancel, &mut |_| true).unwrap_err();
+        assert!(err.contains("SHA-256"), "{err}");
     }
 
     #[test]
@@ -2138,6 +2585,131 @@ mod tests {
     }
 
     #[test]
+    fn started_launch_is_never_rolled_back_for_closing_locked() {
+        let dir = std::env::temp_dir().join(format!("aethervault-started-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherVault.exe");
+        std::fs::write(&exe, b"MZ-new").unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
+        write_pending_marker(&exe, "2.2.0").unwrap();
+        // Any unconfirmed pending update blocks installing another.
+        assert_eq!(pending_unconfirmed(&exe).as_deref(), Some("2.2.0"));
+        // First launch reaches the UI, then the user opens and
+        // closes it locked many times: never a rollback.
+        write_pending_state(&exe, "2.2.0", 1, PendingState::Started);
+        for _ in 0..10 {
+            assert!(!update_launch_attempt(&exe));
+        }
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        // A planted huge attempt count saturates, never overflows.
+        std::fs::write(
+            pending_marker_path(&exe),
+            "aethervault update pending\n2.2.0\n18446744073709551615\n",
+        )
+        .unwrap();
+        assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tag_casing_is_kept_and_asset_address_pinned_to_it() {
+        let text = r#"{"tag_name":"V2.2.0-Beta","body":"","html_url":"https://github.com/iK4w4/AetherVault/releases/tag/V2.2.0-Beta","assets":[
+          {"name":"AetherVault.exe","browser_download_url":"https://github.com/iK4w4/AetherVault/releases/download/V2.2.0-Beta/AetherVault.exe","size":200000}]}"#;
+        let r = parse_release_json(text).unwrap();
+        assert_eq!(r.tag, "V2.2.0-Beta");
+        assert_eq!(r.version, "2.2.0-Beta");
+        assert!(r.asset.is_some());
+        assert!(r.html_url.ends_with("/tag/V2.2.0-Beta"));
+        // Same release, address lowercased: not the pinned address.
+        let text = text.replace("download/V2.2.0-Beta", "download/v2.2.0-beta");
+        assert!(parse_release_json(&text).unwrap().asset.is_none());
+        // A foreign html_url falls back to the releases index.
+        let text = r#"{"tag_name":"v2.2.0","body":"","html_url":"https://github.com/evil/AetherVault/releases/tag/v2.2.0","assets":[]}"#;
+        assert_eq!(parse_release_json(text).unwrap().html_url, RELEASES_PAGE);
+    }
+
+    #[test]
+    fn preflight_names_every_block_before_download() {
+        let dir =
+            std::env::temp_dir().join(format!("aethervault-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherVault.exe");
+        std::fs::write(&exe, b"MZ-old").unwrap();
+        let mut r = release("99.0.0", false, false);
+        // No asset.
+        assert!(install_preflight_reason(&r, &exe)
+            .unwrap()
+            .contains("no AetherVault.exe"));
+        r.asset = Some(ReleaseAsset {
+            name: "AetherVault.exe".into(),
+            url: "https://github.com/iK4w4/AetherVault/releases/download/v99.0.0/AetherVault.exe"
+                .into(),
+            size: 200_000,
+            sha256: Some("a".repeat(64)),
+        });
+        assert_eq!(install_preflight_reason(&r, &exe), None);
+        // Unmarked .old blocks.
+        std::fs::write(old_exe_path(&exe), b"user copy").unwrap();
+        assert!(install_preflight_reason(&r, &exe)
+            .unwrap()
+            .contains("AetherVault.exe.old"));
+        std::fs::remove_file(old_exe_path(&exe)).unwrap();
+        // Pending unconfirmed update blocks a different version too.
+        write_pending_marker(&exe, "98.0.0").unwrap();
+        assert!(install_preflight_reason(&r, &exe)
+            .unwrap()
+            .contains("98.0.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_only_recovers_when_parent_dead_and_exe_missing() {
+        assert_eq!(watch_action(true, true, 0), WatchAction::Wait);
+        assert_eq!(watch_action(false, true, 0), WatchAction::Wait);
+        assert_eq!(watch_action(true, false, 0), WatchAction::Done);
+        assert_eq!(watch_action(false, false, 0), WatchAction::Recover);
+        assert_eq!(watch_action(false, false, 301), WatchAction::GiveUp);
+    }
+
+    #[test]
+    fn marker_write_is_atomic_and_replaces() {
+        let dir = std::env::temp_dir().join(format!("aethervault-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("m");
+        write_marker(&marker, "one").unwrap();
+        write_marker(&marker, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "two");
+        // No temp files left behind.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_install_cleans_staging() {
+        // Cancel already pressed: preflight passes, then the
+        // first phase check stops it and the staging folder
+        // created beside this test exe is removed again.
+        let mut r = release("99.0.0", false, false);
+        r.asset = Some(ReleaseAsset {
+            name: "AetherVault.exe".into(),
+            url: "https://github.com/iK4w4/AetherVault/releases/download/v99.0.0/AetherVault.exe"
+                .into(),
+            size: 200_000,
+            sha256: Some("a".repeat(64)),
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let err = download_and_install_progress(&r, &cancel, &mut |_| true).unwrap_err();
+        assert_eq!(err, "cancelled");
+        let exe = std::env::current_exe().unwrap();
+        assert!(!staging_dir(&exe).unwrap().exists());
+    }
+
+    #[test]
     fn status_labels_are_plain() {
         assert_eq!(UpdateStatus::Checking.label(), "Checking for updates…");
         assert!(UpdateStatus::Available(release("2.2.0", false, false))
@@ -2146,12 +2718,17 @@ mod tests {
         assert_eq!(
             UpdateStatus::Downloading {
                 release: release("2.2.0", false, false),
-                done: 50,
-                total: 200,
+                done: 1024 * 1024,
+                total: 4 * 1024 * 1024,
             }
             .label(),
-            "Downloading… 25%"
+            "Downloading… 1.0 MB of 4.0 MB (25%)"
         );
+        assert_eq!(format_mb(0), "0.0 MB");
+        // Restart-needed never reads as up to date.
+        let restart = UpdateStatus::RestartNeeded("2.2.0".into());
+        assert!(restart.label().contains("Close and open"));
+        assert!(!restart.busy());
         assert!(UpdateStatus::Checking.busy());
         assert!(!UpdateStatus::Idle.busy());
     }

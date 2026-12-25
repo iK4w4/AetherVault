@@ -300,7 +300,10 @@ pub fn show(ctx: &Context, th: &Theme) {
                     Rect::from_center_size(icon_col.center(), Vec2::splat(layout::ICON)),
                     *icon,
                     if *enabled && resp.hovered() {
-                        th.accent
+                        // On the accent-soft hover wash the plain
+                        // accent fails contrast; the on-soft token
+                        // is the one measured against that wash.
+                        th.accent_on_soft
                     } else {
                         color
                     },

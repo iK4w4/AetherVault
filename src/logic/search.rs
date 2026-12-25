@@ -110,20 +110,6 @@ impl Indexed {
     }
 }
 
-fn strip_scheme(url: &str) -> &str {
-    let t = url;
-    if let Some(pos) = t.find("://") {
-        let scheme = &t[..pos];
-        let mut chars = scheme.chars();
-        let ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
-        if ok {
-            return &t[pos + 3..];
-        }
-    }
-    t
-}
-
 pub fn index_entry(e: &VaultEntry) -> Indexed {
     let mut fields = Vec::new();
     let mut add = |text: &str, weight: u32| {
@@ -135,9 +121,9 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
         }
     };
     // A title with no visible characters is displayed as
-    // "Untitled Entry" in the list (run 74) — index it under
+    // "Untitled Entry" in the list — index it under
     // that name so searching "untitled" finds it, the same
-    // fold compare_titles uses (run 75).
+    // fold compare_titles uses.
     if super::validate::has_no_visible_characters(&e.title) {
         add("Untitled Entry", 5);
     } else {
@@ -168,9 +154,9 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     }
     // 2FA on offer: the audit flags a login whose site offers 2FA
     // but no setup key is saved (NoTwoFactor), and the detail view
-    // hints at it (run 131), but the index never said so, so
+    // hints at it, but the index never said so, so
     // searching "2fa available" found nothing for it. Weight 1,
-    // lowest — same synthetic-field pattern as "2fa totp" (run 79).
+    // lowest — same synthetic-field pattern as "2fa totp".
     // Only logins: a card/note has no site login to protect, and
     // only when no secret is saved at all — a saved key, valid or
     // not, already indexes under "2fa totp"/"invalid totp".
@@ -184,7 +170,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // Favorite: the detail view stars it and the list can filter
     // to favorites, but the index never said so, so "favorite"
     // found nothing. Weight 1, lowest — same synthetic-field
-    // pattern as kind (run 77) and 2FA (run 79). Both spellings,
+    // pattern as kind and 2FA. Both spellings,
     // since the UI says "Favorite" and the code says "favourite".
     if e.favorite {
         add("favorite favourite", 1);
@@ -192,22 +178,14 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     add(&e.username, 3);
     // Host only: userinfo, path, query and fragment can all
     // carry secrets (reset links put tokens in the path), and
-    // this index never holds what the UI keeps masked.
-    let url = strip_scheme(&e.url);
-    let authority = url.split(['/', '?', '#']).next().unwrap_or("");
-    let url = match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
-    };
-    // `get`, not `[..4]`: a URL starting with multi-byte characters
-    // (reachable via import) has no char boundary at byte 4, and
-    // slicing there panicked every frame, blanking the vault screen.
-    let url = if url.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
-        &url[4..]
-    } else {
-        url
-    };
-    add(url, 3);
+    // this index never holds what the UI keeps masked. The
+    // audit's normalize_domain is the one host extractor:
+    // backslash counts as a path delimiter there too, and an
+    // opaque scheme (mailto:, data:, otpauth:, …) has no host,
+    // so it indexes nothing instead of its secret body.
+    if let Some(host) = super::audit::normalize_domain(&e.url) {
+        add(&host, 3);
+    }
     add(&e.email, 3);
     for t in &e.tags {
         add(t, 3);
@@ -218,7 +196,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // Digits-only form, so typing the number without spaces,
     // dashes or a leading "+" ("15551234567", "5551234567")
     // finds the identity too: the query tokenizes to one token
-    // and no field contained it. Same gap run 91 closed for
+    // and no field contained it. Same gap an earlier fix closed for
     // card expiry; the phone is shown in plain text in the
     // detail view, so indexing its digits adds no exposure.
     // Skipped when it duplicates the stored form.
@@ -248,17 +226,17 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
         if exp_digits.len() > 2 {
             add(&exp_digits, 2);
         }
-        // Expired state: the detail view (run 98) and the list
-        // row (run 100) both flag it, but the index never said
+        // Expired state: the detail view and the list
+        // row both flag it, but the index never said
         // so, so "expired" found nothing. Weight 1, lowest —
-        // same synthetic-field pattern as kind (run 77), 2FA
-        // (run 79) and favorite (run 89). The expiry itself is
+        // same synthetic-field pattern as kind, 2FA
+        // and favorite. The expiry itself is
         // already indexed above, so this adds no exposure.
         let (year, month) = super::card::current_year_month();
         if super::card::expiry_is_expired(exp, year, month) {
             add("expired", 1);
         } else if super::card::expiry_is_expiring_soon(exp, year, month) {
-            // Expiring soon: the editor (run 104) warns the card
+            // Expiring soon: the editor warns the card
             // expires soon, but the index never said so, so
             // "expiring" found nothing. Weight 1, lowest — same
             // synthetic-field pattern as "expired" above. An
@@ -266,7 +244,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
             // two words never both match one card.
             add("expiring soon", 1);
         } else if !super::card::expiry_has_valid_format(exp) {
-            // Invalid format: the audit (run 113) flags a card
+            // Invalid format: the audit flags a card
             // whose expiry cannot be read ("13/29", "28.12"),
             // but the index never said so, so "invalid" found
             // nothing. Weight 1, lowest — same synthetic-field
@@ -277,7 +255,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
             add("invalid expiry", 1);
         }
     }
-    // Invalid number: the audit (run 121) flags a card whose
+    // Invalid number: the audit flags a card whose
     // number fails the Luhn checksum, but the index never said
     // so, so "invalid" found nothing for it. Weight 1, lowest —
     // same synthetic-field pattern as "invalid expiry" above.
@@ -299,7 +277,15 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     for f in &e.custom_fields {
         add(&f.label, 2);
         if !f.hidden {
-            add(&f.value, 1);
+            if f.label.starts_with("Additional URL") {
+                // Same rule as the entry URL: host only, never
+                // the path/query a reset link carries.
+                if let Some(host) = super::audit::normalize_domain(&f.value) {
+                    add(&host, 1);
+                }
+            } else {
+                add(&f.value, 1);
+            }
         }
     }
     Indexed(fields)
@@ -565,7 +551,7 @@ mod tests {
         assert_eq!(run(std::slice::from_ref(&e), "h.example").len(), 1);
         // The path is not indexed ("signin" matches nothing) —
         // "login" would match now, but only via the category
-        // index (run 77), not via this URL's path.
+        // index, not via this URL's path.
         assert!(run(std::slice::from_ref(&e), "signin").is_empty());
         let reset = entry(|e| {
             e.title = "Site".into();
@@ -580,6 +566,50 @@ mod tests {
             e.card_number = "12345".into();
         });
         assert!(run(std::slice::from_ref(&short), "2345").is_empty());
+    }
+
+    #[test]
+    fn backslash_url_and_opaque_schemes_index_no_secret() {
+        // Backslash is a path delimiter to browsers: the reset
+        // token after it must not glue onto the indexed host.
+        let e = entry(|e| {
+            e.title = "Site".into();
+            e.url = r"https://h.example\reset\SECRETTOKEN123".into();
+        });
+        assert!(run(std::slice::from_ref(&e), "secrettoken123").is_empty());
+        assert!(run(std::slice::from_ref(&e), "reset").is_empty());
+        assert_eq!(run(std::slice::from_ref(&e), "h.example").len(), 1);
+        // Opaque schemes index nothing from the URL at all.
+        for url in [
+            "mailto:alice@sekrit.example",
+            "data:text/plain,SECRETTOKEN123",
+            "javascript:SECRETTOKEN123",
+            "otpauth://totp/X?secret=SECRETTOKEN123",
+            "tel:+1555SECRETTOKEN123",
+        ] {
+            let e = entry(|e| {
+                e.title = "Site".into();
+                e.url = url.into();
+            });
+            assert!(
+                run(std::slice::from_ref(&e), "secrettoken123").is_empty(),
+                "{url}"
+            );
+            assert!(run(std::slice::from_ref(&e), "sekrit").is_empty(), "{url}");
+        }
+        // Additional URL fields get the same host-only rule.
+        let e = entry(|e| {
+            e.title = "Site".into();
+            e.custom_fields.push(CustomField {
+                id: "f1".into(),
+                label: "Additional URL".into(),
+                value: r"https://alt.example\reset\SECRETTOKEN123".into(),
+                hidden: false,
+                rest: Default::default(),
+            });
+        });
+        assert!(run(std::slice::from_ref(&e), "secrettoken123").is_empty());
+        assert_eq!(run(std::slice::from_ref(&e), "alt.example").len(), 1);
     }
 
     #[test]
@@ -736,12 +766,12 @@ mod tests {
 
     #[test]
     fn expired_cards_are_searchable_by_expired() {
-        // The detail view (run 98) and the list row (run 100)
+        // The detail view and the list row
         // both flag an expired card, but searching "expired"
         // found nothing: the index never said the card was
         // expired, so a user with several cards could not pull
         // up the dead ones. Same synthetic-field pattern as
-        // kind (run 77), 2FA (run 79) and favorite (run 89).
+        // kind, 2FA and favorite.
         let a = entry(|e| {
             e.category = Category::Card;
             e.title = "Old Visa".into();
@@ -764,10 +794,10 @@ mod tests {
 
     #[test]
     fn expiring_soon_cards_are_searchable_by_expiring() {
-        // The editor (run 104) warns a card expires soon, but
+        // The editor warns a card expires soon, but
         // searching "expiring" found nothing: the index only
         // said "expired", never "expiring soon". Same
-        // synthetic-field pattern as "expired" (run 101).
+        // synthetic-field pattern as "expired".
         // Dates are built off the real clock so the test never
         // goes stale: next month is always expiring soon, three
         // months out never is, last month is expired, not soon.
@@ -810,13 +840,13 @@ mod tests {
 
     #[test]
     fn invalid_expiry_cards_are_searchable_by_invalid() {
-        // The audit (run 113) flags a card whose expiry has an
+        // The audit flags a card whose expiry has an
         // invalid format, but searching "invalid" found nothing:
         // the index never said the card's expiry was invalid,
         // so a user with several cards could not pull up the
         // ones whose expiry needs fixing. Same synthetic-field
-        // pattern as "expired" (run 101) and "expiring soon"
-        // (run 105). "13/29" has no month 13, "28.12" is not
+        // pattern as "expired" and "expiring soon"
+        //. "13/29" has no month 13, "28.12" is not
         // MM/YY at all; "12/99" is valid, no expiry means no
         // match either.
         let bad_month = entry(|e| {
@@ -851,12 +881,12 @@ mod tests {
 
     #[test]
     fn invalid_number_cards_are_searchable_by_invalid() {
-        // The audit (run 121) flags a card whose number fails
+        // The audit flags a card whose number fails
         // the Luhn checksum, but searching "invalid" found
         // nothing: the index never said the card's number was
         // invalid, so a user with several cards could not pull
         // up the ones whose number needs fixing. Same
-        // synthetic-field pattern as "invalid expiry" (run 114).
+        // synthetic-field pattern as "invalid expiry".
         // "4111 1111 1111 1112" fails the checksum by one digit;
         // "4111 1111 1111 1111" is valid, a 5-digit number is a
         // partial/legacy entry, not a failed checksum.
@@ -891,7 +921,7 @@ mod tests {
         // The phone is indexed as stored ("+1 555-123-4567"),
         // but a user typing just the digits ("15551234567" or
         // "5551234567") found nothing: the query tokenizes to
-        // one token and no field contains it. Same gap run 91
+        // one token and no field contains it. Same gap an earlier fix
         // closed for card expiry; the phone is shown in plain
         // text in the detail view, so indexing its digits adds
         // no exposure.
@@ -944,7 +974,7 @@ mod tests {
     #[test]
     fn untitled_entry_is_findable_by_its_display_name() {
         // The list row displays a title with no visible
-        // characters as "Untitled Entry" (run 74), but the
+        // characters as "Untitled Entry", but the
         // index held the raw invisible title, so searching
         // "untitled" found nothing.
         let untitled = entry(|e| {
@@ -987,7 +1017,7 @@ mod tests {
         // validate (a typo'd base32 secret never generates a code),
         // but the index never said so, so searching "invalid"
         // found nothing for it — same synthetic-field pattern as
-        // "invalid number" (run 122).
+        // "invalid number".
         let bad = entry(|e| {
             e.title = "GitHub".into();
             e.totp_secret = Some("JBSW!".into());
@@ -1012,7 +1042,7 @@ mod tests {
     fn logins_offering_2fa_without_a_saved_key_are_searchable() {
         // The audit flags a login whose site offers 2FA but no
         // setup key is saved (NoTwoFactor), and the detail view
-        // hints at it (run 131), but the index never said so, so
+        // hints at it, but the index never said so, so
         // searching "2fa available" found nothing for it.
         let offered = entry(|e| {
             e.title = "GitHub".into();

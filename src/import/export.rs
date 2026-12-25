@@ -11,7 +11,8 @@
 //! label with a colon, or a value with a newline switches the
 //! cell to a JSON array, which the importer reads back exactly.
 
-use super::csv::escape;
+use super::csv::{escape, sanitize_cell};
+use super::is_sensitive_label;
 use crate::model::{Category, CustomField, VaultEntry};
 
 const HEADERS: [&str; 31] = [
@@ -90,10 +91,18 @@ pub(crate) fn decode_fields_cell(raw: &str) -> Vec<CustomField> {
             let parsed: Option<Vec<CustomField>> = items
                 .iter()
                 .map(|f| {
+                    let label = f.get("label")?.as_str()?.to_string();
+                    // Our exporter always writes `hidden`; a
+                    // fields cell without it is foreign data, so
+                    // a secret-named label defaults hidden.
+                    let hidden = f
+                        .get("hidden")
+                        .and_then(|h| h.as_bool())
+                        .unwrap_or_else(|| is_sensitive_label(&label));
                     Some(super::field(
-                        f.get("label")?.as_str()?.to_string(),
+                        label,
                         f.get("value")?.as_str()?.to_string(),
-                        f.get("hidden").and_then(|h| h.as_bool()).unwrap_or(false),
+                        hidden,
                     ))
                 })
                 .collect();
@@ -112,13 +121,14 @@ pub(crate) fn decode_fields_cell(raw: &str) -> Vec<CustomField> {
             match line.find(": ") {
                 Some(sep) => {
                     let label = line[..sep].trim();
-                    super::field(
-                        if label.is_empty() { "Field" } else { label },
-                        &line[sep + 2..],
-                        false,
-                    )
+                    let label = if label.is_empty() { "Field" } else { label };
+                    // Genuine Bitwarden fields lines carry no
+                    // hidden flag: a secret-named label imports
+                    // hidden, like every other importer.
+                    super::field(label, &line[sep + 2..], is_sensitive_label(label))
                 }
-                None => super::field("Field", line, false),
+                // No label at all: unknown data, hidden by default.
+                None => super::field("Field", line, true),
             }
         })
         .collect()
@@ -172,68 +182,109 @@ fn split_expiry(raw: &str) -> (String, String) {
     (String::new(), String::new())
 }
 
-pub fn bitwarden_csv(entries: &[VaultEntry]) -> String {
-    let mut lines = vec![HEADERS.join(",")];
-    for e in entries.iter().filter(|e| !e.is_trashed()) {
-        let ty = match e.category {
-            Category::Login => "login",
-            Category::Card => "card",
-            Category::Identity => "identity",
-            Category::Note => "note",
-        };
-        let fields = encode_fields(&e.custom_fields);
-        let (month, year) = split_expiry(e.card_expiry.as_deref().unwrap_or(""));
-        let ssn = is_ssn_shaped(&e.id_number);
-        let cell = |h: &str| -> String {
-            match h {
-                "folder" => e.tags.first().cloned().unwrap_or_default(),
-                "favorite" => if e.favorite { "1" } else { "0" }.to_string(),
-                "type" => ty.to_string(),
-                "name" => e.title.clone(),
-                "notes" => e.notes.clone(),
-                "fields" => fields.clone(),
-                "reprompt" => "0".to_string(),
-                "login_uri" => e.url.clone(),
-                "login_username" => e.username.clone(),
-                "login_password" => e.password().to_string(),
-                "login_totp" => e.totp().to_string(),
-                "card_cardholdername" => e.cardholder_name.clone(),
-                "card_number" => e.card_number.clone(),
-                "card_expmonth" => month.clone(),
-                "card_expyear" => year.clone(),
-                "card_code" => e.card_cvv.clone().unwrap_or_default(),
-                "card_pin" => e.card_pin.clone().unwrap_or_default(),
-                "tags" => serde_json::to_string(&e.tags).unwrap_or_default(),
-                "identity_firstname" => e.full_name.clone(),
-                "identity_email" => e.email.clone(),
-                "identity_phone" => e.phone.clone(),
-                "identity_address1" => e.address.clone(),
-                "identity_ssn" => {
-                    if ssn {
-                        e.id_number.clone()
-                    } else {
-                        String::new()
-                    }
+/// One entry's export cells, in HEADERS order.
+fn row_cells(e: &VaultEntry) -> Vec<String> {
+    let ty = match e.category {
+        Category::Login => "login",
+        Category::Card => "card",
+        Category::Identity => "identity",
+        Category::Note => "note",
+    };
+    let fields = encode_fields(&e.custom_fields);
+    let (month, year) = split_expiry(e.card_expiry.as_deref().unwrap_or(""));
+    let ssn = is_ssn_shaped(&e.id_number);
+    HEADERS
+        .iter()
+        .map(|h| match *h {
+            "folder" => e.tags.first().cloned().unwrap_or_default(),
+            "favorite" => if e.favorite { "1" } else { "0" }.to_string(),
+            "type" => ty.to_string(),
+            "name" => e.title.clone(),
+            "notes" => e.notes.clone(),
+            "fields" => fields.clone(),
+            "reprompt" => "0".to_string(),
+            "login_uri" => e.url.clone(),
+            "login_username" => e.username.clone(),
+            "login_password" => e.password().to_string(),
+            "login_totp" => e.totp().to_string(),
+            "card_cardholdername" => e.cardholder_name.clone(),
+            "card_number" => e.card_number.clone(),
+            "card_expmonth" => month.clone(),
+            "card_expyear" => year.clone(),
+            "card_code" => e.card_cvv.clone().unwrap_or_default(),
+            "card_pin" => e.card_pin.clone().unwrap_or_default(),
+            "tags" => serde_json::to_string(&e.tags).unwrap_or_default(),
+            "identity_firstname" => e.full_name.clone(),
+            "identity_email" => e.email.clone(),
+            "identity_phone" => e.phone.clone(),
+            "identity_address1" => e.address.clone(),
+            "identity_ssn" => {
+                if ssn {
+                    e.id_number.clone()
+                } else {
+                    String::new()
                 }
-                "identity_passportnumber" => {
-                    if ssn {
-                        String::new()
-                    } else {
-                        e.id_number.clone()
-                    }
-                }
-                _ => String::new(),
             }
-        };
+            "identity_passportnumber" => {
+                if ssn {
+                    String::new()
+                } else {
+                    e.id_number.clone()
+                }
+            }
+            _ => String::new(),
+        })
+        .collect()
+}
+
+pub fn bitwarden_csv(entries: &[VaultEntry]) -> String {
+    // A UTF-8 BOM so spreadsheet apps read non-ASCII titles as
+    // UTF-8 instead of mojibake; our own importer strips it.
+    let mut lines = vec![format!("\u{feff}{}", HEADERS.join(","))];
+    for e in entries.iter().filter(|e| !e.is_trashed()) {
         lines.push(
-            HEADERS
+            row_cells(e)
                 .iter()
-                .map(|h| escape(&cell(h)))
+                .map(|c| escape(c))
                 .collect::<Vec<_>>()
                 .join(","),
         );
     }
     lines.join("\r\n")
+}
+
+/// What the CSV export cannot carry exactly, for the UI to
+/// surface before/after saving: an unreadable card expiry is
+/// blanked (Bitwarden has no cell for the raw shape), and
+/// formula-looking values gain a leading apostrophe that only
+/// AetherVault's own importer strips back off.
+pub fn export_warnings(entries: &[VaultEntry]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut formula_cells = 0usize;
+    for e in entries.iter().filter(|e| !e.is_trashed()) {
+        if let Some(expiry) = e.card_expiry.as_deref() {
+            if !expiry.trim().is_empty() && split_expiry(expiry) == (String::new(), String::new()) {
+                warnings.push(format!(
+                    "\"{}\" has a card expiry ({}) the CSV format can't carry, so that cell is left blank in the export. The card itself is unchanged in your vault.",
+                    e.title,
+                    expiry.trim()
+                ));
+            }
+        }
+        formula_cells += row_cells(e)
+            .iter()
+            .filter(|c| sanitize_cell(c) != **c)
+            .count();
+    }
+    if formula_cells > 0 {
+        warnings.push(format!(
+            "{formula_cells} value{} in the export start{} with a character spreadsheets treat as a formula (=, +, -, @), so the CSV puts an apostrophe in front of {}. Importing the file back into AetherVault removes it; another app may keep it as part of the value.",
+            if formula_cells == 1 { "" } else { "s" },
+            if formula_cells == 1 { "s" } else { "" },
+            if formula_cells == 1 { "it" } else { "them" },
+        ));
+    }
+    warnings
 }
 
 #[cfg(test)]
@@ -411,5 +462,39 @@ mod tests {
         let csv = bitwarden_csv(&[login("Formula PW", "=abc123")]);
         assert!(csv.contains("'=abc123"));
         assert_eq!(reimport(&csv)[0].password(), "=abc123");
+    }
+
+    #[test]
+    fn export_carries_bom_and_reimports() {
+        let csv = bitwarden_csv(&[login("Café", "pw")]);
+        assert!(csv.starts_with("\u{feff}folder,"), "{csv:?}");
+        assert_eq!(reimport(&csv)[0].title, "Café");
+    }
+
+    #[test]
+    fn export_warnings_surface_blanked_expiry_and_formula_apostrophes() {
+        let mut card = VaultEntry::new(Category::Card, 1);
+        card.title = "Odd Card".into();
+        card.card_number = "4111111111111111".into();
+        card.card_expiry = Some("13/29".into());
+        let warnings = export_warnings(&[card, login("Formula PW", "=abc123")]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("Odd Card") && warnings[0].contains("13/29"));
+        assert!(warnings[1].contains("apostrophe"));
+        // A clean export warns about nothing.
+        assert!(export_warnings(&[login("Clean", "pw")]).is_empty());
+    }
+
+    #[test]
+    fn decode_fields_cell_hides_secret_labels_and_unlabelled_lines() {
+        let fields = decode_fields_cell("Recovery code: REC-1\nNickname: nick\nbare-value");
+        assert!(fields[0].hidden);
+        assert!(!fields[1].hidden);
+        assert!(fields[2].hidden);
+        let fields = decode_fields_cell(
+            r#"[{"label":"API key","value":"k"},{"label":"Bank","value":"b","hidden":false}]"#,
+        );
+        assert!(fields[0].hidden);
+        assert!(!fields[1].hidden);
     }
 }

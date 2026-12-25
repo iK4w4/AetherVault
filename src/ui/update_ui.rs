@@ -2,13 +2,16 @@
 //! waiting, and one dialog that shows the release notes before
 //! anything is downloaded. Installing only ever starts from the
 //! dialog's Install button; the startup check only looks.
+//! Plain, short text throughout: what version, what happens,
+//! what to do next.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Area, Context, Id, Order, Pos2, Rect, Sense, Ui, Vec2};
+use eframe::egui::{self, Area, Context, Id, Order, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 
 use super::dialogs;
 use super::fonts::{mono, sans, Weight};
@@ -22,8 +25,10 @@ use crate::update::{self, NoteBlock, Release, UpdateProgress, UpdateStatus};
 enum DialogAction {
     Install,
     Later(String),
-    ViewRelease,
+    ViewRelease(String),
     CancelDownload,
+    Retry,
+    CheckNow,
     Close,
 }
 
@@ -35,15 +40,20 @@ enum UpdateMsg {
 /// What the app shell must do after polling/rendering updates.
 pub enum UpdateEvent {
     /// Download, verify, and swap finished: reopen this exe and
-    /// close. Also used when the swap landed but its rollback
-    /// marker did not — reopening is the only safe next step.
+    /// close.
     Installed(PathBuf),
-    /// The user pressed Install in the dialog. The shell checks
-    /// the vault state, locks, and calls `start_install`.
+    /// The user pressed Install: run preflight and recheck the
+    /// latest release before anything locks or downloads.
     InstallRequested,
-    /// The user pressed Later on the banner or in the dialog:
-    /// remember this version and stop asking about it.
+    /// Preflight and recheck passed: the shell rechecks the
+    /// vault state, locks, and calls `start_install`.
+    InstallReady,
+    /// The user pressed Later: remember this version and stop
+    /// asking about it. It stays in Settings.
     Dismissed(String),
+    /// Plain message for a toast (for example View release
+    /// could not open the browser).
+    Notice(String),
 }
 
 pub struct UpdateUi {
@@ -56,6 +66,14 @@ pub struct UpdateUi {
     /// A version already swapped in by this copy: never offer to
     /// install it again (that would overwrite the rollback copy).
     installed_version: Option<String>,
+    /// Last release seen, so a failure can still offer
+    /// View release for the right page.
+    last_release: Option<Release>,
+    /// Install click is in its recheck phase.
+    rechecking: bool,
+    last_attempt: Option<Instant>,
+    last_check_ok: bool,
+    last_dialog_frame: Option<u64>,
 }
 
 impl Default for UpdateUi {
@@ -68,6 +86,11 @@ impl Default for UpdateUi {
             manual: false,
             dialog_open: false,
             installed_version: None,
+            last_release: None,
+            rechecking: false,
+            last_attempt: None,
+            last_check_ok: false,
+            last_dialog_frame: None,
         }
     }
 }
@@ -97,18 +120,41 @@ impl UpdateUi {
 
     /// The swap landed but reopening the new copy failed. The
     /// update is installed; the status must leave the busy
-    /// states so quitting is no longer blocked, and the dialog
-    /// says plainly what to do.
+    /// states so quitting works, and must never read as
+    /// up to date while this old copy is still running.
     pub fn relaunch_failed(&mut self) {
-        self.status = UpdateStatus::Failed(
-            "the update is installed, but AetherVault could not reopen itself. Close AetherVault and open it again to use the new version"
-                .into(),
-        );
+        let version = self
+            .installed_version
+            .clone()
+            .or_else(|| self.status.release().map(|r| r.version.clone()))
+            .unwrap_or_default();
+        self.status = UpdateStatus::RestartNeeded(version);
         self.dialog_open = true;
+    }
+
+    /// The shell blocked the install after the recheck (the
+    /// vault state changed meanwhile): back to the offer.
+    pub fn abort_install(&mut self) {
+        self.rechecking = false;
+        if let UpdateStatus::Rechecking { release } = &self.status {
+            self.status = UpdateStatus::Available(release.clone());
+        }
     }
 
     pub fn open_dialog(&mut self) {
         self.dialog_open = true;
+    }
+
+    pub fn dialog_open(&self) -> bool {
+        self.dialog_open
+    }
+
+    /// The update dialog itself was the modal on screen last
+    /// frame, so a modal layer now is not a vault dialog
+    /// queueing it.
+    pub fn dialog_shown_last_frame(&self, ctx: &Context) -> bool {
+        self.last_dialog_frame
+            .is_some_and(|f| ctx.cumulative_frame_nr().saturating_sub(f) <= 1)
     }
 
     pub fn start_check(&mut self, ctx: &Context, manual: bool) {
@@ -118,11 +164,25 @@ impl UpdateUi {
             }
             return;
         }
+        // A restart-needed copy stays restart-needed: checking
+        // again must not relabel it up to date.
+        if matches!(self.status, UpdateStatus::RestartNeeded(_)) && !manual {
+            return;
+        }
         self.manual = manual;
+        self.rechecking = false;
         if manual {
             self.dialog_open = true;
         }
-        self.status = UpdateStatus::Checking;
+        self.spawn_check(ctx);
+    }
+
+    fn spawn_check(&mut self, ctx: &Context) {
+        self.cancel.store(false, Ordering::SeqCst);
+        self.last_attempt = Some(Instant::now());
+        if !self.rechecking {
+            self.status = UpdateStatus::Checking;
+        }
         let (tx, rx) = channel();
         self.rx = Some(rx);
         let ctx = ctx.clone();
@@ -136,11 +196,64 @@ impl UpdateUi {
             });
         if spawned.is_err() {
             self.rx = None;
-            self.status = if manual {
-                UpdateStatus::Failed("the update check could not start".into())
+            self.rechecking = false;
+            self.status = if self.manual {
+                UpdateStatus::Failed("The update check could not start.".into())
             } else {
                 UpdateStatus::Idle
             };
+        }
+    }
+
+    /// Install click: preflight first (asset, checksum, size,
+    /// address, pending update, unmarked .old, writable folder),
+    /// then recheck the latest release. The vault locks only
+    /// after both pass (`UpdateEvent::InstallReady`).
+    pub fn begin_install(&mut self, ctx: &Context) {
+        let Some(release) = self.status.release().cloned() else {
+            return;
+        };
+        if self.status.busy() || self.installed_version.as_deref() == Some(&release.version) {
+            return;
+        }
+        if let Err(reason) = update::preflight_install(&release) {
+            self.last_release = Some(release);
+            self.status = UpdateStatus::Failed(reason);
+            self.dialog_open = true;
+            return;
+        }
+        self.manual = true;
+        self.rechecking = true;
+        self.status = UpdateStatus::Rechecking { release };
+        self.spawn_check(ctx);
+    }
+
+    /// Periodic check while the app stays open: every 24 hours
+    /// after a good check, retry after an hour when one failed.
+    /// Also called on unlock, so a long-locked app checks when
+    /// it is used again. Never while busy, never over a waiting
+    /// update, and only when the user left checks on.
+    pub fn maybe_periodic(&mut self, ctx: &Context, checks_enabled: bool) {
+        ctx.request_repaint_after(Duration::from_secs(60));
+        if !checks_enabled || self.status.busy() {
+            return;
+        }
+        if !matches!(
+            self.status,
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Failed(_)
+        ) {
+            return;
+        }
+        let Some(last) = self.last_attempt else {
+            return;
+        };
+        let interval = if self.last_check_ok {
+            Duration::from_secs(24 * 60 * 60)
+        } else {
+            Duration::from_secs(60 * 60)
+        };
+        if last.elapsed() >= interval {
+            self.start_check(ctx, false);
         }
     }
 
@@ -150,9 +263,13 @@ impl UpdateUi {
         let Some(release) = self.status.release().cloned() else {
             return;
         };
-        if self.status.busy() || self.installed_version.as_deref() == Some(&release.version) {
+        if self.status.busy() && !matches!(self.status, UpdateStatus::Rechecking { .. }) {
             return;
         }
+        if self.installed_version.as_deref() == Some(&release.version) {
+            return;
+        }
+        self.rechecking = false;
         self.cancel.store(false, Ordering::SeqCst);
         if let Ok(mut slot) = self.progress.lock() {
             *slot = None;
@@ -171,7 +288,7 @@ impl UpdateUi {
             .name("aethervault-update-install".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    update::download_and_install_progress(&release, &mut |phase| {
+                    update::download_and_install_progress(&release, &cancel, &mut |phase| {
                         if let Ok(mut slot) = progress.lock() {
                             *slot = Some(phase);
                         }
@@ -185,7 +302,7 @@ impl UpdateUi {
             });
         if spawned.is_err() {
             self.rx = None;
-            self.status = UpdateStatus::Failed("the update could not start".into());
+            self.status = UpdateStatus::Failed("The update could not start.".into());
         }
     }
 
@@ -210,49 +327,25 @@ impl UpdateUi {
         }
         let rx = self.rx.as_ref()?;
         match rx.try_recv() {
-            Ok(UpdateMsg::Checked(Ok(release))) => {
+            Ok(UpdateMsg::Checked(result)) => {
                 self.rx = None;
-                if update::update_offered(&release, update::CURRENT_VERSION)
-                    && self.installed_version.as_deref() != Some(&release.version)
-                {
-                    self.status = UpdateStatus::Available(release);
-                } else {
-                    self.status = UpdateStatus::UpToDate;
-                }
-                None
-            }
-            Ok(UpdateMsg::Checked(Err(error))) => {
-                self.rx = None;
-                // Auto-check fails silently (offline is normal);
-                // a manual check always answers plainly.
-                if self.manual {
-                    self.status = UpdateStatus::Failed(error);
-                } else {
-                    crate::log::line(&format!("update check: {error}"));
-                    self.status = UpdateStatus::Idle;
-                }
-                None
+                self.checked(result)
             }
             Ok(UpdateMsg::Installed(Ok(exe))) => {
                 self.rx = None;
                 if let Some(release) = self.status.release() {
                     self.installed_version = Some(release.version.clone());
+                    self.last_release = Some(release.clone());
                 }
                 Some(UpdateEvent::Installed(exe))
             }
             Ok(UpdateMsg::Installed(Err(error))) => {
                 self.rx = None;
-                if let Some(rest) = error.strip_prefix("installed:") {
-                    // Swapped in but unguarded: reopen, never retry.
-                    if let Some(release) = self.status.release() {
-                        self.installed_version = Some(release.version.clone());
-                    }
-                    self.status = UpdateStatus::Failed(rest.to_string());
-                    self.dialog_open = true;
-                    return std::env::current_exe().ok().map(UpdateEvent::Installed);
+                if let Some(release) = self.status.release().cloned() {
+                    self.last_release = Some(release);
                 }
                 if error == "cancelled" {
-                    if let Some(release) = self.status.release().cloned() {
+                    if let Some(release) = self.last_release.clone() {
                         self.status = UpdateStatus::Available(release);
                     }
                 } else {
@@ -264,9 +357,86 @@ impl UpdateUi {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
                 self.rx = None;
+                self.rechecking = false;
                 if self.status.busy() {
                     self.status =
-                        UpdateStatus::Failed("the update stopped without finishing".into());
+                        UpdateStatus::Failed("The update stopped without finishing.".into());
+                    self.dialog_open = true;
+                }
+                None
+            }
+        }
+    }
+
+    fn checked(&mut self, result: Result<Release, String>) -> Option<UpdateEvent> {
+        let was_rechecking = self.rechecking;
+        self.rechecking = false;
+        match result {
+            Ok(release) => {
+                self.last_check_ok = true;
+                if was_rechecking {
+                    if self.cancel.load(Ordering::SeqCst) {
+                        // Cancelled during the recheck: back to
+                        // the offer, nothing locked or downloaded.
+                        if let Some(offered) = self.status.release().cloned() {
+                            self.status = UpdateStatus::Available(offered);
+                        }
+                        return None;
+                    }
+                    let offered = self.status.release().cloned();
+                    let same = offered.as_ref().is_some_and(|o| {
+                        o.version == release.version
+                            && o.tag == release.tag
+                            && o.asset == release.asset
+                    });
+                    if same {
+                        // Latest is still exactly what the user
+                        // approved. The shell locks and installs.
+                        return Some(UpdateEvent::InstallReady);
+                    }
+                    // The release changed under the dialog:
+                    // show the new one, never install it unseen.
+                    self.last_release = Some(release.clone());
+                    self.dialog_open = true;
+                    if update::update_offered(&release, update::CURRENT_VERSION) {
+                        self.status = UpdateStatus::Available(release);
+                        return Some(UpdateEvent::Notice(
+                            "The latest release changed. Review it before installing.".into(),
+                        ));
+                    }
+                    self.status = UpdateStatus::UpToDate;
+                    return None;
+                }
+                self.last_release = Some(release.clone());
+                if self.installed_version.as_deref() == Some(&release.version) {
+                    self.status = UpdateStatus::RestartNeeded(release.version.clone());
+                } else if update::update_offered(&release, update::CURRENT_VERSION) {
+                    self.status = UpdateStatus::Available(release);
+                } else {
+                    self.status = UpdateStatus::UpToDate;
+                }
+                None
+            }
+            Err(error) => {
+                self.last_check_ok = false;
+                if was_rechecking {
+                    if self.cancel.load(Ordering::SeqCst) {
+                        if let Some(offered) = self.status.release().cloned() {
+                            self.status = UpdateStatus::Available(offered);
+                        }
+                    } else {
+                        self.status =
+                            UpdateStatus::Failed(format!("{error} Nothing was installed."));
+                        self.dialog_open = true;
+                    }
+                } else if self.manual {
+                    self.status = UpdateStatus::Failed(error);
+                } else {
+                    // Auto-check fails silently (offline is normal).
+                    crate::log::line(&format!("update check: {error}"));
+                    if matches!(self.status, UpdateStatus::Checking) {
+                        self.status = UpdateStatus::Idle;
+                    }
                 }
                 None
             }
@@ -282,14 +452,18 @@ impl UpdateUi {
 
     /// The quiet banner under the titlebar, while a newer release
     /// waits and this version was not dismissed with Later.
+    /// `allowed` is false on the lock/setup screen and while a
+    /// menu or dropdown is open; a modal also suppresses it.
     pub fn banner(
         &mut self,
         ctx: &Context,
         th: &Theme,
         dismissed: &str,
         checks_enabled: bool,
+        allowed: bool,
     ) -> Option<UpdateEvent> {
-        if self.dialog_open
+        if !allowed
+            || self.dialog_open
             || ctx.memory(|m| m.top_modal_layer().is_some())
             || !update::update_banner_visible(
                 self.available_version(),
@@ -349,7 +523,7 @@ impl UpdateUi {
                     .show_at(ui, th, view, Id::unique("update-banner-view"))
                     .clicked()
                 {
-                    event = Some(DialogAction::ViewRelease);
+                    event = Some(DialogAction::CheckNow);
                 }
                 if Button::new("Later")
                     .size(layout::BTN_H_XS, space::S, layout::RADIUS_S)
@@ -361,7 +535,7 @@ impl UpdateUi {
                 event
             });
         match resp.inner {
-            Some(DialogAction::ViewRelease) => {
+            Some(DialogAction::CheckNow) => {
                 self.dialog_open = true;
                 None
             }
@@ -370,167 +544,34 @@ impl UpdateUi {
         }
     }
 
-    /// The notes dialog: what is new, then Install / Later.
-    /// `block_reason` is shown instead of installing when the
-    /// vault is not in a safe state.
+    /// The update dialog. `block_reason` is shown instead of
+    /// installing when the vault is not in a safe state.
+    /// `queued` holds a non-urgent dialog behind a vault modal
+    /// instead of stacking over it; busy and failure states
+    /// always show.
     pub fn dialog(
         &mut self,
         ctx: &Context,
         th: &Theme,
         block_reason: Option<&str>,
+        queued: bool,
     ) -> Option<UpdateEvent> {
         if !self.dialog_open {
             return None;
         }
+        let urgent = self.installing()
+            || matches!(
+                self.status,
+                UpdateStatus::Failed(_) | UpdateStatus::RestartNeeded(_)
+            );
+        if queued && !urgent {
+            return None;
+        }
+        self.last_dialog_frame = Some(ctx.cumulative_frame_nr());
         let status = self.status.clone();
+        let last_release = self.last_release.clone();
         let (event, close) = dialogs::modal(ctx, th, Id::unique("update-dialog"), 560.0, |ui| {
-            let mut event = None;
-            match &status {
-                UpdateStatus::Available(release)
-                | UpdateStatus::Downloading { release, .. }
-                | UpdateStatus::Verifying { release }
-                | UpdateStatus::Installing { release }
-                | UpdateStatus::Swapping { release } => {
-                    dialogs::title_row(
-                        ui,
-                        th,
-                        Icon::Download,
-                        &format!("AetherVault {} is available", release.version),
-                        false,
-                    );
-                    super::widgets::para(
-                        ui,
-                        &format!(
-                            "You have {}. Your vault file is never changed by an update.",
-                            update::CURRENT_VERSION
-                        ),
-                        13.0,
-                        th.muted,
-                    );
-                    ui.add_space(space::M);
-                    notes(ui, th, &release.notes);
-                    ui.add_space(space::M);
-                    if let UpdateStatus::Downloading { done, total, .. } = &status {
-                        progress_bar(ui, th, *done, *total);
-                        ui.add_space(space::S);
-                    }
-                    super::widgets::para(ui, &status.label(), 13.0, th.text);
-                    if matches!(status, UpdateStatus::Available(_)) {
-                        if let Some(reason) = block_reason {
-                            ui.add_space(space::S);
-                            super::widgets::para(ui, reason, 13.0, th.warning);
-                        } else if release.asset.is_none() {
-                            ui.add_space(space::S);
-                            super::widgets::para(
-                                ui,
-                                "This release has no AetherVault.exe to install here. Use View release to download it by hand.",
-                                13.0,
-                                th.warning,
-                            );
-                        } else {
-                            ui.add_space(space::S);
-                            super::widgets::para(
-                                ui,
-                                "Installing locks your vault, downloads the new version from this project's GitHub release, checks it against the SHA-256 published with that release, and reopens AetherVault locked.",
-                                13.0,
-                                th.muted,
-                            );
-                        }
-                    }
-                    ui.add_space(space::L);
-                    ui.horizontal(|ui| {
-                        let busy = status.busy();
-                        let can_install = matches!(status, UpdateStatus::Available(_))
-                            && release.asset.is_some()
-                            && block_reason.is_none();
-                        let labels: Vec<(&str, bool)> =
-                            if matches!(status, UpdateStatus::Swapping { .. }) {
-                                // The swap itself: no cancel offered.
-                                Vec::new()
-                            } else if busy {
-                                vec![("Cancel update", true)]
-                            } else {
-                                vec![
-                                    ("View release", true),
-                                    ("Later", true),
-                                    ("Install update", can_install),
-                                ]
-                            };
-                        let widths: Vec<f32> = labels
-                            .iter()
-                            .map(|(label, _)| {
-                                super::widgets::galley(
-                                    ui,
-                                    label,
-                                    sans(12.0, Weight::SemiBold),
-                                    th.text,
-                                )
-                                .size()
-                                .x + 2.0 * space::M
-                                    + 4.0
-                            })
-                            .collect();
-                        let total_w: f32 = widths.iter().sum::<f32>()
-                            + space::S * widths.len().saturating_sub(1) as f32;
-                        ui.add_space((ui.available_width() - total_w).max(0.0));
-                        for (i, (label, enabled)) in labels.iter().enumerate() {
-                            if i > 0 {
-                                ui.add_space(space::S);
-                            }
-                            let mut button = Button::new(label)
-                                .width(widths[i])
-                                .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
-                                .font(sans(12.0, Weight::SemiBold))
-                                .enabled(*enabled);
-                            if *label == "Install update" {
-                                button = button.primary();
-                            }
-                            if button.show(ui, th).clicked() {
-                                event = Some(match *label {
-                                    "Install update" => DialogAction::Install,
-                                    "Later" => DialogAction::Later(release.version.clone()),
-                                    "View release" => {
-                                        let _ = crate::platform::open::url(&release.html_url);
-                                        DialogAction::ViewRelease
-                                    }
-                                    _ => DialogAction::CancelDownload,
-                                });
-                            }
-                        }
-                    });
-                }
-                _ => {
-                    dialogs::title_row(ui, th, Icon::RefreshCw, "Updates", false);
-                    super::widgets::para(ui, &status.label(), 13.0, th.text);
-                    if matches!(status, UpdateStatus::Failed(_)) {
-                        ui.add_space(space::S);
-                        super::widgets::para(ui, "Support: @AskKawaBot", 13.0, th.muted);
-                    }
-                    ui.add_space(space::L);
-                    ui.horizontal(|ui| {
-                        let w = super::widgets::galley(
-                            ui,
-                            "Close",
-                            sans(12.0, Weight::SemiBold),
-                            th.text,
-                        )
-                        .size()
-                        .x + 2.0 * space::M
-                            + 4.0;
-                        ui.add_space((ui.available_width() - w).max(0.0));
-                        if Button::new("Close")
-                            .width(w)
-                            .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
-                            .font(sans(12.0, Weight::SemiBold))
-                            .show(ui, th)
-                            .clicked()
-                        {
-                            event = Some(DialogAction::Close);
-                        }
-                    });
-                }
-            }
-            event
+            dialog_body(ui, th, &status, last_release.as_ref(), block_reason)
         });
         if close && !self.status.busy() {
             self.dialog_open = false;
@@ -546,14 +587,249 @@ impl UpdateUi {
                 self.cancel.store(true, Ordering::SeqCst);
                 None
             }
+            Some(DialogAction::Retry) | Some(DialogAction::CheckNow) => {
+                self.start_check(ctx, true);
+                None
+            }
+            Some(DialogAction::ViewRelease(url)) => {
+                // The dialog stays up; a browser that will not
+                // open is said plainly, never swallowed.
+                match crate::platform::open::url(&url) {
+                    Ok(()) => None,
+                    Err(_) => Some(UpdateEvent::Notice(
+                        "Could not open the release page in your browser.".into(),
+                    )),
+                }
+            }
             Some(DialogAction::Close) => {
                 self.dialog_open = false;
                 None
             }
-            // View release leaves the dialog up.
-            Some(DialogAction::ViewRelease) | None => None,
+            None => None,
         }
     }
+}
+
+/// Phase-aware title: the dialog always says where things stand.
+fn dialog_title(status: &UpdateStatus) -> &'static str {
+    match status {
+        UpdateStatus::Available(_) => "Update available",
+        UpdateStatus::Checking | UpdateStatus::Rechecking { .. } => "Checking for updates",
+        UpdateStatus::Downloading { .. } => "Downloading update",
+        UpdateStatus::Verifying { .. } => "Verifying update",
+        UpdateStatus::Installing { .. } | UpdateStatus::Swapping { .. } => "Installing update",
+        UpdateStatus::UpToDate => "You're up to date",
+        UpdateStatus::RestartNeeded(_) => "Restart to finish",
+        UpdateStatus::Failed(_) => "Update failed",
+        UpdateStatus::Idle => "Updates",
+    }
+}
+
+fn dialog_body(
+    ui: &mut Ui,
+    th: &Theme,
+    status: &UpdateStatus,
+    last_release: Option<&Release>,
+    block_reason: Option<&str>,
+) -> Option<DialogAction> {
+    let mut event = None;
+    dialogs::title_row(ui, th, Icon::Download, dialog_title(status), false);
+    let release = status.release().or(last_release);
+    if let Some(release) = status.release() {
+        // Meta line: from → to, plus the download size.
+        let size = release
+            .asset
+            .as_ref()
+            .map(|a| format!(" · {}", update::format_mb(a.size)))
+            .unwrap_or_default();
+        super::widgets::para(
+            ui,
+            &format!(
+                "AetherVault {} → {}{size}",
+                update::CURRENT_VERSION,
+                release.version
+            ),
+            13.0,
+            th.muted,
+        );
+        ui.add_space(space::M);
+        // Notes in their own capped scroll area, so the footer
+        // below (status, progress, buttons) stays in place.
+        ScrollArea::vertical()
+            .id_salt("update-notes")
+            .max_height(240.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width() - space::XS).max(80.0));
+                notes(ui, th, &release.notes);
+            });
+    } else {
+        match status {
+            UpdateStatus::UpToDate => {
+                super::widgets::para(
+                    ui,
+                    &format!(
+                        "AetherVault {} is the latest version.",
+                        update::CURRENT_VERSION
+                    ),
+                    13.0,
+                    th.text,
+                );
+            }
+            UpdateStatus::RestartNeeded(_) => {
+                super::widgets::para(ui, &status.label(), 13.0, th.text);
+                ui.add_space(space::S);
+                super::widgets::para(ui, "Your vault was not changed.", 13.0, th.muted);
+            }
+            UpdateStatus::Failed(_) => {
+                super::widgets::para(ui, &status.label(), 13.0, th.text);
+                ui.add_space(space::S);
+                super::widgets::para(ui, "Support: @AskKawaBot", 13.0, th.muted);
+            }
+            _ => {
+                super::widgets::para(ui, &status.label(), 13.0, th.text);
+            }
+        };
+    }
+    // Sticky footer: status, progress, short trust/install
+    // lines, then the buttons. Always below the notes scroll.
+    ui.add_space(space::M);
+    if let UpdateStatus::Downloading { done, total, .. } = status {
+        progress_bar(ui, th, *done, *total);
+        ui.add_space(space::S);
+    }
+    if status.release().is_some() {
+        super::widgets::para(ui, &status.label(), 13.0, th.text);
+    }
+    let mut install_reason: Option<String> = block_reason.map(str::to_string);
+    if matches!(status, UpdateStatus::Available(_)) {
+        if let Some(release) = status.release() {
+            if install_reason.is_none() {
+                if let Ok(exe) = std::env::current_exe() {
+                    install_reason = update::install_preflight_reason(release, &exe);
+                }
+            }
+        }
+        ui.add_space(space::S);
+        if let Some(reason) = &install_reason {
+            super::widgets::para(ui, reason, 13.0, th.warning);
+        } else {
+            super::widgets::para(
+                ui,
+                "From this project's GitHub release. The download must match its published SHA-256.",
+                13.0,
+                th.muted,
+            );
+            super::widgets::para(
+                ui,
+                "Installing locks your vault and reopens it locked. Your vault file is not changed.",
+                13.0,
+                th.muted,
+            );
+        }
+        ui.add_space(space::XS);
+        super::widgets::para(
+            ui,
+            "Later hides the banner. This update stays in Settings.",
+            12.0,
+            th.muted,
+        );
+    }
+    ui.add_space(space::L);
+    let view_url = release
+        .map(|r| r.html_url.clone())
+        .unwrap_or_else(|| update::RELEASES_PAGE.to_string());
+    // (label, enabled, primary, action)
+    let buttons: Vec<(&str, bool, bool, DialogAction)> = match status {
+        UpdateStatus::Available(release) => vec![
+            (
+                "View release",
+                true,
+                false,
+                DialogAction::ViewRelease(view_url),
+            ),
+            (
+                "Later",
+                true,
+                false,
+                DialogAction::Later(release.version.clone()),
+            ),
+            (
+                "Install update",
+                install_reason.is_none(),
+                true,
+                DialogAction::Install,
+            ),
+        ],
+        UpdateStatus::Rechecking { .. }
+        | UpdateStatus::Downloading { .. }
+        | UpdateStatus::Verifying { .. }
+        | UpdateStatus::Installing { .. } => {
+            vec![("Cancel update", true, false, DialogAction::CancelDownload)]
+        }
+        // The swap itself: no cancel offered.
+        UpdateStatus::Swapping { .. } => Vec::new(),
+        UpdateStatus::Failed(_) => vec![
+            (
+                "View release",
+                true,
+                false,
+                DialogAction::ViewRelease(view_url),
+            ),
+            ("Close", true, false, DialogAction::Close),
+            ("Retry", true, true, DialogAction::Retry),
+        ],
+        UpdateStatus::RestartNeeded(_) => vec![
+            (
+                "View release",
+                true,
+                false,
+                DialogAction::ViewRelease(view_url),
+            ),
+            ("Close", true, true, DialogAction::Close),
+        ],
+        UpdateStatus::Idle => vec![
+            ("Close", true, false, DialogAction::Close),
+            ("Check now", true, true, DialogAction::CheckNow),
+        ],
+        UpdateStatus::Checking | UpdateStatus::UpToDate => {
+            vec![("Close", true, true, DialogAction::Close)]
+        }
+    };
+    if !buttons.is_empty() {
+        ui.horizontal(|ui| {
+            let widths: Vec<f32> = buttons
+                .iter()
+                .map(|(label, _, _, _)| {
+                    super::widgets::galley(ui, label, sans(12.0, Weight::SemiBold), th.text)
+                        .size()
+                        .x
+                        + 2.0 * space::M
+                        + 4.0
+                })
+                .collect();
+            let total_w: f32 =
+                widths.iter().sum::<f32>() + space::S * widths.len().saturating_sub(1) as f32;
+            ui.add_space((ui.available_width() - total_w).max(0.0));
+            for (i, (label, enabled, primary, action)) in buttons.into_iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(space::S);
+                }
+                let mut button = Button::new(label)
+                    .width(widths[i])
+                    .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+                    .font(sans(12.0, Weight::SemiBold))
+                    .enabled(enabled);
+                if primary {
+                    button = button.primary();
+                }
+                if button.show(ui, th).clicked() {
+                    event = Some(action);
+                }
+            }
+        });
+    }
+    event
 }
 
 fn progress_bar(ui: &mut Ui, th: &Theme, done: u64, total: u64) {
@@ -632,25 +908,80 @@ fn notes(ui: &mut Ui, th: &Theme, text: &str) {
 mod tests {
     use super::*;
 
+    fn release(version: &str) -> Release {
+        Release {
+            version: version.into(),
+            tag: format!("v{version}"),
+            notes: String::new(),
+            html_url: update::RELEASES_PAGE.into(),
+            asset: None,
+            draft: false,
+            prerelease: false,
+        }
+    }
+
     #[test]
-    fn relaunch_failure_unblocks_quit() {
+    fn relaunch_failure_is_restart_needed_not_up_to_date() {
         let mut ui = UpdateUi {
             status: UpdateStatus::Swapping {
-                release: Release {
-                    version: "2.2.0".into(),
-                    notes: String::new(),
-                    html_url: update::RELEASES_PAGE.into(),
-                    asset: None,
-                    draft: false,
-                    prerelease: false,
-                },
+                release: release("2.2.0"),
             },
+            installed_version: Some("2.2.0".into()),
             ..Default::default()
         };
         assert!(ui.installing() && ui.swapping());
         ui.relaunch_failed();
         assert!(!ui.installing() && !ui.swapping());
-        assert!(matches!(ui.status, UpdateStatus::Failed(_)));
+        assert!(matches!(ui.status, UpdateStatus::RestartNeeded(_)));
         assert!(ui.dialog_open);
+        // A later check finding the same version stays
+        // restart-needed, never up to date.
+        let _ = ui.checked(Ok(release("2.2.0")));
+        assert!(matches!(ui.status, UpdateStatus::RestartNeeded(_)));
+    }
+
+    #[test]
+    fn recheck_mismatch_never_installs_unseen() {
+        let mut ui = UpdateUi {
+            status: UpdateStatus::Rechecking {
+                release: release("2.2.0"),
+            },
+            rechecking: true,
+            ..Default::default()
+        };
+        // A newer release appeared: shown, not installed.
+        let event = ui.checked(Ok(release("99.0.0")));
+        assert!(matches!(event, Some(UpdateEvent::Notice(_))));
+        assert!(matches!(ui.status, UpdateStatus::Available(_)));
+        // Same release as approved: ready for the shell to lock.
+        let mut ui = UpdateUi {
+            status: UpdateStatus::Rechecking {
+                release: release("2.2.0"),
+            },
+            rechecking: true,
+            ..Default::default()
+        };
+        let event = ui.checked(Ok(release("2.2.0")));
+        assert!(matches!(event, Some(UpdateEvent::InstallReady)));
+    }
+
+    #[test]
+    fn dialog_title_follows_phase() {
+        assert_eq!(
+            dialog_title(&UpdateStatus::Available(release("2.2.0"))),
+            "Update available"
+        );
+        assert_eq!(
+            dialog_title(&UpdateStatus::Checking),
+            "Checking for updates"
+        );
+        assert_eq!(
+            dialog_title(&UpdateStatus::Failed("x".into())),
+            "Update failed"
+        );
+        assert_eq!(
+            dialog_title(&UpdateStatus::RestartNeeded("2.2.0".into())),
+            "Restart to finish"
+        );
     }
 }

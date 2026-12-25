@@ -36,8 +36,8 @@ pub fn slider(
     // One interact for the whole track: allocating with a click
     // sense too would add a second, invisible Tab stop.
     // Row height on the button scale, so a slider beside a small
-    // button shares its top and bottom edges; the knob (22) and
-    // groove (10) are centred in it.
+    // button shares its top and bottom edges; the knob and
+    // groove are centred in it.
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, BTN_H_XS), Sense::hover());
     let resp = ui
         .interact(rect, id, Sense::click_and_drag())

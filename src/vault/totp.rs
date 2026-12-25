@@ -196,6 +196,24 @@ pub fn code_with_params(
     digits: u32,
     algorithm: &str,
 ) -> Result<(String, u64, u64)> {
+    let (code, remaining, step, _) =
+        code_with_params_sampled(secret_field, period, digits, algorithm)?;
+    Ok((code, remaining, step))
+}
+
+/// `code_with_params` plus the clock sample the code was
+/// generated at, so a caller caching the code can derive its
+/// expiry from that same sample (`sampled_at + remaining`)
+/// instead of adding the remaining seconds to a different
+/// clock reading taken before or after generation — which
+/// stretches or shrinks the cached code's life across a
+/// window boundary.
+pub fn code_with_params_sampled(
+    secret_field: &str,
+    period: u32,
+    digits: u32,
+    algorithm: &str,
+) -> Result<(String, u64, u64, u64)> {
     let field = secret_field.trim();
     if field.is_empty() {
         return Err(VaultError::InvalidTotpSecret("empty secret".into()));
@@ -218,11 +236,12 @@ pub fn code_with_params(
             secret,
         )
     };
-    // One clock sample for both the code and the countdown.
+    // One clock sample for the code, the countdown, and the
+    // caller's cache expiry.
     let now = now_unix_secs();
     let code = totp.generate(now);
     let remaining = seconds_remaining_in(now, totp.step);
-    Ok((code, remaining, totp.step))
+    Ok((code, remaining, totp.step, now))
 }
 
 fn now_unix_secs() -> u64 {
@@ -748,5 +767,17 @@ mod tests {
         // A 60 s window counts down from 60, not 30.
         assert_eq!(seconds_remaining_in(0, 60), 60);
         assert_eq!(seconds_remaining_in(45, 60), 15);
+    }
+
+    #[test]
+    fn sampled_code_reports_its_generation_sample() {
+        let (code, remaining, step, sampled_at) =
+            code_with_params_sampled("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("code");
+        assert_eq!(code.len(), 6);
+        assert_eq!(step, 30);
+        // valid-until derived from the sample lands exactly on
+        // a window boundary.
+        assert_eq!((sampled_at + remaining) % step, 0);
+        assert_eq!(remaining, seconds_remaining_in(sampled_at, step));
     }
 }

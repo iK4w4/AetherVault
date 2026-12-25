@@ -7,7 +7,7 @@ use std::time::Duration;
 use eframe::egui::{Id, Pos2, Rect, Role, Sense, Ui, Vec2};
 
 use crate::logic::totp_input;
-use crate::service::{Service, TotpReading};
+use crate::service::{totp_cache_key, Service, TotpReading};
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
 use crate::ui::layout::{self, space};
@@ -19,19 +19,14 @@ use crate::ui::widgets::ring::ring;
 
 #[derive(Default)]
 pub struct TotpView {
-    /// Hash of the source (entry id, or the editor's unsaved
-    /// secret) — the secret itself is never held here.
+    /// Hash of the secret and code parameters (see
+    /// `service::totp_cache_key`) — the secret itself is never
+    /// held here, and editing an entry's secret changes the
+    /// key, so a stale code is never served from the cache.
     source: u64,
     until_unix: u64,
     reading: Option<Result<TotpReading, String>>,
     copied_until: Option<std::time::Instant>,
-}
-
-fn source_key(source: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut h);
-    h.finish()
 }
 
 /// What a screen reader announces for the live code. The code,
@@ -89,14 +84,18 @@ impl TotpView {
         *self = Self::default();
     }
 
-    fn refresh(&mut self, source: &str, compute: impl FnOnce() -> Result<TotpReading, String>) {
+    fn refresh(&mut self, key: u64, compute: impl FnOnce() -> Result<TotpReading, String>) {
         let now = now_unix();
-        let key = source_key(source);
         if self.source != key || now >= self.until_unix || self.reading.is_none() {
             let r = compute();
+            // Expiry comes from the reading's own generation
+            // sample, not from `now` sampled before computing:
+            // across a window boundary the two disagree, and
+            // now + remaining kept a dead code alive (or killed
+            // a live one early).
             self.until_unix = match &r {
-                Ok(reading) => now + reading.remaining_secs.max(1),
-                Err(_) => now + 1,
+                Ok(reading) => reading.valid_until_unix,
+                Err(_) => now_unix() + 1,
             };
             self.source = key;
             self.reading = Some(r);
@@ -110,7 +109,7 @@ impl TotpView {
         svc: &Service,
         entry_id: &str,
     ) -> Option<String> {
-        self.refresh(&format!("entry:{entry_id}"), || {
+        self.refresh(svc.totp_cache_key_for_entry(entry_id), || {
             svc.totp_for_entry(entry_id)
         });
         self.paint(ui, th, false)
@@ -126,7 +125,7 @@ impl TotpView {
     ) -> Option<String> {
         let (period, digits, algorithm) = totp_input::request_params(secret, 30, 6);
         let algorithm = algorithm.replace('-', "");
-        self.refresh(&format!("secret:{secret}"), || {
+        self.refresh(totp_cache_key(secret, period, digits, &algorithm), || {
             svc.totp_for_secret(secret, period, digits, &algorithm)
         });
         self.paint(ui, th, true)
@@ -396,5 +395,36 @@ mod tests {
             "Vault is locked.",
         );
         assert_eq!(error_message(&None), ERROR_MESSAGE);
+    }
+
+    #[test]
+    fn cache_key_follows_secret_and_until_comes_from_sample() {
+        let reading = |valid_until: u64| {
+            Ok(TotpReading {
+                code: zeroize::Zeroizing::new("123456".to_string()),
+                remaining_secs: 30,
+                step: 30,
+                steam: false,
+                valid_until_unix: valid_until,
+            })
+        };
+        let mut view = TotpView::default();
+        let key_a = totp_cache_key("JBSWY3DPEHPK3PXP", 30, 6, "SHA1");
+        let key_b = totp_cache_key("GEZDGNBVGY3TQOJQ", 30, 6, "SHA1");
+        assert_ne!(key_a, key_b);
+        assert_ne!(key_a, totp_cache_key("JBSWY3DPEHPK3PXP", 60, 6, "SHA1"));
+        let until = now_unix() + 3600;
+        view.refresh(key_a, || reading(until));
+        // Same key inside the window: cached, not recomputed.
+        view.refresh(key_a, || panic!("recomputed inside window"));
+        assert_eq!(view.until_unix, until);
+        // A changed secret is a changed key: recompute even
+        // though the old code's window has not ended.
+        let until_b = until + 30;
+        view.refresh(key_b, || reading(until_b));
+        assert_eq!(view.until_unix, until_b);
+        // Expiry is the reading's sampled valid-until, not
+        // refresh-time + remaining (which would be ~now + 30).
+        assert!(view.until_unix > now_unix() + 3000);
     }
 }

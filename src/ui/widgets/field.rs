@@ -10,8 +10,7 @@ use eframe::egui::{
 use super::super::fonts::{mono, sans, Weight};
 use super::super::icons::{self, Icon};
 use super::super::layout::{
-    space, FIELD_H, FIELD_PAD_ICON, FIELD_PAD_X, ICON_BTN, ICON_BTN_GLYPH, ICON_BTN_M, ICON_S,
-    RADIUS_CTRL, RADIUS_S,
+    space, FIELD_H, FIELD_PAD_ICON, FIELD_PAD_X, ICON_BTN_GLYPH, ICON_BTN_M, RADIUS_CTRL, RADIUS_S,
 };
 use super::super::neu::{self, Depth};
 use super::super::style::Theme;
@@ -210,7 +209,11 @@ impl<'a> Field<'a> {
         } else {
             FIELD_PAD_X
         };
-        let has_trailing = self.reveal.is_some() || (self.clear_button && !self.buf.is_empty());
+        // Reserve the trailing column whenever a trailing button
+        // can appear, not only while it is showing: the clear
+        // button popping in on the first typed character used to
+        // shrink the text column and shift the text under it.
+        let has_trailing = self.reveal.is_some() || self.clear_button;
         // Trailing button column: XS inset + ICON_BTN_M button +
         // XXS gap before the text.
         let right_pad = if has_trailing {
@@ -256,7 +259,7 @@ impl<'a> Field<'a> {
                 if self.rows > 1 { space::S as i8 } else { 0 },
             ))
             .font(font.clone())
-            .text_color(th.text)
+            .text_color(if self.enabled { th.text } else { th.disabled })
             .password(self.password && !revealed)
             .desired_width(inner.width())
             .hint_text(RichText::new(self.hint).font(font).color(th.subtle));
@@ -339,7 +342,9 @@ impl<'a> Field<'a> {
             } else {
                 b
             };
-            let color = if self.enabled && b.hovered() {
+            let color = if !self.enabled {
+                th.disabled
+            } else if b.hovered() {
                 th.text
             } else {
                 th.muted
@@ -365,9 +370,11 @@ impl<'a> Field<'a> {
                 *reveal = !*reveal;
             }
         } else if self.clear_button && !self.buf.is_empty() {
+            // Same size as the reveal button: one trailing-button
+            // size everywhere, whichever button it is.
             let r = Rect::from_center_size(
-                egui::pos2(rect.right() - space::XS - ICON_BTN / 2.0, rect.center().y),
-                Vec2::splat(ICON_BTN),
+                egui::pos2(rect.right() - space::XS - ICON_BTN_M / 2.0, rect.center().y),
+                Vec2::splat(ICON_BTN_M),
             );
             let b = ui.interact(
                 r,
@@ -383,14 +390,16 @@ impl<'a> Field<'a> {
             } else {
                 b
             };
-            let color = if self.enabled && b.hovered() {
+            let color = if !self.enabled {
+                th.disabled
+            } else if b.hovered() {
                 th.text
             } else {
                 th.muted
             };
             icons::paint(
                 ui.painter(),
-                Rect::from_center_size(r.center(), Vec2::splat(ICON_S)),
+                Rect::from_center_size(r.center(), Vec2::splat(ICON_BTN_GLYPH)),
                 Icon::X,
                 color,
                 false,

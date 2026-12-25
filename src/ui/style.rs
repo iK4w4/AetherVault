@@ -24,6 +24,12 @@ pub struct Theme {
     pub accent: Color32,
     pub accent_hover: Color32,
     pub accent_soft: Color32,
+    /// Accent text on `accent_soft` (selected rows): the plain
+    /// accent does not clear 4.5:1 on its own tint.
+    pub accent_on_soft: Color32,
+    /// Explicit disabled text/icon colour (never an opacity wash,
+    /// whose contrast depends on whatever is underneath).
+    pub disabled: Color32,
     pub on_accent: Color32,
     pub danger: Color32,
     pub on_danger: Color32,
@@ -54,6 +60,8 @@ impl Theme {
             accent: c(t.accent),
             accent_hover: c(t.accent_hover),
             accent_soft: ca(t.accent, t.accent_soft_alpha),
+            accent_on_soft: c(t.accent_on_soft),
+            disabled: c(t.text_muted),
             on_accent: c(t.on_accent),
             danger: c(t.danger),
             on_danger: c(t.on_danger),

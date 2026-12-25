@@ -8,7 +8,9 @@ use serde_json::Value;
 use super::csv::{parse_rows, unsanitize_cell, Columns};
 use super::export::decode_fields_cell;
 use super::time::{parse_imported_time, parse_imported_time_str};
-use super::{check_size, field, normalize_totp, ImportError, ImportResult, Imported};
+use super::{
+    check_size, field, is_sensitive_label, normalize_totp, ImportError, ImportResult, Imported,
+};
 use crate::logic::ids::{new_id, now_ms};
 use crate::logic::validate::has_no_visible_characters;
 use crate::model::json::{js_str, js_truthy};
@@ -24,7 +26,7 @@ fn or_default(v: Option<&Value>, fallback: &str) -> String {
     // zero-width space, BOM, ...) is not a value: it shows as
     // blank while stored as non-empty text, so it falls back
     // the same way an empty one does. The CSV `g()` reader was
-    // guarded this way in run 65; the JSON path read every
+    // guarded this way earlier; the JSON path read every
     // value through here unguarded — login username/password,
     // cardholder/brand/expiry, identity fields, item names,
     // custom fields and linked values all funnel through this
@@ -133,7 +135,7 @@ fn linked_value(item: &Value, linked_id: f64) -> Option<(String, bool)> {
         411 => ("identity", "ssn", true),
         412 => ("identity", "username", false),
         413 => ("identity", "passportNumber", true),
-        414 => ("identity", "licenseNumber", false),
+        414 => ("identity", "licenseNumber", true),
         415 => ("identity", "firstName", false),
         416 => ("identity", "lastName", false),
         _ => return None,
@@ -156,7 +158,7 @@ fn append_note_lines(notes: String, lines: &[String]) -> String {
     // A note made only of invisible paste marks (ZWNJ, zero-width
     // space, BOM, ...) is not a note: it shows as blank in the
     // detail view while stored as non-empty text; same hole generic
-    // import closed for its notes cell in run 41 and Proton/1Password
+    // import closed for its notes cell earlier and Proton/1Password
     // closed for theirs in runs 44/45. Visible notes with a mark
     // inside (e.g. ZWNJ in Persian text) still pass.
     if has_no_visible_characters(&out) {
@@ -294,13 +296,23 @@ fn import_json(data: &Value) -> Imported {
                                         false,
                                     )
                                 });
-                            return field(or_default(f.get("name"), "Linked field"), value, hidden);
+                            let label = or_default(f.get("name"), "Linked field");
+                            let hidden = hidden || is_sensitive_label(&label);
+                            return field(label, value, hidden);
                         }
-                        field(
-                            or_default(f.get("name"), "Field"),
-                            or_default(f.get("value"), ""),
-                            ftype == Some(1.0),
-                        )
+                        let label = or_default(f.get("name"), "Field");
+                        // Type 1 is Bitwarden's hidden type; types
+                        // 0 (text) and 2 (boolean) are known plain
+                        // types, hidden only when the label names
+                        // a secret. An unknown or missing type is
+                        // hidden by default — it may be a secret
+                        // shape this version does not recognise.
+                        let hidden = match ftype {
+                            Some(1.0) => true,
+                            Some(0.0) | Some(2.0) => is_sensitive_label(&label),
+                            _ => true,
+                        };
+                        field(label, or_default(f.get("value"), ""), hidden)
                     })
                     .collect()
             })
@@ -313,9 +325,24 @@ fn import_json(data: &Value) -> Imported {
         // come over), collections, and the re-prompt setting.
         let mut note_lines: Vec<String> = Vec::new();
         if let Some(list) = item.get("attachments").and_then(Value::as_array) {
+            let mut names: Vec<String> = Vec::new();
             for a in list.iter().filter(|a| a.is_object()) {
                 let fname = or_default(a.get("fileName"), &or_default(a.get("name"), "file"));
                 note_lines.push(format!("[Bitwarden attachment not imported: {fname}]"));
+                names.push(fname);
+            }
+            if !names.is_empty() {
+                // The item imports; its files cannot. A warning,
+                // not only a note line buried in the entry.
+                warnings.push(format!(
+                    "\"{}\" was imported, but {} attachment{} ({}) couldn't come with it. Attachments can't be moved into AetherVault, so save {} from Bitwarden separately if you still need {}.",
+                    name("Untitled item"),
+                    names.len(),
+                    if names.len() == 1 { "" } else { "s" },
+                    names.join(", "),
+                    if names.len() == 1 { "it" } else { "them" },
+                    if names.len() == 1 { "it" } else { "them" },
+                ));
             }
         }
         if let Some(list) = item.get("collectionIds").and_then(Value::as_array) {
@@ -332,6 +359,41 @@ fn import_json(data: &Value) -> Imported {
                 .push("[Master password re-prompt was on for this item in Bitwarden]".to_string());
         }
         let notes = append_note_lines(or_default(item.get("notes"), ""), &note_lines);
+        // Password history rides on every item type, not only
+        // logins: a card/note/identity carrying one used to lose
+        // it silently. The vault keeps the newest 15 (the same
+        // cap entry_ops enforces); truncation is a warning, not
+        // a silent take(15).
+        let history: Vec<HistoryItem> = item
+            .get("passwordHistory")
+            .and_then(Value::as_array)
+            .map(|hs| {
+                hs.iter()
+                    .filter(|h| js_truthy(h.get("password")))
+                    .map(|h| HistoryItem {
+                        password: js_str(h.get("password")),
+                        changed_at: h
+                            .get("lastUsedDate")
+                            .filter(|d| js_truthy(Some(d)))
+                            .and_then(|d| parse_imported_time_str(&js_str(Some(d))))
+                            .filter(|t| *t != 0)
+                            .unwrap_or(now),
+                        rest: Default::default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if history.len() > 15 {
+            warnings.push(format!(
+                "\"{}\" was imported with its newest 15 old passwords; {} older one{} in its Bitwarden password history couldn't be kept.",
+                name("Untitled item"),
+                history.len() - 15,
+                if history.len() - 15 == 1 { "" } else { "s" },
+            ));
+        }
+        let mut history = history;
+        history.truncate(15);
+        let entries_before = entries.len();
         let ty = type_num(item.get("type"));
         let card = item.get("card").filter(|c| js_truthy(Some(c)));
         let identity = item.get("identity").filter(|c| js_truthy(Some(c)));
@@ -441,26 +503,6 @@ fn import_json(data: &Value) -> Imported {
             let first_uri = uri_strings.first().cloned().unwrap_or_default();
             let mut fields = custom;
             fields.extend(super::extra_url_fields(uri_strings.get(1..).unwrap_or(&[])));
-            let history: Vec<HistoryItem> = item
-                .get("passwordHistory")
-                .and_then(Value::as_array)
-                .map(|hs| {
-                    hs.iter()
-                        .filter(|h| js_truthy(h.get("password")))
-                        .map(|h| HistoryItem {
-                            password: js_str(h.get("password")),
-                            changed_at: h
-                                .get("lastUsedDate")
-                                .filter(|d| js_truthy(Some(d)))
-                                .and_then(|d| parse_imported_time_str(&js_str(Some(d))))
-                                .filter(|t| *t != 0)
-                                .unwrap_or(now),
-                            rest: Default::default(),
-                        })
-                        .take(15)
-                        .collect()
-                })
-                .unwrap_or_default();
             let l = |k: &str| login.map(|l| or_default(l.get(k), "")).unwrap_or_default();
             let mut e = base(
                 Category::Login,
@@ -489,7 +531,6 @@ fn import_json(data: &Value) -> Imported {
             e.username = l("username");
             e.password = Some(l("password"));
             e.password_updated_at = Some(updated);
-            e.password_history = history;
             e.url = first_uri;
             e.totp_secret = Some(normalize_totp(&l("totp")));
             entries.push(e);
@@ -502,6 +543,11 @@ fn import_json(data: &Value) -> Imported {
                 "\"{}\" — unsupported Bitwarden item type {ty_text}.",
                 name("Untitled item")
             ));
+        }
+        if entries.len() > entries_before {
+            if let Some(e) = entries.last_mut() {
+                e.password_history = history;
+            }
         }
     }
     Ok(ImportResult {
@@ -572,6 +618,48 @@ fn import_csv(raw: &str) -> Imported {
     if !cols.has("name") && !cols.has("login_username") && !cols.has("login_password") {
         return Err("That CSV file doesn't look like a Bitwarden export. Check the format you picked above matches the file.".into());
     }
+    // Unknown, duplicate and overflow columns are preserved.
+    let consumed: std::collections::HashSet<&str> = [
+        "folder",
+        "favorite",
+        "type",
+        "name",
+        "notes",
+        "fields",
+        "reprompt",
+        "login_uri",
+        "login_username",
+        "login_password",
+        "login_totp",
+        "card_brand",
+        "card_cardholdername",
+        "card_number",
+        "card_expmonth",
+        "card_expyear",
+        "card_code",
+        "card_pin",
+        "tags",
+        "identity_title",
+        "identity_company",
+        "identity_username",
+        "identity_licensenumber",
+        "identity_address2",
+        "identity_address3",
+        "identity_country",
+        "identity_passportnumber",
+        "identity_ssn",
+        "identity_firstname",
+        "identity_middlename",
+        "identity_lastname",
+        "identity_email",
+        "identity_phone",
+        "identity_address1",
+        "identity_city",
+        "identity_state",
+        "identity_postalcode",
+    ]
+    .into_iter()
+    .collect();
     let now = now_ms();
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
@@ -581,7 +669,7 @@ fn import_csv(raw: &str) -> Imported {
         // them, so the old `g` handed them straight into the
         // entry — an invisible-only username/password/name
         // nobody can see or retype; same hole runs 40/41 closed
-        // in generic import and run 45 in 1Password. Visible
+        // in generic import and earlier in 1Password. Visible
         // values with a mark inside (e.g. ZWNJ in a Persian
         // username) pass through untouched.
         let g = |k: &str| {
@@ -619,7 +707,7 @@ fn import_csv(raw: &str) -> Imported {
         // is not a tag: `trim` misses them, so the old filters
         // kept them and the entry landed with an invisible tag
         // chip, unseeable and unremovable by name; same hole the
-        // editor closed for typed tags in run 30 and generic
+        // editor closed for typed tags earlier and generic
         // import closed for its group column this run.
         let tags_cell = g("tags");
         let parsed_tags: Vec<String> = if cols.has("tags") && !tags_cell.trim().is_empty() {
@@ -655,62 +743,17 @@ fn import_csv(raw: &str) -> Imported {
             ));
             continue;
         }
-        // Unknown, duplicate and overflow columns are preserved.
-        let consumed = [
-            "folder",
-            "favorite",
-            "type",
-            "name",
-            "notes",
-            "fields",
-            "reprompt",
-            "login_uri",
-            "login_username",
-            "login_password",
-            "login_totp",
-            "card_brand",
-            "card_cardholdername",
-            "card_number",
-            "card_expmonth",
-            "card_expyear",
-            "card_code",
-            "card_pin",
-            "tags",
-            "identity_title",
-            "identity_company",
-            "identity_username",
-            "identity_licensenumber",
-            "identity_address2",
-            "identity_address3",
-            "identity_country",
-            "identity_passportnumber",
-            "identity_ssn",
-            "identity_firstname",
-            "identity_middlename",
-            "identity_lastname",
-            "identity_email",
-            "identity_phone",
-            "identity_address1",
-            "identity_city",
-            "identity_state",
-            "identity_postalcode",
-        ];
         let mut extra_fields = Vec::new();
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (idx, (lower, orig)) in cols.headers().enumerate() {
-            let duplicate = seen.contains(&lower);
-            seen.push(lower);
-            if !duplicate && consumed.contains(&lower) {
+            let duplicate = !seen.insert(lower);
+            if !duplicate && consumed.contains(lower) {
                 continue;
             }
             let value = r.get(idx).cloned().unwrap_or_default();
             if !value.is_empty() {
-                let sensitive = [
-                    "password", "secret", "token", "key", "pin", "cvv", "card", "recovery", "totp",
-                    "otp", "ssn", "passport", "license",
-                ]
-                .iter()
-                .any(|n| lower.contains(n));
+                // Unknown/duplicate columns are hidden by
+                // default: unrecognised data is not indexed.
                 extra_fields.push(field(
                     if orig.is_empty() {
                         format!("Extra column {}", idx + 1)
@@ -718,7 +761,7 @@ fn import_csv(raw: &str) -> Imported {
                         orig.to_string()
                     },
                     value,
-                    sensitive,
+                    true,
                 ));
             }
         }
@@ -994,7 +1037,7 @@ mod tests {
         // `or_default`/`is_empty`, so a ZWNJ/BOM-only name,
         // username, password, URI, cardholder, brand, expiry or
         // identity field landed as-is — the CSV `g()` reader
-        // was guarded in run 65, the JSON path was not. Visible
+        // was guarded earlier, the JSON path was not. Visible
         // values with a mark inside still pass.
         let data = json!({"encrypted": false, "items": [
             {"type": 1, "name": "\u{200c}", "login": {"username": "\u{200c}",
@@ -1113,7 +1156,7 @@ mod tests {
         // nothing: the name falls back to "Imported Item" and the
         // credentials land empty, instead of an entry nobody can
         // see or retype — same hole runs 40/41 closed in generic
-        // import and run 45 in 1Password.
+        // import and earlier in 1Password.
         let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,\u{200c},,,,https://x.example.com,\u{200c},\u{200b},";
         let r = run(csv);
         assert_eq!(r.entries.len(), 1);
@@ -1297,5 +1340,68 @@ mod tests {
                 && has("License Number", "L9")
                 && has("Country", "IR")
         );
+    }
+
+    #[test]
+    fn json_custom_field_hidden_by_label_and_unknown_type() {
+        let data = json!({"encrypted": false, "items": [
+            {"type": 1, "name": "Site", "login": {"username": "u", "password": "p", "uris": []},
+             "fields": [
+                {"name": "Recovery code", "value": "REC-1", "type": 0},
+                {"name": "Nickname", "value": "nick", "type": 0},
+                {"name": "Mystery", "value": "mystery-value", "type": 9},
+                {"name": "No type", "value": "untyped-value"},
+                {"name": "API key", "value": "key-value", "type": 2}
+             ]}
+        ]});
+        let r = run(&data.to_string());
+        let f = &r.entries[0].custom_fields;
+        let get = |label: &str| f.iter().find(|x| x.label == label).unwrap();
+        assert!(get("Recovery code").hidden);
+        assert!(!get("Nickname").hidden);
+        assert!(get("Mystery").hidden);
+        assert!(get("No type").hidden);
+        assert!(get("API key").hidden);
+    }
+
+    #[test]
+    fn json_attachments_warn_and_history_rides_all_branches() {
+        let history: Vec<_> = (0..17)
+            .map(
+                |i| json!({"password": format!("old-{i}"), "lastUsedDate": "2024-01-01T00:00:00Z"}),
+            )
+            .collect();
+        let data = json!({"encrypted": false, "items": [
+            {"type": 3, "name": "Card", "card": {"number": "4111111111111111"},
+             "passwordHistory": history,
+             "attachments": [{"fileName": "passport.pdf"}, {"fileName": "photo.png"}]},
+            {"type": 2, "name": "Note", "notes": "hi",
+             "passwordHistory": [{"password": "note-old"}]}
+        ]});
+        let r = run(&data.to_string());
+        assert_eq!(r.entries.len(), 2);
+        assert_eq!(r.entries[0].password_history.len(), 15);
+        assert_eq!(r.entries[1].password_history.len(), 1);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("attachment") && w.contains("passport.pdf")),
+            "{:?}",
+            r.warnings
+        );
+        assert!(
+            r.warnings.iter().any(|w| w.contains("newest 15")),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn csv_unknown_extra_column_hidden_by_default() {
+        let r = run("name,login_username,login_password,Mystery\nSite,u,p,mystery-value\n");
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Mystery" && f.value == "mystery-value" && f.hidden));
     }
 }

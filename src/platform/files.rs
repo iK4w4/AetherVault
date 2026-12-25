@@ -7,6 +7,55 @@ use std::path::{Path, PathBuf};
 /// Read guard: a mis-picked huge file must not be loaded whole.
 pub const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Publish a fully written, fsynced temp over its destination.
+/// Windows: `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` so
+/// the rename itself is forced to disk, not just journaled —
+/// a plain rename after a power cut can resurrect the old file
+/// (or lose the new name) even though the temp's data was
+/// fsynced. Callers must drop every handle to the temp (and
+/// ideally the destination) BEFORE calling: MoveFileExW opens
+/// the replacement with share mode 0, so a still-open writer
+/// handle fails the sharing check. Elsewhere a plain rename
+/// plus the caller's directory fsync is the durable publish.
+pub(crate) fn rename_write_through(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        // MoveFileExW lives behind the Win32_Storage_FileSystem
+        // windows-sys feature, which this crate does not enable;
+        // declare the one kernel32 entry point directly (the
+        // tray's GetModuleHandleW precedent).
+        extern "system" {
+            fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let wide = |p: &Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<u16>>()
+        };
+        let (src_w, dst_w) = (wide(src), wide(dst));
+        // SAFETY: both names are NUL-terminated and outlive the call.
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst)
+    }
+}
+
 pub fn read_text(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path)
         .map_err(|_| "Couldn't read that file. Try picking it again.".to_string())?;
@@ -58,12 +107,79 @@ fn decode_text(bytes: Vec<u8>) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| err())
 }
 
-/// The pid embedded in a `write_atomic` temp name
-/// (`.<name>.tmp-<pid>-<counter>`), if `name` has that shape.
+/// Short, sanitised stem embedded in a marked temp name: a
+/// destination with a near-255-byte name must not push its
+/// temp name past the filesystem limit (the write would fail
+/// for a name the save dialog happily accepted).
+fn short_stem(file_name: &str) -> String {
+    let stem: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    let stem = stem.trim_start_matches('.');
+    if stem.is_empty() {
+        "file".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+/// Marked temp name for a `write_atomic` destination:
+/// `.aethervault-tmp-<pid>-<random hex>-<short stem>`. The
+/// marker is what makes a stranded temp provably OURS (the
+/// sweep must never delete a foreign file that merely looks
+/// temp-shaped), and the random suffix makes the name
+/// unguessable — the old predictable `.<name>.tmp-<pid>-<n>`
+/// could be pre-planted (create_new then refused every write
+/// to that destination) and leaked the full destination name.
+fn marked_temp_name(file_name: &str) -> String {
+    let rand = crate::crypto::random_bytes::<8>();
+    let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        ".aethervault-tmp-{}-{suffix}-{}",
+        std::process::id(),
+        short_stem(file_name)
+    )
+}
+
+/// Parse a marked temp name into (pid, short stem).
+fn marked_temp_parts(name: &str) -> Option<(u32, &str)> {
+    let rest = name.strip_prefix(".aethervault-tmp-")?;
+    let (pid, rest) = rest.split_once('-')?;
+    let (rand, stem) = rest.split_once('-')?;
+    if stem.is_empty() || rand.len() != 16 || !rand.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((pid.parse().ok()?, stem))
+}
+
+/// Bases the LEGACY temp shape (`.<name>.tmp-<pid>-<counter>`,
+/// written by older versions) may be swept for: only names
+/// this app itself defaults to. A legacy-shaped temp for any
+/// other base is treated as foreign and left alone — the old
+/// sweep deleted any old `.*.tmp-<pid>-<n>` file in Downloads /
+/// Desktop / Documents, including other programs' temps.
+fn legacy_known_base(base: &str) -> bool {
+    base.starts_with("aethervault-export-")
+        || base.starts_with("aethervault-backup-")
+        || base == "aethervault-recovery-key.txt"
+        || base == "aethervault.prefs.json"
+}
+
+/// The pid embedded in a legacy `write_atomic` temp name
+/// (`.<name>.tmp-<pid>-<counter>`), if `name` has that shape
+/// AND its base is one this app writes (see above).
 fn stale_temp_pid(name: &str) -> Option<u32> {
     let rest = name.strip_prefix('.')?;
     let (base, suffix) = rest.rsplit_once(".tmp-")?;
-    if base.is_empty() {
+    if !legacy_known_base(base) {
         return None;
     }
     let (pid, counter) = suffix.split_once('-')?;
@@ -71,6 +187,14 @@ fn stale_temp_pid(name: &str) -> Option<u32> {
         return None;
     }
     pid.parse().ok()
+}
+
+/// Is `name` one of this app's `write_atomic` temps (marked,
+/// or legacy with a known base)? Returns its pid.
+fn own_temp_pid(name: &str) -> Option<u32> {
+    marked_temp_parts(name)
+        .map(|(pid, _)| pid)
+        .or_else(|| stale_temp_pid(name))
 }
 
 /// Remove stranded `write_atomic` temps in `dir`: a crash
@@ -95,14 +219,17 @@ fn sweep_stale_temps_at(dir: &Path, only_base: Option<&str>, now: std::time::Sys
     for entry in read.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let Some(pid) = stale_temp_pid(&name) else {
+        let Some(pid) = own_temp_pid(&name) else {
             continue;
         };
         if pid == own {
             continue;
         }
         if let Some(base) = only_base {
-            if !name.starts_with(&format!(".{base}.tmp-")) {
+            let legacy_match = name.starts_with(&format!(".{base}.tmp-"));
+            let marked_match =
+                marked_temp_parts(&name).is_some_and(|(_, stem)| stem == short_stem(base));
+            if !legacy_match && !marked_match {
                 continue;
             }
         }
@@ -142,6 +269,38 @@ pub fn sweep_stale_temps_on_startup(app_dir: &Path) -> usize {
     removed
 }
 
+/// Force-remove this app's export temps in `dir`, regardless
+/// of age or owning pid — for vault erase, where a stranded
+/// CSV/recovery/backup temp beside the vault is plaintext (or
+/// a live recovery key) that must not survive the erase. Both
+/// temp shapes are covered (marked, and legacy known-base);
+/// foreign files are never touched. Returns the names that
+/// could not be removed.
+pub fn sweep_export_temps_force(dir: &Path) -> Vec<String> {
+    let mut remaining = Vec::new();
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return remaining;
+    };
+    for entry in read.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if own_temp_pid(&name).is_none() {
+            continue;
+        }
+        let path = entry.path();
+        let is_file = std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
+        if is_file {
+            let _ = std::fs::remove_file(&path);
+            if path.exists() {
+                remaining.push(name.into_owned());
+            }
+        }
+    }
+    remaining
+}
+
 /// Write `bytes` to `path` atomically: a temp file in the same
 /// directory, flushed and fsynced, then renamed over the
 /// destination, so a crash or power cut mid-write leaves either
@@ -149,9 +308,6 @@ pub fn sweep_stale_temps_on_startup(app_dir: &Path) -> usize {
 /// file is created with restrictive permissions on Unix (0600);
 /// the rename carries them to the destination.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
     })?;
@@ -170,12 +326,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut temp_path = PathBuf::new();
     let mut temp = None;
     for _ in 0..16 {
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        temp_path = dir.join(format!(
-            ".{}.tmp-{}-{n}",
-            file_name.to_string_lossy(),
-            std::process::id()
-        ));
+        temp_path = dir.join(marked_temp_name(&file_name.to_string_lossy()));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -202,16 +353,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let write_result = (|| -> std::io::Result<()> {
         temp.write_all(bytes)?;
         temp.sync_all()?;
+        // Drop the writer handle BEFORE publishing:
+        // MoveFileExW opens the replacement with share mode 0,
+        // so our own still-open handle would fail every retry.
         drop(temp);
         // Antivirus and indexers can hold the temp or destination
         // briefly on Windows; retry like the vault writer does.
-        let mut rename_result = std::fs::rename(&temp_path, path);
+        let mut rename_result = rename_write_through(&temp_path, path);
         for _ in 0..10 {
             if rename_result.is_ok() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
-            rename_result = std::fs::rename(&temp_path, path);
+            rename_result = rename_write_through(&temp_path, path);
         }
         rename_result?;
         // Make the rename itself durable (Unix; Windows rename
@@ -281,8 +435,64 @@ pub fn open(title: &str, filter: &Filter) -> Option<PathBuf> {
     dialog(title, filter, None)
 }
 
-pub fn save(title: &str, filter: &Filter, default_name: &str) -> Option<PathBuf> {
-    dialog(title, filter, Some(default_name))
+/// What a save dialog came back with. `Refused` is not a
+/// cancel: the user picked a protected file name and must be
+/// told why nothing was saved, not left thinking they
+/// misclicked.
+pub enum SaveOutcome {
+    Picked(PathBuf),
+    Cancelled,
+    Refused,
+}
+
+pub fn save_outcome(title: &str, filter: &Filter, default_name: &str) -> SaveOutcome {
+    classify_save_path(dialog(title, filter, Some(default_name)))
+}
+
+fn classify_save_path(path: Option<PathBuf>) -> SaveOutcome {
+    let Some(path) = path else {
+        return SaveOutcome::Cancelled;
+    };
+    if is_refused_save_destination(&path) {
+        // The export/backup/recovery writers would happily
+        // overwrite the live vault (or its backup, throttle
+        // sidecar, prefs, or an executable) with export text:
+        // a CSV saved over vault.dat destroys the vault.
+        crate::log::line(&format!(
+            "save dialog destination refused (protected file name): {}",
+            path.display()
+        ));
+        return SaveOutcome::Refused;
+    }
+    SaveOutcome::Picked(path)
+}
+
+/// The one user-facing sentence for a refused destination,
+/// shared by every save flow so they cannot drift apart.
+pub const SAVE_REFUSED_MESSAGE: &str = "AetherVault won't save to that file name, because it could replace your vault or the app itself. Nothing was saved; pick a different name.";
+
+/// Destinations a save dialog must never hand back: the vault
+/// and its sidecars by name (any folder — a `vault.dat` in
+/// Downloads is still a vault copy someone will later mistake
+/// for the real one, and beside the exe it IS the real one),
+/// the single-instance lock file, and any executable.
+fn is_refused_save_destination(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return true;
+    };
+    // Windows strips trailing dots/spaces and treats
+    // `name:stream` as an alternate data stream of `name`:
+    // normalise both away before judging, case-insensitively.
+    let base = name.split(':').next().unwrap_or("");
+    let base = base.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "vault.dat"
+            | "vault.dat.bak"
+            | "vault.throttle.json"
+            | "aethervault.prefs.json"
+            | ".aethervault.lock"
+    ) || base.ends_with(".exe")
 }
 
 #[cfg(windows)]
@@ -486,5 +696,96 @@ mod tests {
         std::fs::write(&plain, b"plain").unwrap();
         assert_eq!(read_text(&plain).unwrap(), "plain");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn sweep_never_deletes_foreign_temp_shapes() {
+        let dir = temp_dir("foreign");
+        // Legacy shape, unknown base: another program's temp.
+        let foreign = dir.join(".notes.tmp-999999-1");
+        std::fs::write(&foreign, b"not ours").unwrap();
+        let foreign2 = dir.join(".recovery.txt.tmp-999999-3");
+        std::fs::write(&foreign2, b"not ours either").unwrap();
+        // Marked shape is provably ours.
+        let marked = dir.join(".aethervault-tmp-999999-0123456789abcdef-export.csv");
+        std::fs::write(&marked, b"plaintext").unwrap();
+        // Legacy shape with a known app base is ours.
+        let legacy = dir.join(".aethervault-recovery-key.txt.tmp-999999-0");
+        std::fs::write(&legacy, b"recovery key").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(61);
+        assert_eq!(sweep_stale_temps_at(&dir, None, later), 2);
+        assert!(foreign.exists() && foreign2.exists());
+        assert!(!marked.exists() && !legacy.exists());
+        // Force sweep (erase) takes both our shapes at any age,
+        // still never foreign files.
+        let marked2 = dir.join(".aethervault-tmp-999999-fedcba9876543210-backup");
+        std::fs::write(&marked2, b"x").unwrap();
+        let legacy2 = dir.join(".aethervault-export-2026-01-01.csv.tmp-999999-2");
+        std::fs::write(&legacy2, b"x").unwrap();
+        assert!(sweep_export_temps_force(&dir).is_empty());
+        assert!(!marked2.exists() && !legacy2.exists());
+        assert!(foreign.exists() && foreign2.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_long_destination_name_still_writes() {
+        let dir = temp_dir("longname");
+        // A near-limit destination name: the old temp embedded
+        // the whole name and blew past the 255-byte limit.
+        let path = dir.join(format!("{}.csv", "a".repeat(240)));
+        write_atomic(&path, b"data").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "no temp leftovers: {names:?}");
+        assert!(marked_temp_name(&"b".repeat(300)).len() < 80);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_dialog_refuses_protected_destinations() {
+        for name in [
+            "vault.dat",
+            "VAULT.DAT",
+            "vault.dat.bak",
+            "vault.throttle.json",
+            "aethervault.prefs.json",
+            ".aethervault.lock",
+            "AetherVault.exe",
+            "anything.EXE",
+            "vault.dat.",
+            "vault.dat ",
+            "vault.dat:hidden",
+        ] {
+            assert!(
+                is_refused_save_destination(Path::new("/tmp").join(name).as_path()),
+                "{name} must be refused"
+            );
+        }
+        // The seam the UI reads: refused is not a cancel, so
+        // the user hears why nothing was saved.
+        assert!(matches!(
+            classify_save_path(Some(PathBuf::from("/tmp/vault.dat"))),
+            SaveOutcome::Refused
+        ));
+        assert!(matches!(classify_save_path(None), SaveOutcome::Cancelled));
+        assert!(matches!(
+            classify_save_path(Some(PathBuf::from("/tmp/backup.aevbackup"))),
+            SaveOutcome::Picked(_)
+        ));
+        for name in [
+            "aethervault-export-2026-01-01.csv",
+            "aethervault-backup-2026-01-01.aevbackup",
+            "aethervault-recovery-key.txt",
+            "my-vault.dat.txt",
+            "executable.txt",
+        ] {
+            assert!(
+                !is_refused_save_destination(Path::new("/tmp").join(name).as_path()),
+                "{name} must be allowed"
+            );
+        }
     }
 }

@@ -28,6 +28,12 @@ pub struct Prefs {
     /// Keys this version does not know, kept verbatim so saving
     /// never throws away another version's preferences.
     extra: Map<String, Value>,
+    /// The file on disk was over the size cap at load, so its
+    /// contents were NOT read. Saving would overwrite it with
+    /// defaults and destroy whatever it held (another
+    /// version's preferences, most likely): refuse to save
+    /// for the whole session instead.
+    oversize_on_disk: bool,
 }
 
 impl Default for Prefs {
@@ -40,6 +46,7 @@ impl Default for Prefs {
             update_check: true,
             update_dismissed: String::new(),
             extra: Map::new(),
+            oversize_on_disk: false,
         }
     }
 }
@@ -48,23 +55,39 @@ fn path() -> std::path::PathBuf {
     crate::vault::exe_dir().join("aethervault.prefs.json")
 }
 
+/// Cap while reading AND writing: a bloated or hostile prefs
+/// file must not hang startup, and a save that would grow
+/// past the cap must not land (the next load would refuse it
+/// and fall back to defaults).
+const MAX_PREFS_BYTES: u64 = 64 * 1024;
+
 impl Prefs {
     pub fn load() -> Self {
-        // Cap while reading: a bloated or hostile prefs file
-        // must not hang startup or be preserved forever.
-        const MAX_PREFS_BYTES: u64 = 64 * 1024;
-        let text = std::fs::File::open(path()).ok().and_then(|file| {
+        Self::load_from(&path())
+    }
+
+    fn load_from(file_path: &std::path::Path) -> Self {
+        let mut oversize = false;
+        let text = std::fs::File::open(file_path).ok().and_then(|file| {
             use std::io::Read;
             let mut bytes = Vec::new();
             file.take(MAX_PREFS_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .ok()?;
             if bytes.len() as u64 > MAX_PREFS_BYTES {
+                oversize = true;
                 return None;
             }
             String::from_utf8(bytes).ok()
         });
-        text.map(|s| Self::parse(&s)).unwrap_or_default()
+        let mut prefs = text.map(|s| Self::parse(&s)).unwrap_or_default();
+        prefs.oversize_on_disk = oversize;
+        if oversize {
+            crate::log::line(
+                "preferences file is oversize; keeping it untouched and using defaults",
+            );
+        }
+        prefs
     }
 
     /// Per-field tolerant: one bad value costs only that field,
@@ -126,11 +149,30 @@ impl Prefs {
     /// as a failed save instead of silently resetting the theme
     /// and palette to defaults on the next launch.
     pub fn save(&self) {
-        if crate::platform::files::write_atomic_verified(&path(), self.to_json().as_bytes())
-            .is_err()
-        {
+        self.save_to(&path());
+    }
+
+    fn save_to(&self, file_path: &std::path::Path) -> bool {
+        if self.oversize_on_disk {
+            // Never overwrite a file we refused to read: its
+            // contents are unknown, not worthless.
+            crate::log::line("preferences not saved: oversize file left untouched");
+            return false;
+        }
+        let json = self.to_json();
+        if json.len() as u64 > MAX_PREFS_BYTES {
+            // Preserved unknown keys pushed the file past the
+            // load cap: landing it would make the next load
+            // discard everything. Keep the last good file.
+            crate::log::line("preferences not saved: serialized form is oversize");
+            return false;
+        }
+        let saved =
+            crate::platform::files::write_atomic_verified(file_path, json.as_bytes()).is_ok();
+        if !saved {
             crate::log::line("preferences could not be saved");
         }
+        saved
     }
 
     pub fn mode(&self) -> ThemeMode {
@@ -222,5 +264,28 @@ mod tests {
         assert_eq!(back.zoom, 1.5);
         assert_eq!(back.settings_tab, 2);
         let _ = std::fs::remove_file(path());
+    }
+    #[test]
+    fn oversize_prefs_file_is_never_overwritten() {
+        let dir =
+            std::env::temp_dir().join(format!("aethervault-prefs-oversize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("aethervault.prefs.json");
+        let big = format!("{{\"future\":\"{}\"}}", "x".repeat(70 * 1024));
+        std::fs::write(&file, &big).unwrap();
+        let mut p = Prefs::load_from(&file);
+        assert!(p.oversize_on_disk);
+        p.dark = true;
+        assert!(!p.save_to(&file), "oversize file must not be overwritten");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), big);
+        // Serialized-oversize (preserved unknown keys) also
+        // refuses, keeping the last good file.
+        std::fs::write(&file, r#"{"dark":false}"#).unwrap();
+        let mut p = Prefs::parse(&format!("{{\"future\":\"{}\"}}", "y".repeat(70 * 1024)));
+        p.dark = true;
+        assert!(!p.save_to(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"dark":false}"#);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

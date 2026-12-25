@@ -238,8 +238,9 @@ pub fn show(ui: &mut Ui, th: &Theme, st: &mut GeneratorState) -> Option<Generato
                                 ui.add_space(space::S);
                                 let items: Vec<String> =
                                     st.history.iter().skip(1).cloned().collect();
+                                let item_count = items.len();
                                 for (i, item) in items.iter().enumerate() {
-                                    let (r, _) = ui.allocate_exact_size(
+                                    let (r, row_resp) = ui.allocate_exact_size(
                                         Vec2::new(ui.available_width(), BTN_H_XS + 2.0 * space::XS),
                                         Sense::hover(),
                                     );
@@ -251,7 +252,7 @@ pub fn show(ui: &mut Ui, th: &Theme, st: &mut GeneratorState) -> Option<Generato
                                         Depth::InsetSm,
                                         th.bg,
                                     );
-                                    crate::ui::widgets::text_in(
+                                    let item_elided = crate::ui::widgets::text_in(
                                         ui,
                                         Rect::from_min_max(
                                             Pos2::new(r.left() + space::M, r.top()),
@@ -264,6 +265,11 @@ pub fn show(ui: &mut Ui, th: &Theme, st: &mut GeneratorState) -> Option<Generato
                                         mono(13.0, Weight::Regular),
                                         th.text,
                                     );
+                                    if item_elided {
+                                        crate::ui::widgets::tooltip::show(
+                                            ui, th, &row_resp, item, false,
+                                        );
+                                    }
                                     // Fixed-width copy column: every
                                     // history row's button shares
                                     // height and right edge.
@@ -277,17 +283,35 @@ pub fn show(ui: &mut Ui, th: &Theme, st: &mut GeneratorState) -> Option<Generato
                                             r.center().y + BTN_H_XS / 2.0,
                                         ),
                                     );
-                                    if Button::new(if st.copied(i + 1) { "Copied" } else { "Copy" })
-                                        .size(BTN_H_XS, 0.0, RADIUS_S)
-                                        .show_at(ui, th, br, Id::unique(("gen-hist", i)))
-                                        .clicked()
-                                    {
+                                    let copy_resp = Button::new(if st.copied(i + 1) {
+                                        "Copied"
+                                    } else {
+                                        "Copy"
+                                    })
+                                    .size(BTN_H_XS, 0.0, RADIUS_S)
+                                    .show_at(
+                                        ui,
+                                        th,
+                                        br,
+                                        Id::unique(("gen-hist", i)),
+                                    );
+                                    if item_elided {
+                                        // Keyboard path to the full value:
+                                        // the tooltip also answers the
+                                        // Copy button's focus.
+                                        crate::ui::widgets::tooltip::show(
+                                            ui, th, &copy_resp, item, false,
+                                        );
+                                    }
+                                    if copy_resp.clicked() {
                                         st.copied = Some((i + 1, Instant::now()));
                                         ui.ctx().request_repaint_after(Duration::from_millis(1650));
                                         action =
                                             Some(GeneratorAction::Copy(item.clone(), "Password"));
                                     }
-                                    ui.add_space(space::XS);
+                                    if i + 1 < item_count {
+                                        ui.add_space(space::XS);
+                                    }
                                 }
                             });
                         ui.painter().set(
@@ -519,24 +543,63 @@ fn card_body(
             th.text,
         );
         ui.add_space(space::S);
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 3.0 * space::XS) / 4.0;
-            for (i, (_, label)) in SEPARATORS.iter().enumerate() {
-                if i > 0 {
-                    ui.add_space(space::XS);
+        // Four across when they fit, 2x2 when narrow (the
+        // "Underscore (_)" label elided to nothing in a quarter
+        // of a compact card). One tab stop; arrows move the
+        // choice and focus together.
+        {
+            let avail = ui.available_width();
+            let cols: usize = if avail < 560.0 { 2 } else { 4 };
+            let rows = SEPARATORS.len().div_ceil(cols);
+            let focused_sep = (0..SEPARATORS.len())
+                .find(|&i| ui.ctx().memory(|m| m.focused()) == Some(Id::unique(("gen-sep", i))));
+            if let Some(cur) = focused_sep {
+                let (dx, dy, home, end) = crate::ui::widgets::group_keys(ui);
+                if dx != 0 || dy != 0 || home || end {
+                    let next = if home {
+                        0
+                    } else if end {
+                        SEPARATORS.len() - 1
+                    } else {
+                        let col = (cur % cols) as i32 + dx;
+                        let row = (cur / cols) as i32 + dy;
+                        if (0..cols as i32).contains(&col) && (0..rows as i32).contains(&row) {
+                            (row as usize * cols + col as usize).min(SEPARATORS.len() - 1)
+                        } else {
+                            cur
+                        }
+                    };
+                    if next != cur {
+                        st.separator = next;
+                        st.dirty = true;
+                        ui.ctx()
+                            .memory_mut(|m| m.request_focus(Id::unique(("gen-sep", next))));
+                    }
                 }
+            }
+            let cell_w = (avail - (cols - 1) as f32 * space::XS) / cols as f32;
+            let grid_h = rows as f32 * BTN_H + (rows - 1) as f32 * space::XS;
+            let (grid, _) = ui.allocate_exact_size(Vec2::new(avail, grid_h), Sense::hover());
+            for (i, (_, label)) in SEPARATORS.iter().enumerate() {
+                let r = Rect::from_min_size(
+                    Pos2::new(
+                        grid.left() + (i % cols) as f32 * (cell_w + space::XS),
+                        grid.top() + (i / cols) as f32 * (BTN_H + space::XS),
+                    ),
+                    Vec2::new(cell_w, BTN_H),
+                );
                 let active = st.separator == i;
                 let b = Button::new(label)
-                    .width(w)
                     .size(BTN_H, 0.0, RADIUS_CTRL)
                     .pressed(active)
+                    .focusable(active)
                     .color(if active { th.accent } else { th.muted });
-                if b.show(ui, th).clicked() && !active {
+                if b.show_at(ui, th, r, Id::unique(("gen-sep", i))).clicked() && !active {
                     st.separator = i;
                     st.dirty = true;
                 }
             }
-        });
+        }
         ui.add_space(space::L);
         crate::ui::widgets::two_columns(ui, space::M, 480.0, |col, i| {
             if i == 0 {
@@ -572,19 +635,21 @@ fn card_body(
         let (mut u, mut l, mut d, mut sy) = (st.upper, st.lower, st.digits, st.symbols);
         let mut dirty = false;
         crate::ui::widgets::two_columns(ui, space::M, 380.0, |col, i| {
-            let mut sw = |ui: &mut Ui, v: &mut bool, label: &str| {
+            let mut sw = |ui: &mut Ui, v: &mut bool, label: &str, last: bool| {
                 let enabled = !(*v && pools == 1);
                 if switch_row(ui, th, v, label, None, enabled).clicked() && enabled {
                     dirty = true;
                 }
-                ui.add_space(space::S);
+                if !last {
+                    ui.add_space(space::S);
+                }
             };
             if i == 0 {
-                sw(col, &mut u, "Uppercase (A–Z)");
-                sw(col, &mut d, "Numbers (0–9)");
+                sw(col, &mut u, "Uppercase (A–Z)", false);
+                sw(col, &mut d, "Numbers (0–9)", true);
             } else {
-                sw(col, &mut l, "Lowercase (a–z)");
-                sw(col, &mut sy, "Symbols (!@#$%)");
+                sw(col, &mut l, "Lowercase (a–z)", false);
+                sw(col, &mut sy, "Symbols (!@#$%)", true);
             }
         });
         st.upper = u;
@@ -594,6 +659,7 @@ fn card_body(
         if dirty {
             st.dirty = true;
         }
+        ui.add_space(space::S);
         if switch_row(
             ui,
             th,

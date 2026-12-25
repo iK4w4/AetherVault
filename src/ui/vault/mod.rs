@@ -107,6 +107,26 @@ fn index_rebuild_key(generation: u64, year_month: (u32, u32)) -> (u64, u32, u32)
     (generation, year_month.0, year_month.1)
 }
 
+/// The CSV-saved toast, carrying what the format could not
+/// carry exactly. Warnings are capped so a vault full of bad
+/// expiries cannot paint a toast taller than the window; the
+/// count stays honest.
+fn export_saved_message(warnings: &[String]) -> String {
+    let mut msg =
+        "CSV saved. Anyone can read that file, so delete it as soon as you're done.".to_string();
+    for warning in warnings.iter().take(2) {
+        msg.push(' ');
+        msg.push_str(warning);
+    }
+    if warnings.len() > 2 {
+        msg.push_str(&format!(
+            " And {} more entries have details the CSV format can't carry exactly.",
+            warnings.len() - 2
+        ));
+    }
+    msg
+}
+
 /// Zero every string an entry holds — title/url/email/etc.,
 /// tags, custom-field labels+values, password history, the
 /// unknown-category raw value and both `rest` maps (unknown
@@ -198,6 +218,10 @@ pub struct Vault {
     /// The look (theme, palette, zoom) as last seen in prefs,
     /// synced into the payload whenever it is saved.
     look: Option<(bool, String, f64)>,
+    /// A backup-copy warning from the last save, shown once
+    /// the current toast clears so it never replaces (or is
+    /// replaced by) the save's own Undo/confirmation toast.
+    pending_backup_warning: Option<String>,
 }
 
 impl Vault {
@@ -238,6 +262,7 @@ impl Vault {
             show_detail_only: false,
             clear_overlays: false,
             look: None,
+            pending_backup_warning: None,
         }
     }
 
@@ -314,6 +339,7 @@ impl Vault {
             crate::autolock::hold_recovery_key(key);
         }
         self.rotated_key = None;
+        self.pending_backup_warning = None;
         crate::ui::wipe(&mut self.search);
     }
 
@@ -336,6 +362,14 @@ impl Vault {
     /// current look rides along in the payload settings, so a
     /// backup carries it too.
     fn commit(&mut self, svc: &Service, notices: &mut Notices) -> bool {
+        // The look rides along in the payload settings, so a
+        // backup carries it too; snapshot it first so a failed
+        // save rolls the payload back to what is on disk.
+        let look_before = (
+            self.payload.settings.theme,
+            self.payload.settings.palette.clone(),
+            self.payload.settings.zoom,
+        );
         if let Some((dark, palette, zoom)) = &self.look {
             self.payload.settings.theme = if *dark {
                 ThemeMode::Dark
@@ -347,8 +381,19 @@ impl Vault {
         }
         self.generation += 1;
         match svc.save(&self.payload.to_json()) {
-            Ok(()) => true,
+            Ok(()) => {
+                // The save landed but the backup copy may not
+                // have: surface that once the current toast
+                // clears (see show), never silently.
+                if let Some(warning) = svc.take_backup_warning() {
+                    self.pending_backup_warning = Some(warning);
+                }
+                true
+            }
             Err(_) => {
+                self.payload.settings.theme = look_before.0;
+                self.payload.settings.palette = look_before.1;
+                self.payload.settings.zoom = look_before.2;
                 notices.sticky("Your last change couldn't be saved to this computer. Lock your vault and unlock it again before making more changes, so nothing gets out of step.", Some(("Lock", ToastAction::Relock)));
                 false
             }
@@ -580,6 +625,11 @@ impl Vault {
     ) -> Option<VaultEvent> {
         let ctx = ui.ctx().clone();
         self.look = Some((prefs.dark, prefs.palette.clone(), prefs.zoom));
+        if notices.toast.is_none() {
+            if let Some(warning) = self.pending_backup_warning.take() {
+                notices.toast(warning);
+            }
+        }
         if std::mem::take(&mut self.clear_overlays) {
             crate::ui::menu::close(&ctx);
             crate::ui::widgets::select::close_all(&ctx);
@@ -963,17 +1013,19 @@ impl Vault {
         if new && self.section != Section::Trash {
             self.open_editor(None, None);
         }
-        let typing = ctx.memory(|m| {
-            m.focused()
-                .is_some_and(|f| f != Id::unique(list::SEARCH_ID))
-        });
+        let focused = ctx.memory(|m| m.focused());
+        let typing = focused.is_some_and(|f| f != Id::unique(list::SEARCH_ID));
+        // In the search field, Home/End are text keys (cursor to
+        // start/end of the query) and only the arrows navigate
+        // the list; with focus elsewhere Home/End jump the list.
+        let search_focused = focused == Some(Id::unique(list::SEARCH_ID));
         if self.section.lists_entries() && !typing {
             let (down, up, home, end) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::ArrowDown),
                     i.key_pressed(Key::ArrowUp),
-                    i.key_pressed(Key::Home),
-                    i.key_pressed(Key::End),
+                    !search_focused && i.key_pressed(Key::Home),
+                    !search_focused && i.key_pressed(Key::End),
                 )
             });
             if down || up || home || end {
@@ -1133,13 +1185,27 @@ impl Vault {
                 prefs.save();
             }
             S::AutoLock(m) => {
+                // Runtime first would arm a timer the disk
+                // never agreed to; a failed save rolls the
+                // payload back and the old timer keeps running.
+                let before = self.payload.settings.auto_lock_minutes;
                 self.payload.settings.auto_lock_minutes = m;
-                svc.set_auto_lock_minutes(m);
-                self.commit(svc, notices);
+                if self.commit(svc, notices) {
+                    svc.set_auto_lock_minutes(m);
+                } else {
+                    self.payload.settings.auto_lock_minutes = before;
+                }
             }
             S::ClipboardSeconds(s) => {
+                // The clipboard delay is read from the payload
+                // on every copy, so rolling the payload back
+                // is what keeps a failed save from taking
+                // effect anyway.
+                let before = self.payload.settings.clipboard_clear_seconds;
                 self.payload.settings.clipboard_clear_seconds = s;
-                self.commit(svc, notices);
+                if !self.commit(svc, notices) {
+                    self.payload.settings.clipboard_clear_seconds = before;
+                }
             }
             S::PasswordChanged => {
                 self.via_recovery = false;
@@ -1172,9 +1238,13 @@ impl Vault {
                 notices.toast(notice);
             }
             S::BackupSaved => {
+                let before = self.payload.settings.last_backup_at;
                 self.payload.settings.last_backup_at = Some(now_ms());
-                self.commit(svc, notices);
-                notices.toast("Backup saved. Keep it somewhere safe.");
+                if self.commit(svc, notices) {
+                    notices.toast("Backup saved. Keep it somewhere safe.");
+                } else {
+                    self.payload.settings.last_backup_at = before;
+                }
             }
             S::ExportCsv => self.export_csv(svc, notices),
             S::Erased => return Some(VaultEvent::Erased),
@@ -1192,15 +1262,20 @@ impl Vault {
             "aethervault-export-{}.csv",
             &crate::vault::backup::iso8601_utc(crate::vault::now_unix())[..10]
         );
-        let Some(path) = files::save(
+        let path = match files::save_outcome(
             "Export as plain CSV",
             &files::Filter {
                 name: "CSV file",
                 extensions: &["csv"],
             },
             &name,
-        ) else {
-            return;
+        ) {
+            files::SaveOutcome::Picked(path) => path,
+            files::SaveOutcome::Cancelled => return,
+            files::SaveOutcome::Refused => {
+                notices.toast(files::SAVE_REFUSED_MESSAGE);
+                return;
+            }
         };
         // The native dialog blocked the UI while the auto-lock
         // watchdog kept running: if the vault locked meanwhile,
@@ -1211,13 +1286,12 @@ impl Vault {
             );
             return;
         }
+        let warnings = crate::import::export::export_warnings(&self.payload.entries);
         let csv = Zeroizing::new(crate::import::export::bitwarden_csv(&self.payload.entries));
         match files::write_atomic_verified(&path, csv.as_bytes()) {
             Ok(()) => {
                 crate::log::line("plaintext CSV export written");
-                notices.toast(
-                    "CSV saved. Anyone can read that file, so delete it as soon as you're done.",
-                );
+                notices.toast(export_saved_message(&warnings));
             }
             Err(_) => notices.toast(
                 "Couldn't save the CSV file. Check the folder isn't read-only, then try again.",
@@ -1376,66 +1450,80 @@ impl Vault {
             let mut done = false;
             let mut save = false;
             let mut copy = false;
-            dialogs::modal(ctx, th, Id::unique("rotated-key"), 520.0, |ui| {
-                dialogs::title_row(
-                    ui,
-                    th,
-                    Icon::KeyRound,
-                    "New Recovery Key — save it now",
-                    false,
-                );
-                crate::ui::widgets::para(ui, "Your old recovery key no longer works. This is the only copy of the new one, and this stays on screen until you confirm you've saved it.", 12.0, th.muted);
-                ui.add_space(space::S);
-                let g = crate::ui::widgets::wrap_galley_anywhere(
-                    ui,
-                    key,
-                    mono(14.0, Weight::SemiBold),
-                    th.text,
-                    (ui.available_width() - 2.0 * layout::CARD_PAD).max(80.0),
-                );
-                let (r, _) = ui.allocate_exact_size(
-                    Vec2::new(
-                        ui.available_width(),
-                        (g.size().y + 2.0 * space::M).max(layout::LIST_ROW_H + space::XXS),
+            dialogs::modal_parts(
+                ctx,
+                th,
+                Id::unique("rotated-key"),
+                520.0,
+                dialogs::DIALOG_FOOTER_H,
+                |ui, part| match part {
+                    dialogs::DialogPart::Header => dialogs::title_row(
+                        ui,
+                        th,
+                        Icon::KeyRound,
+                        "New Recovery Key — save it now",
+                        false,
                     ),
-                    Sense::hover(),
-                );
-                neu::surface(
-                    ui.painter(),
-                    th,
-                    r,
-                    layout::RADIUS_CARD,
-                    Depth::Inset,
-                    th.bg,
-                );
-                ui.painter().galley(r.center() - g.size() / 2.0, g, th.text);
-                ui.add_space(space::S);
-                crate::ui::widgets::para(ui, "The copied key stays in your Windows clipboard history (Win+V) until you copy something else, so it can't disappear before you've saved it.", 11.0, th.muted);
-                ui.add_space(space::M);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        done = Button::new("I've saved it")
-                            .primary()
-                            .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
-                            .show(ui, th)
-                            .clicked();
+                    dialogs::DialogPart::Body => {
+                        crate::ui::widgets::para(ui, "Your old recovery key no longer works. This is the only copy of the new one, and this stays on screen until you confirm you've saved it.", 12.0, th.muted);
                         ui.add_space(space::S);
-                        let is_copied =
-                            copied.is_some_and(|t| t.elapsed() < Duration::from_millis(1800));
-                        copy = Button::new(if is_copied { "Copied" } else { "Copy" })
-                            .icon(Icon::Copy)
-                            .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
-                            .show(ui, th)
-                            .clicked();
+                        let g = crate::ui::widgets::wrap_galley_anywhere(
+                            ui,
+                            key,
+                            mono(14.0, Weight::SemiBold),
+                            th.text,
+                            (ui.available_width() - 2.0 * layout::CARD_PAD).max(80.0),
+                        );
+                        let (r, _) = ui.allocate_exact_size(
+                            Vec2::new(
+                                ui.available_width(),
+                                (g.size().y + 2.0 * space::M).max(layout::LIST_ROW_H + space::XXS),
+                            ),
+                            Sense::hover(),
+                        );
+                        neu::surface(
+                            ui.painter(),
+                            th,
+                            r,
+                            layout::RADIUS_CARD,
+                            Depth::Inset,
+                            th.bg,
+                        );
+                        ui.painter().galley(r.center() - g.size() / 2.0, g, th.text);
                         ui.add_space(space::S);
-                        save = Button::new("Save .txt")
-                            .icon(Icon::Download)
-                            .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
-                            .show(ui, th)
-                            .clicked();
-                    });
-                });
-            });
+                        crate::ui::widgets::para(ui, "The copied key stays in your Windows clipboard history (Win+V) until you copy something else, so it can't disappear before you've saved it.", 11.0, th.muted);
+                    }
+                    dialogs::DialogPart::Footer => {
+                        ui.add_space(space::L);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    done = Button::new("I've saved it")
+                                        .primary()
+                                        .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+                                        .show(ui, th)
+                                        .clicked();
+                                    ui.add_space(space::S);
+                                    let is_copied = copied
+                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(1800));
+                                    copy = Button::new(if is_copied { "Copied" } else { "Copy" })
+                                        .icon(Icon::Copy)
+                                        .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+                                        .show(ui, th)
+                                        .clicked();
+                                    ui.add_space(space::S);
+                                    save = Button::new("Save .txt")
+                                        .icon(Icon::Download)
+                                        .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+                                        .show(ui, th)
+                                        .clicked();
+                                },
+                            );
+                        });
+                    }
+                },
+            );
             if copy {
                 match svc.copy_persistent(key) {
                     Ok(()) => {
@@ -1463,6 +1551,21 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::model::{CustomField, HistoryItem};
+
+    #[test]
+    fn export_saved_message_carries_warnings_and_caps_them() {
+        assert!(export_saved_message(&[]).starts_with("CSV saved."));
+        let one = export_saved_message(&["one warning".to_string()]);
+        assert!(one.contains("one warning"), "{one}");
+        let many: Vec<String> = (0..5).map(|i| format!("warning {i}")).collect();
+        let msg = export_saved_message(&many);
+        assert!(
+            msg.contains("warning 0") && msg.contains("warning 1"),
+            "{msg}"
+        );
+        assert!(!msg.contains("warning 2"), "{msg}");
+        assert!(msg.contains("3 more entries"), "{msg}");
+    }
 
     #[test]
     fn index_rebuild_key_changes_with_the_month() {

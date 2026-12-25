@@ -115,6 +115,19 @@ fn ensure_accent_contrast(fill: Rgb, bgs: &[Rgb]) -> Rgb {
     out
 }
 
+/// Accent as text on its own soft tint (selected nav/select rows):
+/// the plain accent only clears 4.5:1 on `bg`, and the tint moves
+/// the background toward the accent, so selected labels sat below
+/// the floor. This token is pushed until it clears 4.5:1 on the
+/// tint over both surfaces.
+fn accent_on_soft(accent: Rgb, alpha: f32, bgs: &[Rgb]) -> Rgb {
+    let soft: Vec<Rgb> = bgs
+        .iter()
+        .map(|bg| bg.mix(accent, f64::from(alpha)))
+        .collect();
+    ensure_contrast(accent, &soft, 4.5)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot6 {
     Accent2,
@@ -280,6 +293,8 @@ pub struct Tokens {
     pub text_subtle: Rgb,
     pub accent: Rgb,
     pub accent_hover: Rgb,
+    /// Accent text on the accent-soft tint (selected rows).
+    pub accent_on_soft: Rgb,
     /// Accent at this alpha is the "soft" tint.
     pub accent_soft_alpha: f32,
     pub on_accent: Rgb,
@@ -314,6 +329,11 @@ pub fn classic(dark: bool) -> Tokens {
             // Was #6c87ff (4.36:1 on surface_alt).
             accent: Rgb::hex(0x728cff),
             accent_hover: Rgb::hex(0x7f97ff),
+            accent_on_soft: accent_on_soft(
+                Rgb::hex(0x728cff),
+                0.16,
+                &[Rgb::hex(0x222630), Rgb::hex(0x272c37)],
+            ),
             accent_soft_alpha: 0.16,
             // Dark ink, not white: white on this accent is 3.0:1,
             // and darkening the accent enough for white would drop
@@ -350,6 +370,11 @@ pub fn classic(dark: bool) -> Tokens {
             // Was #4b67e6 (3.94:1 on bg as text).
             accent: Rgb::hex(0x445ed1),
             accent_hover: Rgb::hex(0x3e59d6),
+            accent_on_soft: accent_on_soft(
+                Rgb::hex(0x445ed1),
+                0.14,
+                &[Rgb::hex(0xe5e9f0), Rgb::hex(0xedf0f5)],
+            ),
             accent_soft_alpha: 0.14,
             on_accent: Rgb::WHITE,
             // Were #d43d48 / #c47614 / #168652 (3.78 / 2.90 /
@@ -412,6 +437,7 @@ pub fn derive(id: &str, dark: bool) -> Option<Tokens> {
             text_subtle: ensure_contrast(s5.mix(s4, 0.55), &bgs, 4.5),
             accent,
             accent_hover: accent.mix(Rgb::WHITE, 0.14),
+            accent_on_soft: accent_on_soft(accent, 0.16, &bgs),
             accent_soft_alpha: 0.16,
             on_accent: best_on(accent),
             danger: danger_text,
@@ -442,6 +468,7 @@ pub fn derive(id: &str, dark: bool) -> Option<Tokens> {
             text_subtle: ensure_contrast(s1.mix(bg, 0.45), &bgs, 4.5),
             accent,
             accent_hover: accent.mix(Rgb::BLACK, 0.1),
+            accent_on_soft: accent_on_soft(accent, 0.13, &bgs),
             accent_soft_alpha: 0.13,
             on_accent: best_on(accent),
             danger: danger_text,
@@ -544,6 +571,12 @@ mod tests {
                 ("on-accent hover", v.on_accent, v.accent_hover),
                 ("on-danger", v.on_danger, v.danger),
                 ("text on accent-soft", v.text, soft),
+                ("accent on accent-soft", v.accent_on_soft, soft),
+                (
+                    "accent on accent-soft (alt)",
+                    v.accent_on_soft,
+                    v.surface_alt.mix(v.accent, f64::from(v.accent_soft_alpha)),
+                ),
             ];
             for (label, fg) in [
                 ("text", v.text),

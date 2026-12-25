@@ -72,7 +72,7 @@ fn subtitle(e: &VaultEntry) -> String {
                 .iter()
                 .find(|s| !has_no_visible_characters(s))
                 .map_or_else(|| "Login".to_string(), |s| s.to_string());
-            // Same "(invalid 2FA)" flag the audit, search (run 127)
+            // Same "(invalid 2FA)" flag the audit, search
             // and detail view show: an entry whose 2FA setup key
             // does not parse never produces a code, but the list row
             // gave no hint — the user had to open it to find out.
@@ -84,7 +84,7 @@ fn subtitle(e: &VaultEntry) -> String {
                     .is_some_and(|d| crate::logic::audit::domain_supports_totp(&d))
             {
                 // Same "(2FA available)" hint the detail view shows
-                // (run 131) and search indexes (run 133): the site
+                // and search indexes: the site
                 // offers 2FA but no setup key is saved, so the user
                 // can tell at a glance which logins still need 2FA
                 // turned on. A saved key (valid or not) never shows
@@ -95,8 +95,8 @@ fn subtitle(e: &VaultEntry) -> String {
             }
         }
         Category::Card => {
-            // Brand first when known: the detail view (run 94)
-            // and search (run 81) both name it, but the list row
+            // Brand first when known: the detail view
+            // and search both name it, but the list row
             // showed only "•••• 1111", so two cards ending in
             // the same digits from different networks looked
             // identical until opened. Unknown brand ("Card") adds
@@ -115,10 +115,10 @@ fn subtitle(e: &VaultEntry) -> String {
                     }
                 }
             };
-            // Same "(expired)" flag the detail view shows (run 98):
+            // Same "(expired)" flag the detail view shows:
             // without it an expired card looks fine in the list
             // until the user opens it. Same for "(expiring soon)"
-            // (run 106): the detail view, editor and search flag
+            //: the detail view, editor and search flag
             // it, the list row did not.
             let (y, m) = crate::logic::card::current_year_month();
             let expired = e
@@ -129,14 +129,14 @@ fn subtitle(e: &VaultEntry) -> String {
                 .card_expiry
                 .as_deref()
                 .is_some_and(|x| crate::logic::card::expiry_is_expiring_soon(x, y, m));
-            // Same for an invalid-format expiry (run 113): the audit
+            // Same for an invalid-format expiry: the audit
             // and search flag it, the list row did not. Empty expiry
             // is not flagged — no expiry set is not an invalid one.
             let invalid_expiry = e
                 .card_expiry
                 .as_deref()
                 .is_some_and(|x| !x.is_empty() && !crate::logic::card::expiry_has_valid_format(x));
-            // Same for a number that fails its Luhn checksum (run 121):
+            // Same for a number that fails its Luhn checksum:
             // the audit, search and detail view flag it, the list row
             // did not. Shorter numbers are partial/legacy, not a failed
             // checksum — same 13-digit floor as the detail view.
@@ -414,91 +414,98 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
 
     if !view.tags.is_empty() && view.section != Section::Trash {
         ui.add_space(space::S);
-        ScrollArea::horizontal()
-            .id_salt("tag-chips")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let chip = |ui: &mut Ui, label: &str, active: bool, icon: bool| {
-                        let g = crate::ui::widgets::galley(
-                            ui,
-                            label,
-                            sans(12.0, Weight::Medium),
-                            th.text,
-                        );
-                        let width = g.size().x
-                            + 2.0 * space::S
-                            + if icon {
-                                layout::ICON_S + space::XS
-                            } else {
-                                0.0
-                            };
-                        let (r, resp) = ui.allocate_exact_size(
-                            Vec2::new(width, layout::BTN_H_XS),
-                            Sense::click(),
-                        );
-                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        if active {
-                            neu::surface(
-                                ui.painter(),
-                                th,
-                                r,
-                                layout::RADIUS_S,
-                                Depth::InsetSm,
-                                th.bg,
-                            );
-                        }
-                        let c = if active {
-                            th.accent
-                        } else if resp.hovered() {
-                            th.text
-                        } else {
-                            th.muted
-                        };
-                        let mut x = r.left() + space::S;
-                        if icon {
-                            icons::paint(
-                                ui.painter(),
-                                Rect::from_center_size(
-                                    Pos2::new(x + layout::ICON_S / 2.0, r.center().y),
-                                    Vec2::splat(layout::ICON_S),
-                                ),
-                                Icon::Tag,
-                                c,
-                                false,
-                                th.bg,
-                            );
-                            x += layout::ICON_S + space::XS;
-                        }
-                        let g =
-                            crate::ui::widgets::galley(ui, label, sans(12.0, Weight::Medium), c);
-                        ui.painter()
-                            .galley(Pos2::new(x, r.center().y - g.size().y / 2.0), g, c);
-                        if resp.has_focus() {
-                            crate::ui::widgets::focus_ring(ui, th, r, layout::RADIUS_S);
-                        }
-                        crate::ui::widgets::name_toggle(
-                            &resp,
-                            egui::Role::RadioButton,
-                            true,
-                            active,
-                            label,
-                        );
-                        ui.add_space(space::XS);
-                        resp.clicked()
+        // Chips wrap onto as many rows as they need (the old
+        // hidden-scrollbar horizontal scroll hid every tag past
+        // the pane edge), each with a real surface so it reads
+        // as a control, capped in width with an ellipsis and a
+        // tooltip for a long tag name.
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(space::XS, space::XS);
+            ui.horizontal_wrapped(|ui| {
+                let chip = |ui: &mut Ui, label: &str, active: bool, icon: bool| {
+                    let g =
+                        crate::ui::widgets::galley(ui, label, sans(12.0, Weight::Medium), th.text);
+                    let icon_w = if icon {
+                        layout::ICON_S + space::XS
+                    } else {
+                        0.0
                     };
-                    if chip(ui, "All Tags", view.tag.is_none(), false) {
-                        action = Some(ListAction::Tag(None));
+                    let width = (g.size().x + 2.0 * space::S + icon_w)
+                        .min(ui.available_width().max(64.0))
+                        .min(240.0);
+                    let (r, resp) =
+                        ui.allocate_exact_size(Vec2::new(width, layout::BTN_H_XS), Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    neu::surface(
+                        ui.painter(),
+                        th,
+                        r,
+                        layout::RADIUS_S,
+                        if active {
+                            Depth::InsetSm
+                        } else {
+                            Depth::RaisedXs
+                        },
+                        th.bg,
+                    );
+                    let c = if active {
+                        th.accent
+                    } else if resp.hovered() {
+                        th.text
+                    } else {
+                        th.muted
+                    };
+                    let mut x = r.left() + space::S;
+                    if icon {
+                        icons::paint(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(x + layout::ICON_S / 2.0, r.center().y),
+                                Vec2::splat(layout::ICON_S),
+                            ),
+                            Icon::Tag,
+                            c,
+                            false,
+                            th.bg,
+                        );
+                        x += icon_w;
                     }
-                    for t in view.tags {
-                        let active = view.tag == Some(t.as_str());
-                        if chip(ui, t, active, true) {
-                            action =
-                                Some(ListAction::Tag(if active { None } else { Some(t.clone()) }));
-                        }
+                    let elided = crate::ui::widgets::text_in(
+                        ui,
+                        Rect::from_min_max(
+                            Pos2::new(x, r.top()),
+                            Pos2::new(r.right() - space::S, r.bottom()),
+                        ),
+                        label,
+                        sans(12.0, Weight::Medium),
+                        c,
+                    );
+                    if elided {
+                        crate::ui::widgets::tooltip::show(ui, th, &resp, label, false);
                     }
-                });
+                    if resp.has_focus() {
+                        crate::ui::widgets::focus_ring(ui, th, r, layout::RADIUS_S);
+                    }
+                    crate::ui::widgets::name_toggle(
+                        &resp,
+                        egui::Role::RadioButton,
+                        true,
+                        active,
+                        label,
+                    );
+                    resp.clicked()
+                };
+                if chip(ui, "All Tags", view.tag.is_none(), false) {
+                    action = Some(ListAction::Tag(None));
+                }
+                for t in view.tags {
+                    let active = view.tag == Some(t.as_str());
+                    if chip(ui, t, active, true) {
+                        action = Some(ListAction::Tag(if active { None } else { Some(t.clone()) }));
+                    }
+                }
             });
+        });
     }
 
     if view.duplicates > 0
@@ -533,19 +540,23 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
         let n = view.duplicates;
         let m = crate::ui::widgets::galley(ui, "Merge", sans(12.0, Weight::SemiBold), th.accent);
         let merge_x = r.right() - layout::FIELD_PAD_X - m.size().x;
-        crate::ui::widgets::text_in(
+        let banner = format!(
+            "{n} duplicate {} detected",
+            if n == 1 { "site" } else { "sites" }
+        );
+        let banner_elided = crate::ui::widgets::text_in(
             ui,
             Rect::from_min_max(
                 Pos2::new(r.left() + layout::FIELD_PAD_X + layout::ICON_COL, r.top()),
                 Pos2::new(merge_x - space::S, r.bottom()),
             ),
-            &format!(
-                "{n} duplicate {} detected",
-                if n == 1 { "site" } else { "sites" }
-            ),
+            &banner,
             sans(12.0, Weight::Regular),
             th.text,
         );
+        if banner_elided {
+            crate::ui::widgets::tooltip::show(ui, th, &resp, &banner, false);
+        }
         ui.painter().galley(
             Pos2::new(merge_x, r.center().y - m.size().y / 2.0),
             m,
@@ -699,7 +710,7 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                 );
             }
             let text_right = badge_col_left - space::XS;
-            crate::ui::widgets::text_in(
+            let title_elided = crate::ui::widgets::text_in(
                 ui,
                 Rect::from_min_max(
                     Pos2::new(text_left, text_top),
@@ -709,16 +720,20 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                 sans(14.0, Weight::SemiBold),
                 if selected { th.accent } else { th.text },
             );
-            crate::ui::widgets::text_in(
+            let sub = subtitle(e);
+            let sub_elided = crate::ui::widgets::text_in(
                 ui,
                 Rect::from_min_max(
                     Pos2::new(text_left, text_top + title_h),
                     Pos2::new(text_right, text_top + title_h + sub_h),
                 ),
-                &subtitle(e),
+                &sub,
                 sans(12.0, Weight::Regular),
                 th.muted,
             );
+            if title_elided || sub_elided {
+                crate::ui::widgets::tooltip::show(ui, th, &resp, &row_accessible_name(e), false);
+            }
             if resp.has_focus() {
                 crate::ui::widgets::focus_ring(ui, th, r, layout::RADIUS_CTRL);
             }
@@ -797,7 +812,7 @@ mod tests {
 
     #[test]
     fn card_subtitle_names_the_brand_before_the_last_four() {
-        // The detail view (run 94) and search (run 81) both name
+        // The detail view and search both name
         // the brand, but the list row showed only "•••• 1111",
         // so two cards ending in the same digits from different
         // networks looked identical until opened.
@@ -855,7 +870,7 @@ mod tests {
     fn card_subtitle_flags_a_card_with_an_invalid_number() {
         // "4111 1111 1111 1112" fails Luhn; the valid number and a
         // short number carry no flag — same 13-digit floor as the
-        // detail view (run 123) and the audit (run 121).
+        // detail view and the audit.
         let mut bad = VaultEntry::new(Category::Card, 0);
         bad.card_number = "4111 1111 1111 1112".to_string();
         assert_eq!(subtitle(&bad), "Visa •••• 1112 (invalid number)");
@@ -869,7 +884,7 @@ mod tests {
     fn login_subtitle_flags_an_invalid_totp_secret() {
         // "JBSW!" does not parse as a base32 secret; the valid secret
         // and no secret carry no flag — same validity check as the
-        // audit and search (run 127).
+        // audit and search.
         let mut bad = VaultEntry::new(Category::Login, 0);
         bad.username = "alice".to_string();
         bad.totp_secret = Some("JBSW!".to_string());
@@ -883,8 +898,8 @@ mod tests {
     #[test]
     fn login_subtitle_flags_a_site_offering_2fa_without_a_saved_key() {
         // github.com is in the 2FA Directory; example.com is not.
-        // Same check as the detail view's hint (run 131) and the
-        // search index (run 133).
+        // Same check as the detail view's hint and the
+        // search index.
         let mut e = VaultEntry::new(Category::Login, 0);
         e.username = "alice".to_string();
         e.url = "https://github.com".to_string();

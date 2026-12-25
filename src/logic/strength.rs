@@ -6,8 +6,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use zeroize::Zeroize;
-
 use super::validate::has_no_visible_characters;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +21,24 @@ const LABELS: [&str; 5] = ["Very weak", "Weak", "Fair", "Strong", "Excellent"];
 /// Minimum zxcvbn score for a password that protects a whole vault
 /// or backup (2 = "Fair").
 pub const MASTER_PASSWORD_MIN_SCORE: u8 = 2;
+
+/// zxcvbn input caps. The audit rates every stored password and
+/// the meter rates on each keystroke; an imported or pasted
+/// password can be megabytes, and zxcvbn's matchers are
+/// superlinear — one giant entry must not hang the audit or
+/// the UI. 256 characters is far past the point where length
+/// stops changing the verdict for any password a person
+/// types; user inputs (title/username) cap at 64.
+const MAX_RATED_CHARS: usize = 256;
+const MAX_INPUT_CHARS: usize = 64;
+const MAX_USER_INPUTS: usize = 16;
+
+fn capped(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte, _)) => &s[..byte],
+        None => s,
+    }
+}
 
 pub fn evaluate(password: &str, user_inputs: &[&str]) -> Strength {
     // A password of only spaces/invisible paste marks has
@@ -43,8 +59,10 @@ pub fn evaluate(password: &str, user_inputs: &[&str]) -> Strength {
         .iter()
         .copied()
         .filter(|s| !s.is_empty())
+        .take(MAX_USER_INPUTS)
+        .map(|s| capped(s, MAX_INPUT_CHARS))
         .collect();
-    let result = zxcvbn::zxcvbn(password, &inputs);
+    let result = zxcvbn::zxcvbn(capped(password, MAX_RATED_CHARS), &inputs);
     let score = u8::from(result.score()).min(4);
     let mut parts: Vec<String> = Vec::new();
     if let Some(fb) = result.feedback() {
@@ -95,21 +113,11 @@ pub fn master_password_problem(password: &str, label: &str) -> Option<String> {
     }
 }
 
-/// Session cache for the audit and the meters: keyed by password
-/// and user inputs, bounded, and wiped on lock (the keys ARE
-/// passwords).
+/// Session cache for the audit and the meters: keyed by a hash
+/// of the password and user inputs (the keys are not the
+/// passwords themselves), bounded, and wiped on lock.
 pub struct StrengthCache {
-    map: Mutex<HashMap<Key, Strength>>,
-}
-
-/// A cache key that wipes itself when dropped (the keys ARE passwords).
-#[derive(PartialEq, Eq, Hash)]
-struct Key(String);
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
+    map: Mutex<HashMap<[u8; 32], Strength>>,
 }
 
 impl Default for StrengthCache {
@@ -120,30 +128,40 @@ impl Default for StrengthCache {
     }
 }
 
-/// Length-prefixed cache key: a plain separator join collides
+/// Length-prefixed hash key: a plain separator join collides
 /// ("a\nb" + ["c"] vs "a" + ["b\nc"]), serving one password's
-/// strength for another.
-fn cache_key(password: &str, user_inputs: &[&str]) -> Key {
-    use std::fmt::Write as _;
-    let mut key = String::with_capacity(password.len() + 32);
-    let _ = write!(key, "{}:", password.len());
-    key.push_str(password);
+/// strength for another, and storing the joined string kept a
+/// plaintext copy of every rated password in the cache.
+fn cache_key(password: &str, user_inputs: &[&str]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update((password.len() as u64).to_le_bytes());
+    h.update(password.as_bytes());
     for u in user_inputs {
-        let _ = write!(key, "|{}:", u.len());
-        key.push_str(u);
+        h.update((u.len() as u64).to_le_bytes());
+        h.update(u.as_bytes());
     }
-    Key(key)
+    h.finalize().into()
 }
 
 impl StrengthCache {
     pub fn get(&self, password: &str, user_inputs: &[&str]) -> Strength {
         let key = cache_key(password, user_inputs);
-        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = map.get(&key) {
-            return hit.clone();
+        {
+            let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = map.get(&key) {
+                return hit.clone();
+            }
         }
+        // zxcvbn runs OUTSIDE the lock: it is the slow part, and
+        // holding the mutex through it serialised every meter
+        // and audit thread behind one rating (and blocked
+        // clear() on lock). Two threads rating the same
+        // password at once both compute; the second insert
+        // simply overwrites the first with the same result.
         let result = evaluate(password, user_inputs);
-        if map.len() >= 500 {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 500 && !map.contains_key(&key) {
             map.clear();
         }
         map.insert(key, result.clone());
@@ -245,5 +263,37 @@ mod tests {
         let candidate = "Tr7!mango#Quiz9\u{200c}";
         assert!(evaluate(candidate, &[]).score >= 2);
         assert_eq!(master_password_problem(candidate, "Master password"), None);
+    }
+
+    #[test]
+    fn zxcvbn_input_is_capped() {
+        assert_eq!(capped("abcdef", 3), "abc");
+        assert_eq!(capped("abc", 3), "abc");
+        // Multi-byte boundary: cap counts chars, never splits one.
+        assert_eq!(capped("éééé", 2), "éé");
+        // A giant password rates as its capped prefix instead
+        // of feeding megabytes to zxcvbn's matchers.
+        let giant = format!("{}!", "a".repeat(100_000));
+        let prefix = "a".repeat(MAX_RATED_CHARS);
+        assert_eq!(evaluate(&giant, &[]), evaluate(&prefix, &[]));
+        // Giant user inputs cap too.
+        let big_input = "x".repeat(100_000);
+        assert_eq!(
+            evaluate("Tr7!mango#Quiz9", &[&big_input]),
+            evaluate("Tr7!mango#Quiz9", &[&"x".repeat(MAX_INPUT_CHARS)])
+        );
+    }
+
+    #[test]
+    fn cache_serves_hits_and_clears() {
+        let cache = StrengthCache::default();
+        let first = cache.get("Tr7!mango#Quiz9", &["alice"]);
+        assert_eq!(cache.get("Tr7!mango#Quiz9", &["alice"]), first);
+        assert_ne!(
+            cache_key("Tr7!mango#Quiz9", &["alice"]),
+            cache_key("Tr7!mango#Quiz9", &["bob"])
+        );
+        cache.clear();
+        assert_eq!(cache.get("Tr7!mango#Quiz9", &["alice"]), first);
     }
 }

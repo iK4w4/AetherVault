@@ -30,8 +30,6 @@ const NAV_LABEL_X: f32 = 54.0;
 const NAV_DIVIDER_X: f32 = 56.0;
 const NAV_BADGE_PAD: f32 = 20.0;
 const NAV_HEADING_X: f32 = 12.0;
-/// Brand title column: logo + gap.
-const TITLE_X: f32 = layout::BTN_H_S + space::XS;
 /// Telegram + GitHub pair in the credit row.
 const ICON_PAIR_W: f32 = layout::ICON_BTN + space::XS + layout::ICON_BTN;
 
@@ -74,9 +72,11 @@ impl FootMetrics {
                 layout::TEXT_ROW_H,
             )
         } else if pane_h >= 520.0 {
-            (32.0, space::XXS + 2.0, 24.0, 20.0)
+            // Credit/support rows never drop below the 24 pt
+            // minimum target, however short the window.
+            (32.0, space::XXS + 2.0, 28.0, 24.0)
         } else {
-            (30.0, space::XXS, 22.0, 18.0)
+            (30.0, space::XXS, 28.0, 24.0)
         };
         let height = 1.0
             + gap
@@ -378,7 +378,7 @@ fn nav_row_contents(
     pressed: bool,
     rect: Rect,
     row: &NavRow,
-) {
+) -> bool {
     let chip_center = if compact {
         rect.center()
     } else {
@@ -393,7 +393,7 @@ fn nav_row_contents(
         neu::surface(ui.painter(), th, chip, chip_radius, Depth::RaisedXs, th.bg);
         if hovered {
             ui.painter().rect_filled(chip, chip_radius, th.accent_soft);
-            (th.accent, th.bg)
+            (th.accent_on_soft, th.bg)
         } else {
             (th.muted, th.bg)
         }
@@ -413,9 +413,11 @@ fn nav_row_contents(
             ui.painter()
                 .circle_filled(dot, 3.5, if danger { th.danger } else { th.accent });
         }
-        return;
+        return false;
     }
-    let label_color = if active { th.accent } else { th.text };
+    // The active label sits on the accent-soft wash, so it takes
+    // the on-soft token, not the plain accent.
+    let label_color = if active { th.accent_on_soft } else { th.text };
     let font = sans(
         14.0,
         if active {
@@ -440,7 +442,7 @@ fn nav_row_contents(
         Some((_, _, _, capsule_w)) => rect.right() - NAV_BADGE_PAD - capsule_w - space::XS,
         None => rect.right() - NAV_BADGE_PAD,
     };
-    crate::ui::widgets::text_in(
+    let label_elided = crate::ui::widgets::text_in(
         ui,
         Rect::from_min_max(
             Pos2::new(rect.left() + NAV_LABEL_X, rect.top()),
@@ -485,6 +487,7 @@ fn nav_row_contents(
             fg,
         );
     }
+    label_elided
 }
 
 /// Section heading above its card: small-caps label, hairline
@@ -611,7 +614,29 @@ fn nav_column(
         ),
     ];
 
+    // One tab stop (the active section); Up/Down/Home/End move
+    // selection and focus together, tab-list style.
+    let order: Vec<(Section, &'static str)> = groups
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().map(|r| (r.section, r.label)))
+        .collect();
     let mut clicked = None;
+    let mut scroll_to: Option<&'static str> = None;
+    let focused = order.iter().position(|(_, label)| {
+        ui.ctx().memory(|mem| mem.focused()) == Some(egui::Id::unique(("sidebar-nav", label)))
+    });
+    if let Some(cur) = focused {
+        let (_dx, dy, home, end) = crate::ui::widgets::group_keys(ui);
+        if dy != 0 || home || end {
+            let next = crate::ui::widgets::group_next(cur, order.len(), dy, home, end);
+            if next != cur {
+                clicked = Some(order[next].0);
+                scroll_to = Some(order[next].1);
+                // Focus requested after the rows paint (below):
+                // the target is still non-focusable this frame.
+            }
+        }
+    }
     let mut y = origin.y + m.top_gap;
     for (title, rows) in &groups {
         if let Some(title) = title {
@@ -642,9 +667,12 @@ fn nav_column(
                 .interact(
                     rect,
                     egui::Id::unique(("sidebar-nav", row.label)),
-                    Sense::click(),
+                    crate::ui::widgets::group_sense(active == row.section),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
+            if scroll_to == Some(row.label) {
+                resp.scroll_to_me(Some(egui::Align::Center));
+            }
             if compact {
                 tooltip::show(ui, th, &resp, row.label, false);
             }
@@ -693,12 +721,20 @@ fn nav_column(
                     th.accent_soft.gamma_multiply(0.55),
                 );
             }
-            nav_row_contents(ui, th, m, compact, is_active, hovered, pressed, *rect, row);
+            let label_elided =
+                nav_row_contents(ui, th, m, compact, is_active, hovered, pressed, *rect, row);
+            if label_elided && !compact {
+                tooltip::show(ui, th, resp, row.label, false);
+            }
             if resp.has_focus() {
                 crate::ui::widgets::focus_ring(ui, th, wash, layout::RADIUS_CTRL);
             }
         }
         y += m.card_h(rows.len());
+    }
+    if let Some(label) = scroll_to {
+        ui.ctx()
+            .memory_mut(|mem| mem.request_focus(egui::Id::unique(("sidebar-nav", label))));
     }
     clicked
 }
@@ -732,7 +768,14 @@ pub fn show(
     let full = ui.max_rect();
     let dense = full.height() < 720.0;
     let header_btn = if dense { 32.0 } else { layout::BTN_H_S };
-    let header_h = space::XXS + header_btn + space::S + 1.0;
+    // The rail header is two rows: logo, then the theme toggle
+    // (the full sidebar's toggle sits beside the title; the rail
+    // used to lose it entirely).
+    let header_h = if compact {
+        space::XXS + header_btn + space::XS + header_btn + space::S + 1.0
+    } else {
+        space::XXS + header_btn + space::S + 1.0
+    };
     let fm = FootMetrics::solve(full.height(), compact);
 
     let header = Rect::from_min_size(
@@ -745,6 +788,28 @@ pub fn show(
             th,
             Rect::from_center_size(header.center(), Vec2::splat(header_btn)),
         );
+        let toggle = Rect::from_center_size(
+            Pos2::new(
+                header.center().x,
+                header.bottom() + space::XS + header_btn / 2.0,
+            ),
+            Vec2::splat(header_btn),
+        );
+        let (icon, tip) = if th.dark {
+            (Icon::Sun, "Switch to light mode")
+        } else {
+            (Icon::Moon, "Switch to dark mode")
+        };
+        if Button::icon_only(icon, header_btn)
+            .size(header_btn, 0.0, layout::RADIUS_S)
+            .icon_size(layout::ICON_BTN_GLYPH)
+            .color(th.muted)
+            .tooltip(tip)
+            .show_at(ui, th, toggle, egui::Id::unique("sidebar-theme-rail"))
+            .clicked()
+        {
+            action = Some(SidebarAction::ToggleTheme);
+        }
     } else {
         logo(
             ui,
@@ -758,7 +823,7 @@ pub fn show(
         crate::ui::widgets::text_in(
             ui,
             Rect::from_min_max(
-                Pos2::new(full.left() + TITLE_X, header.top()),
+                Pos2::new(full.left() + header_btn + space::XS, header.top()),
                 Pos2::new(toggle.left() - space::XS, header.bottom()),
             ),
             "AetherVault",
@@ -1105,11 +1170,13 @@ mod tests {
         close(full.height, 166.0);
         close(full.btn, layout::BTN_H_S);
         let mid = FootMetrics::solve(600.0, false);
-        close(mid.height, 142.0);
+        close(mid.height, 150.0);
         let short = FootMetrics::solve(400.0, false);
-        close(short.height, 126.0);
+        close(short.height, 138.0);
         for fm in [full, mid, short] {
-            assert!(fm.credit_h > 0.0 && fm.support_h > 0.0);
+            assert!(fm.credit_h >= layout::TARGET_MIN);
+            assert!(fm.support_h >= layout::TARGET_MIN);
+            assert!(fm.btn >= layout::TARGET_MIN);
         }
         close(FootMetrics::solve(800.0, true).height, 109.0);
         close(FootMetrics::solve(500.0, true).height, 101.0);
