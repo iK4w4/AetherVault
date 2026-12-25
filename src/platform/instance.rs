@@ -2,6 +2,55 @@
 //! (from the tray too) instead of opening a twin whose saves would
 //! overwrite the first instance's entries.
 
+#[cfg(windows)]
+fn mutex_name() -> Vec<u16> {
+    // One instance per vault folder: the name carries a hash of the
+    // exe's directory, so two portable copies in different folders
+    // (two different vaults) can still run side by side.
+    let dir = crate::vault::exe_dir().to_string_lossy().to_lowercase();
+    let hash = dir.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    format!("Local\\AetherVault-{hash:016x}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+
+/// Claim the instance without touching the running copy: no tray
+/// poke, and the duplicate handle is closed at once so waiting
+/// here never keeps the mutex alive after the old copy exits.
+/// The freshly updated copy retries this while the old copy
+/// closes. `true` means this process is now the only instance.
+#[cfg(windows)]
+pub fn try_acquire() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name = mutex_name();
+    // SAFETY: NUL-terminated name. On success the handle is kept
+    // open for the life of the process (it IS the instance lock);
+    // on ALREADY_EXISTS it is closed before returning.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        crate::log::line(&format!(
+            "single-instance mutex failed (error {}); continuing unguarded",
+            unsafe { GetLastError() }
+        ));
+        return true;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: a handle CreateMutexW just returned.
+        unsafe { CloseHandle(handle) };
+        return false;
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn try_acquire() -> bool {
+    true
+}
+
 /// Returns `true` when this process is the only instance. When it
 /// is not, the running window has already been shown and focused.
 #[cfg(windows)]
@@ -11,17 +60,7 @@ pub fn acquire(window_title: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
-    // One instance per vault folder: the name carries a hash of the
-    // exe's directory, so two portable copies in different folders
-    // (two different vaults) can still run side by side.
-    let dir = crate::vault::exe_dir().to_string_lossy().to_lowercase();
-    let hash = dir.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-    });
-    let name: Vec<u16> = format!("Local\\AetherVault-{hash:016x}")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    let name = mutex_name();
     // SAFETY: NUL-terminated name; the handle is intentionally kept
     // open for the life of the process (it IS the instance lock).
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };

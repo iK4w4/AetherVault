@@ -134,7 +134,12 @@ fn is_ssn_shaped(v: &str) -> bool {
 
 /// (month, 4-digit year) from MM/YY, MM/YYYY or YYYY-MM.
 fn split_expiry(raw: &str) -> (String, String) {
-    let s = raw.trim();
+    // Normalize first: `normalize_expiry` already accepts the dotted
+    // ("12.28"), spaced ("12 / 28") and compact shapes on import, but
+    // this split only read '/' and '-', so a legacy stored expiry in
+    // one of those shapes exported an invalid expmonth ("12.28").
+    let normalized = super::normalize_expiry(raw);
+    let s = normalized.trim();
     let all_digits = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit());
     if let Some(sep) = s.find(['/', '-']) {
         let (a, b) = (&s[..sep], &s[sep + 1..]);
@@ -160,7 +165,11 @@ fn split_expiry(raw: &str) -> (String, String) {
             return (format!("{b:0>2}"), a.to_string());
         }
     }
-    (s.to_string(), String::new())
+    // Unreadable shape ("13/29", "28.12", free text): no month
+    // Bitwarden can use, so blank both cells instead of landing
+    // the raw string as expmonth. Every valid shape is normalized
+    // above, so only garbage reaches here.
+    (String::new(), String::new())
 }
 
 pub fn bitwarden_csv(entries: &[VaultEntry]) -> String {
@@ -272,6 +281,20 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_full_name_on_non_identity_entries() {
+        // The exporter writes full_name to identity_firstname for
+        // every category; re-import only restored it for
+        // identities, so a login/card/note lost it.
+        for category in [Category::Login, Category::Card, Category::Note] {
+            let mut e = VaultEntry::new(category, 1);
+            e.title = "Named".into();
+            e.full_name = "Ada Lovelace".into();
+            let back = reimport(&bitwarden_csv(&[e]));
+            assert_eq!(back[0].full_name, "Ada Lovelace", "{category:?}");
+        }
+    }
+
+    #[test]
     fn round_trips_apostrophe_formula_passwords() {
         assert_eq!(sanitize_cell("'=abc123"), "''=abc123");
         assert_eq!(sanitize_cell("''=abc123"), "'''=abc123");
@@ -338,6 +361,49 @@ mod tests {
         assert!(f[0].hidden);
         assert_eq!(f[1].value, "visible");
         assert!(!f[1].hidden);
+    }
+
+    #[test]
+    fn split_expiry_handles_dotted_and_spaced_shapes() {
+        // A legacy stored expiry can carry the shapes `normalize_expiry`
+        // already accepts on import ("12.28", "12 / 28", "2030.12") —
+        // the export split only read '/' and '-', so such a card
+        // exported expmonth "12.28" (invalid) instead of "12"/"2028".
+        assert_eq!(
+            split_expiry("12.28"),
+            ("12".to_string(), "2028".to_string())
+        );
+        assert_eq!(
+            split_expiry("12 / 28"),
+            ("12".to_string(), "2028".to_string())
+        );
+        assert_eq!(
+            split_expiry("2030.12"),
+            ("12".to_string(), "2030".to_string())
+        );
+        assert_eq!(
+            split_expiry("12/28"),
+            ("12".to_string(), "2028".to_string())
+        );
+        assert_eq!(
+            split_expiry("12/2029"),
+            ("12".to_string(), "2029".to_string())
+        );
+        assert_eq!(
+            split_expiry("2030-12"),
+            ("12".to_string(), "2030".to_string())
+        );
+    }
+
+    #[test]
+    fn split_expiry_blanks_an_unreadable_expiry() {
+        // A stored expiry the audit flags as invalid ("13/29",
+        // "28.12") has no month Bitwarden can read — the old
+        // fallback returned it raw, so the CSV carried expmonth
+        // "13/29" / "28.12" (invalid). Blank beats garbage: the
+        // card still exports, its number and holder intact.
+        assert_eq!(split_expiry("13/29"), (String::new(), String::new()));
+        assert_eq!(split_expiry("28.12"), (String::new(), String::new()));
     }
 
     #[test]

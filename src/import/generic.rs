@@ -6,6 +6,7 @@ use super::csv::{parse_rows, Columns};
 use super::time::parse_imported_time_str;
 use super::{check_size, field, normalize_totp, ImportResult, Imported};
 use crate::logic::ids::{new_id, now_ms};
+use crate::logic::validate::has_no_visible_characters;
 use crate::model::{Category, VaultEntry};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -108,13 +109,28 @@ pub fn import(raw: &str) -> Imported {
                 cols.get(r, k).to_string()
             }
         };
-        let (username, password, url) = (g("username"), g("password"), g("url"));
+        let (mut username, mut password, mut url) = (g("username"), g("password"), g("url"));
+        // A username / password / URL of only invisible paste marks
+        // (ZWNJ, zero-width space, BOM, ...) is empty — `trim` misses
+        // them, so the old `is_empty` checks kept them and the entry
+        // landed with a password nobody can see or retype, a
+        // blank-looking username, or an unopenable URL; the same hole
+        // the editor closed in runs 28/29/31. Normalize to empty
+        // before the row checks below.
+        for v in [&mut username, &mut password, &mut url] {
+            if has_no_visible_characters(v) {
+                v.clear();
+            }
+        }
         let title_cell = g(map.title);
-        let notes_cell = g(map.notes);
+        let mut notes_cell = g(map.notes);
+        if has_no_visible_characters(&notes_cell) {
+            notes_cell.clear();
+        }
         let totp_cell = g(map.totp);
-        let has_note_data = !title_cell.trim().is_empty()
-            || !notes_cell.trim().is_empty()
-            || !totp_cell.trim().is_empty();
+        let has_note_data = !has_no_visible_characters(&title_cell)
+            || !has_no_visible_characters(&notes_cell)
+            || !has_no_visible_characters(&totp_cell);
         if username.is_empty() && password.is_empty() && url.is_empty() && !has_note_data {
             skipped.push(format!("Row {} was skipped. It was empty.", i + 1));
             continue;
@@ -122,7 +138,13 @@ pub fn import(raw: &str) -> Imported {
         let note_only = username.is_empty() && password.is_empty() && url.is_empty();
         let lastpass_note = map.kind == Kind::LastPass && url.trim() == "http://sn";
         let mut title = g(map.title);
-        if title.is_empty() {
+        // A title of only invisible paste marks (ZWNJ, zero-width
+        // space, BOM, ...) is no title at all — `trim` misses
+        // them, so the old `is_empty` check kept the invisible
+        // title and the entry landed with a title nobody can see,
+        // the same hole the editor closed in run 28. Fall back to
+        // the host / URL / "Imported Login" instead.
+        if has_no_visible_characters(&title) {
             title = match hostname(&url) {
                 Some(h) if !h.is_empty() => h,
                 _ if !url.is_empty() => url.clone(),
@@ -130,15 +152,50 @@ pub fn import(raw: &str) -> Imported {
             };
         }
         let group = g(map.group).trim().to_string();
+        // A group of only invisible paste marks (ZWNJ, zero-width
+        // space, BOM, ...) is not a tag — `trim` misses them, so
+        // the old check kept it and the entry landed with an
+        // invisible tag chip, unseeable and unremovable by name;
+        // same hole the editor closed for typed tags in run 30.
+        let group = if has_no_visible_characters(&group) {
+            String::new()
+        } else {
+            group
+        };
         // TOTP Seed column (KeePassXC and friends) fills the
         // TOTP slot; it must not land as a plain searchable
         // custom field.
-        let seed = ["totp seed", "totpseed", "totp_seed", "otp seed"]
+        // Every seed-alias column's visible value, in alias
+        // order: the first fills the slot (below), a second
+        // DIFFERING alias value is preserved as a hidden custom
+        // field instead of dropped — all four names are
+        // "consumed", so the extra-column sweep never sees them.
+        // Invisible-only candidates are skipped, like the other
+        // importers' first-nonempty picks: the first seed column
+        // holding only paste marks must not win over a real
+        // secret in a later column.
+        let seed_aliases: Vec<(&str, String)> = ["totp seed", "totpseed", "totp_seed", "otp seed"]
             .into_iter()
-            .map(&g)
-            .find(|v| !v.trim().is_empty())
+            .map(|k| (k, g(k)))
+            .filter(|(_, v)| !has_no_visible_characters(v))
+            .collect();
+        let mut seed = seed_aliases
+            .first()
+            .map(|(_, v)| v.clone())
             .unwrap_or_default();
+        // A TOTP seed / secret of only invisible paste marks
+        // (ZWNJ, zero-width space, BOM, ...) is no secret — `trim`
+        // misses them, so the old check kept it and it landed as the
+        // entry's TOTP secret while code generation strips it to
+        // empty: `has_totp()` said yes, no code ever generated. Same
+        // hole runs 40/41 closed for the other imported fields.
+        if has_no_visible_characters(&seed) {
+            seed.clear();
+        }
         let mut totp_value = g(map.totp);
+        if has_no_visible_characters(&totp_value) {
+            totp_value.clear();
+        }
         let totp_from_seed = totp_value.trim().is_empty() && !seed.is_empty();
         if totp_from_seed {
             totp_value = seed.clone();
@@ -175,6 +232,25 @@ pub fn import(raw: &str) -> Imported {
         let mut extra = Vec::new();
         if !totp_from_seed && !seed.is_empty() && seed.trim() != totp_value.trim() {
             extra.push(field("TOTP Seed", seed.clone(), true));
+        }
+        // Second (and further) seed-alias values that differ
+        // from both the chosen seed and the TOTP slot: hidden
+        // custom fields under their own column name, deduped.
+        for (alias, value) in seed_aliases.iter().skip(1) {
+            let v = value.trim();
+            if v == seed.trim()
+                || v == totp_value.trim()
+                || extra.iter().any(|f| f.value.trim() == v)
+            {
+                continue;
+            }
+            let label = cols
+                .headers()
+                .find(|(lower, _)| lower == alias)
+                .map(|(_, orig)| orig.to_string())
+                .filter(|orig| !has_no_visible_characters(orig))
+                .unwrap_or_else(|| "TOTP Seed".to_string());
+            extra.push(field(label, value.clone(), true));
         }
         // Preserve everything the mapping does not consume:
         // unknown columns, duplicate headers (2nd+ occurrence —
@@ -241,10 +317,17 @@ pub fn import(raw: &str) -> Imported {
                     continue;
                 }
                 let v = r.get(idx).cloned().unwrap_or_default();
-                if v.is_empty() {
+                // An extra-column value of only invisible paste
+                // marks (ZWNJ, zero-width space, BOM, ...) is no
+                // value — `trim` misses them, so the old `is_empty`
+                // check kept it and it landed as a custom field
+                // nobody can see, the same hole the editor closed
+                // for typed custom fields in runs 32/36; import
+                // bypassed the editor.
+                if has_no_visible_characters(&v) {
                     continue;
                 }
-                let label = if orig.is_empty() {
+                let label = if has_no_visible_characters(orig) {
                     format!("Extra column {}", idx + 1)
                 } else {
                     orig.to_string()
@@ -252,7 +335,7 @@ pub fn import(raw: &str) -> Imported {
                 extra.push(field(label, v, sensitive(lower)));
             }
             for (idx, v) in r.iter().enumerate().skip(cols.headers().count()) {
-                if !v.is_empty() {
+                if !has_no_visible_characters(v) {
                     // Overflow cells have no header to judge:
                     // hidden by default, out of search.
                     extra.push(field(format!("Extra column {}", idx + 1), v.clone(), true));
@@ -264,20 +347,20 @@ pub fn import(raw: &str) -> Imported {
             // password belongs to; there is no entry field for
             // them, so they land as custom fields.
             let realm = g("httprealm");
-            if !realm.is_empty() {
+            if !has_no_visible_characters(&realm) {
                 extra.push(field("HTTP realm", realm, false));
             }
             let origin = g("formactionorigin");
-            if !origin.is_empty() {
+            if !has_no_visible_characters(&origin) {
                 extra.push(field("Form action origin", origin, false));
             }
         }
         if map.kind == Kind::Dashlane {
             let (u2, u3) = (g("username2"), g("username3"));
-            if !u2.is_empty() {
+            if !has_no_visible_characters(&u2) {
                 extra.push(field("Secondary username", u2, false));
             }
-            if !u3.is_empty() {
+            if !has_no_visible_characters(&u3) {
                 extra.push(field("Third username", u3, false));
             }
         }
@@ -313,7 +396,7 @@ pub fn import(raw: &str) -> Imported {
         } else {
             vec![group]
         };
-        e.notes = g(map.notes);
+        e.notes = notes_cell;
         e.custom_fields = extra;
         e.username = username;
         e.password = Some(password);
@@ -324,7 +407,11 @@ pub fn import(raw: &str) -> Imported {
         e.updated_at = updated;
         entries.push(e);
     }
-    Ok(ImportResult { entries, skipped })
+    Ok(ImportResult {
+        entries,
+        skipped,
+        warnings: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -432,6 +519,173 @@ mod tests {
             "https://f.example.com/login,fuser,fpass,,https://f.example.com,,1",
         ]);
         assert_eq!(r.entries[0].title, "f.example.com");
+    }
+
+    #[test]
+    fn title_of_only_invisible_marks_falls_back_to_host() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP",
+            "Web,\u{200c}\u{200b},kuser,kpass,https://k.example.com,,",
+        ]);
+        assert_eq!(r.entries[0].title, "k.example.com");
+    }
+
+    #[test]
+    fn invisible_only_credentials_and_notes_land_empty() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP",
+            "Web,Visible Site,\u{200c}\u{200b},\u{200c}\u{200b}\u{200c}\u{200b}\u{200c}\u{200b}\u{200c}\u{200b},\u{200c},\u{200c},",
+        ]);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].title, "Visible Site");
+        assert!(r.entries[0].username.is_empty());
+        assert!(r.entries[0].password().is_empty());
+        assert!(r.entries[0].url.is_empty());
+        assert!(r.entries[0].notes.is_empty());
+    }
+
+    #[test]
+    fn row_with_only_invisible_credentials_is_skipped() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP",
+            "Web,,\u{200c},\u{200b},,,",
+        ]);
+        assert_eq!(r.entries.len(), 0);
+        assert_eq!(r.skipped.len(), 1);
+    }
+
+    #[test]
+    fn row_with_only_an_invisible_title_is_skipped() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP",
+            "Web,\u{200c},,,,,",
+        ]);
+        assert_eq!(r.entries.len(), 0);
+        assert_eq!(r.skipped.len(), 1);
+    }
+
+    #[test]
+    fn invisible_only_first_seed_column_does_not_hide_real_second_seed() {
+        // The seed pick scans several column names in order; an
+        // invisible-only value in the first ("totp seed") must not
+        // win over a real secret in a later one ("totpseed") — the
+        // pick cleared the invisible value and the real seed was
+        // lost, so the entry landed with no TOTP at all.
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP,totp seed,totpseed",
+            "Web,Seed Site,suser,spass,https://s.example.com,,,\u{200c},JBSWY3DPEHPK3PXP",
+        ]);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].totp(), "JBSWY3DPEHPK3PXP");
+    }
+
+    #[test]
+    fn differing_totp_seed_alias_columns_are_preserved_not_dropped() {
+        // All seed-alias names are "consumed", so a second
+        // differing seed used to vanish.
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP,TOTP Seed,totpseed,otp seed",
+            "Web,Seed Site,suser,spass,https://s.example.com,,,JBSWY3DPEHPK3PXP,GEZDGNBVGY3TQOJQ,JBSWY3DPEHPK3PXP",
+        ]);
+        let e = &r.entries[0];
+        assert_eq!(e.totp(), "JBSWY3DPEHPK3PXP");
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| { f.label == "totpseed" && f.value == "GEZDGNBVGY3TQOJQ" && f.hidden }));
+        // The alias repeating the chosen seed adds no duplicate.
+        assert_eq!(
+            e.custom_fields
+                .iter()
+                .filter(|f| f.value == "JBSWY3DPEHPK3PXP")
+                .count(),
+            0
+        );
+        // TOTP column filled too: both differing seeds survive.
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP,TOTP Seed,totp_seed",
+            "Web,Seed Site,suser,spass,https://s.example.com,,AAAAAAAAAAAAAAAA,JBSWY3DPEHPK3PXP,GEZDGNBVGY3TQOJQ",
+        ]);
+        let e = &r.entries[0];
+        assert_eq!(e.totp(), "AAAAAAAAAAAAAAAA");
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "JBSWY3DPEHPK3PXP" && f.hidden));
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "GEZDGNBVGY3TQOJQ" && f.hidden));
+    }
+
+    #[test]
+    fn invisible_only_totp_lands_no_secret() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP,TOTP Seed",
+            "Web,Visible Site,user,pass,https://k.example.com,,\u{200c},\u{200b}",
+        ]);
+        assert_eq!(r.entries.len(), 1);
+        assert!(!r.entries[0].has_totp());
+    }
+
+    #[test]
+    fn invisible_only_group_lands_no_tag() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP",
+            "\u{200c},Visible Site,user,pass,https://k.example.com,,",
+        ]);
+        assert_eq!(r.entries.len(), 1);
+        assert!(r.entries[0].tags.is_empty());
+        // A visible group with a ZWNJ inside it (e.g. a Persian
+        // group name) still lands as a tag.
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP",
+            "کار\u{200c}ها,Visible Site,user,pass,https://k.example.com,,",
+        ]);
+        assert_eq!(r.entries[0].tags, vec!["کار\u{200c}ها".to_string()]);
+    }
+
+    #[test]
+    fn invisible_only_extra_columns_land_no_custom_field() {
+        let r = run(&[
+            "Group,Title,Username,Password,URL,Notes,TOTP,Recovery Code,\u{200c}",
+            "Web,Visible Site,user,pass,https://k.example.com,,\u{200c},\u{200c},visible extra",
+        ]);
+        assert_eq!(r.entries.len(), 1);
+        // An invisible-only extra-column value used to land as a
+        // custom field nobody can see — the editor rejects those
+        // since runs 32/36, but import bypassed the editor.
+        assert!(!r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Recovery Code"));
+        // An invisible-only header label with a visible value
+        // falls back to "Extra column N" instead of landing with
+        // an invisible label.
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Extra column 9" && f.value == "visible extra"));
+    }
+
+    #[test]
+    fn invisible_only_firefox_realm_and_dashlane_usernames_land_nothing() {
+        let r = run(&[
+            "url,username,password,httpRealm,formActionOrigin,guid,timeCreated",
+            "https://f.example.com,fuser,fpass,\u{200c},\u{200b},,1",
+        ]);
+        assert!(!r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "HTTP realm" || f.label == "Form action origin"));
+        let r = run(&[
+            "username,username2,username3,title,password,note,url,category,otpSecret",
+            "john,\u{200c},\u{200b},D Site,dpass,dnote,https://d.example.com,Web,",
+        ]);
+        assert!(!r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Secondary username" || f.label == "Third username"));
     }
 
     #[test]

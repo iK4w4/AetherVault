@@ -403,7 +403,9 @@ pub fn evaluate_strength(password: &str) -> StrengthEval {
             breached: false,
         };
     }
-    let lower = password.to_lowercase();
+    // A full copy of the candidate password: wipe it on drop
+    // instead of leaving it in freed heap.
+    let lower = Zeroizing::new(password.to_lowercase());
     // EXACT match (whole password, or the stripped form) —
     // NOT a substring match. The Diceware list contains
     // "dragon"/"shadow"/"monkey"/"ninja", so a substring rule

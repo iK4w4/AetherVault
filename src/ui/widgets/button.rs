@@ -172,7 +172,7 @@ impl<'a> Button<'a> {
         } else if let Some(t) = self.tooltip {
             t.to_string()
         } else if let Some(icon) = self.icon {
-            format!("{icon:?}")
+            icon.accessible_name().to_string()
         } else {
             "Button".to_string()
         }

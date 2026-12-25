@@ -14,7 +14,12 @@ use crate::model::{CustomField, VaultEntry};
 
 pub struct ImportResult {
     pub entries: Vec<VaultEntry>,
+    /// Items that did not import at all, and why.
     pub skipped: Vec<String>,
+    /// Items that DID import, with something left behind (e.g. a
+    /// passkey). Kept apart from `skipped` so the preview never
+    /// counts a warning as a failed import.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -133,18 +138,31 @@ pub(crate) fn extra_url_fields(urls: &[String]) -> Vec<CustomField> {
 }
 
 /// otpauth URIs are trimmed; anything else is trimmed too (1.1.0
-/// `normalizeTotpImport`). Empty stays empty.
+/// `normalizeTotpImport`). Empty stays empty. A value of only
+/// invisible paste marks (ZWNJ, zero-width space, BOM, ...) is no
+/// secret — `trim` misses them, so it used to land as the entry's
+/// TOTP while code generation strips it to empty: `has_totp()` said
+/// yes, no code ever generated. This is the one funnel every
+/// importer sends TOTP values through, so the fix covers Bitwarden
+/// (JSON + CSV), 1Password (JSON + CSV), Proton and generic alike;
+/// a real seed carrying a mark inside still passes.
 pub(crate) fn normalize_totp(raw: &str) -> String {
-    raw.trim().to_string()
+    let trimmed = raw.trim();
+    if crate::logic::validate::has_no_visible_characters(trimmed) {
+        return String::new();
+    }
+    trimmed.to_string()
 }
 
-/// MM/YY from "12/2030", "2030-12", "203012", "1230"; unknown
+/// MM/YY from "12/2030", "2030-12", "203012", "122030", "1230"; unknown
 /// shapes pass through unchanged.
 pub(crate) fn normalize_expiry(raw: &str) -> String {
     let s = raw.trim();
     let all_digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-    if let Some(sep) = s.find(['/', '-']) {
-        let (a, b) = (&s[..sep], &s[sep + 1..]);
+    if let Some(sep) = s.find(['/', '-', '.']) {
+        // Sides may carry spaces ("12 / 28"); '.' is the
+        // separator some European exports use ("12.28").
+        let (a, b) = (s[..sep].trim(), s[sep + 1..].trim());
         if (1..=2).contains(&a.len())
             && all_digits(a)
             && (2..=4).contains(&b.len())
@@ -166,6 +184,15 @@ pub(crate) fn normalize_expiry(raw: &str) -> String {
         let month: u32 = s[4..].parse().unwrap_or(0);
         if (1..=12).contains(&month) {
             return format!("{}/{}", &s[4..], &s[2..4]);
+        }
+        // MMYYYY compact ("122030"): the YYYYMM reading above
+        // failed, so the first two digits are the month and the
+        // last four the year. YYYYMM still wins when both read
+        // (e.g. "120112" stays "12/01"), so the old shape is
+        // untouched.
+        let month: u32 = s[..2].parse().unwrap_or(0);
+        if (1..=12).contains(&month) {
+            return format!("{}/{}", &s[..2], &s[4..]);
         }
     }
     if s.len() == 4 && all_digits(s) {

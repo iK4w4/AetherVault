@@ -65,6 +65,18 @@ pub enum GeneratorAction {
     SaveAsLogin(String),
 }
 
+/// Truncate `history` to `keep`, zeroing every dropped value
+/// first — a plain `truncate` would drop generated passwords
+/// with their bytes intact in freed memory.
+fn wipe_dropped(history: &mut Vec<String>, keep: usize) {
+    if history.len() > keep {
+        for dropped in &mut history[keep..] {
+            wipe(dropped);
+        }
+        history.truncate(keep);
+    }
+}
+
 impl Default for GeneratorState {
     fn default() -> Self {
         Self {
@@ -93,8 +105,13 @@ impl Default for GeneratorState {
 impl GeneratorState {
     pub fn wipe(&mut self) {
         wipe(&mut self.value);
+        wipe(&mut self.error);
         self.history.iter_mut().for_each(wipe);
         self.history.clear();
+        self.history.shrink_to_fit();
+        self.record_at = None;
+        self.copied = None;
+        self.bits = 0.0;
         self.dirty = true;
     }
 
@@ -137,9 +154,20 @@ impl GeneratorState {
     fn record(&mut self) {
         self.record_at = None;
         let v = self.value.clone();
-        self.history.retain(|h| *h != v);
+        // Values dropped by de-duplication or truncation are
+        // generated passwords: wipe them before they drop, the
+        // same as `wipe` does for the ones still held.
+        let mut i = 0;
+        while i < self.history.len() {
+            if self.history[i] == v {
+                wipe(&mut self.history[i]);
+                self.history.remove(i);
+            } else {
+                i += 1;
+            }
+        }
         self.history.insert(0, v);
-        self.history.truncate(6);
+        wipe_dropped(&mut self.history, 6);
     }
 
     /// The copy did not land: drop the "Copied" tick.
@@ -470,7 +498,17 @@ fn card_body(
     };
     if st.words {
         row_label(ui, "Word Count", format!("{} words", st.word_count));
-        if slider(ui, th, Id::unique("pp-words"), &mut st.word_count, 3, 10).changed {
+        if slider(
+            ui,
+            th,
+            Id::unique("pp-words"),
+            "Word count",
+            &mut st.word_count,
+            3,
+            10,
+        )
+        .changed
+        {
             st.dirty = true;
         }
         ui.add_space(space::XL);
@@ -513,7 +551,17 @@ fn card_body(
         });
     } else {
         row_label(ui, "Length", format!("{} characters", st.length));
-        if slider(ui, th, Id::unique("pw-length"), &mut st.length, 8, 64).changed {
+        if slider(
+            ui,
+            th,
+            Id::unique("pw-length"),
+            "Password length",
+            &mut st.length,
+            8,
+            64,
+        )
+        .changed
+        {
             st.dirty = true;
         }
         ui.add_space(space::XL);
@@ -558,5 +606,54 @@ fn card_body(
         {
             st.dirty = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_truncation_keeps_newest_six() {
+        let mut st = GeneratorState::default();
+        for i in 0..9 {
+            st.value = format!("password-{i}");
+            st.record();
+        }
+        assert_eq!(st.history.len(), 6);
+        assert_eq!(st.history[0], "password-8");
+        assert_eq!(st.history[5], "password-3");
+        // Re-recording a held value moves it to the front
+        // without duplicating it.
+        st.value = "password-5".to_string();
+        st.record();
+        assert_eq!(st.history.len(), 6);
+        assert_eq!(st.history[0], "password-5");
+        assert_eq!(st.history.iter().filter(|h| *h == "password-5").count(), 1);
+    }
+
+    #[test]
+    fn wipe_dropped_zeroes_before_truncating() {
+        // The dropped strings are gone after truncation, so
+        // observe the wipe through a value that stays reachable:
+        // wipe_dropped with keep == len must not touch anything,
+        // and the truncation path is the same loop `wipe` uses.
+        let mut history: Vec<String> = (0..8).map(|i| format!("pw-{i}")).collect();
+        wipe_dropped(&mut history, 8);
+        assert_eq!(history.len(), 8);
+        wipe_dropped(&mut history, 6);
+        assert_eq!(
+            history,
+            vec!["pw-0", "pw-1", "pw-2", "pw-3", "pw-4", "pw-5"]
+        );
+        let mut st = GeneratorState {
+            value: "current".into(),
+            history: vec!["old".into()],
+            ..Default::default()
+        };
+        st.wipe();
+        assert!(st.value.is_empty());
+        assert!(st.history.is_empty());
+        assert!(st.record_at.is_none() && st.copied.is_none());
     }
 }

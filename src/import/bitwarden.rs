@@ -10,6 +10,7 @@ use super::export::decode_fields_cell;
 use super::time::{parse_imported_time, parse_imported_time_str};
 use super::{check_size, field, normalize_totp, ImportError, ImportResult, Imported};
 use crate::logic::ids::{new_id, now_ms};
+use crate::logic::validate::has_no_visible_characters;
 use crate::model::json::{js_str, js_truthy};
 use crate::model::{Category, CustomField, HistoryItem, VaultEntry};
 
@@ -19,7 +20,16 @@ fn or_default(v: Option<&Value>, fallback: &str) -> String {
     } else {
         String::new()
     };
-    if s.is_empty() {
+    // A value made only of invisible paste marks (ZWNJ,
+    // zero-width space, BOM, ...) is not a value: it shows as
+    // blank while stored as non-empty text, so it falls back
+    // the same way an empty one does. The CSV `g()` reader was
+    // guarded this way in run 65; the JSON path read every
+    // value through here unguarded — login username/password,
+    // cardholder/brand/expiry, identity fields, item names,
+    // custom fields and linked values all funnel through this
+    // one helper. Visible values with a mark inside still pass.
+    if s.is_empty() || has_no_visible_characters(&s) {
         fallback.to_string()
     } else {
         s
@@ -133,14 +143,26 @@ fn linked_value(item: &Value, linked_id: f64) -> Option<(String, bool)> {
 }
 
 fn append_note_lines(notes: String, lines: &[String]) -> String {
-    if lines.is_empty() {
-        return notes;
-    }
-    let extra = lines.join("\n");
-    if notes.is_empty() {
-        extra
+    let out = if lines.is_empty() {
+        notes
     } else {
-        format!("{notes}\n\n{extra}")
+        let extra = lines.join("\n");
+        if notes.is_empty() {
+            extra
+        } else {
+            format!("{notes}\n\n{extra}")
+        }
+    };
+    // A note made only of invisible paste marks (ZWNJ, zero-width
+    // space, BOM, ...) is not a note: it shows as blank in the
+    // detail view while stored as non-empty text; same hole generic
+    // import closed for its notes cell in run 41 and Proton/1Password
+    // closed for theirs in runs 44/45. Visible notes with a mark
+    // inside (e.g. ZWNJ in Persian text) still pass.
+    if has_no_visible_characters(&out) {
+        String::new()
+    } else {
+        out
     }
 }
 
@@ -207,6 +229,7 @@ fn import_json(data: &Value) -> Imported {
     }
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
     let items = data
         .get("items")
         .and_then(Value::as_array)
@@ -240,6 +263,7 @@ fn import_json(data: &Value) -> Imported {
             .get("folderId")
             .filter(|v| js_truthy(Some(v)))
             .and_then(|id| folders.get(&js_str(Some(id))))
+            .filter(|name| !has_no_visible_characters(name))
             .cloned()
             .into_iter()
             .collect();
@@ -404,14 +428,15 @@ fn import_json(data: &Value) -> Imported {
                 .cloned()
                 .unwrap_or_default();
             // First NON-EMPTY uri is the URL; empty slots in the
-            // list must not shadow the real one.
+            // list must not shadow the real one. An invisible-only
+            // URI is not a URL either.
             let uri_strings: Vec<String> = uris
                 .iter()
                 .map(|u| match u {
                     Value::String(s) => s.trim().to_string(),
                     _ => or_default(u.get("uri"), "").trim().to_string(),
                 })
-                .filter(|u| !u.is_empty())
+                .filter(|u| !has_no_visible_characters(u))
                 .collect();
             let first_uri = uri_strings.first().cloned().unwrap_or_default();
             let mut fields = custom;
@@ -449,13 +474,14 @@ fn import_json(data: &Value) -> Imported {
             );
             // Passkeys cannot be carried over (this app has no
             // passkey store); say so instead of dropping them
-            // silently. The login itself still imports.
+            // silently. The login itself still imports, so this
+            // is a warning, not a skipped/failed item.
             if login
                 .and_then(|l| l.get("fido2Credentials"))
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty())
             {
-                skipped.push(format!(
+                warnings.push(format!(
                     "\"{}\" was imported, but its passkey couldn't come with it. Passkeys can't be moved between apps, so set up a new one on the site if you need it.",
                     name("Untitled item")
                 ));
@@ -478,7 +504,11 @@ fn import_json(data: &Value) -> Imported {
             ));
         }
     }
-    Ok(ImportResult { entries, skipped })
+    Ok(ImportResult {
+        entries,
+        skipped,
+        warnings,
+    })
 }
 
 /// Bitwarden packs several URIs into one cell, comma-separated.
@@ -546,7 +576,22 @@ fn import_csv(raw: &str) -> Imported {
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
     for r in &rows[1..] {
-        let g = |k: &str| cols.get(r, k).to_string();
+        // A cell made only of invisible paste marks (ZWNJ,
+        // zero-width space, BOM, ...) is empty: `trim` misses
+        // them, so the old `g` handed them straight into the
+        // entry — an invisible-only username/password/name
+        // nobody can see or retype; same hole runs 40/41 closed
+        // in generic import and run 45 in 1Password. Visible
+        // values with a mark inside (e.g. ZWNJ in a Persian
+        // username) pass through untouched.
+        let g = |k: &str| {
+            let v = cols.get(r, k).to_string();
+            if has_no_visible_characters(&v) {
+                String::new()
+            } else {
+                v
+            }
+        };
         let or = |k: &str, d: &str| {
             let v = g(k);
             if v.is_empty() {
@@ -569,19 +614,35 @@ fn import_csv(raw: &str) -> Imported {
         let folder = g("folder").trim().to_string();
         // Our tags column (JSON array) carries every tag; a plain
         // tags cell splits on ';'. Otherwise the folder is the tag.
+        // A tag — or a folder standing in for one — made only of
+        // invisible paste marks (ZWNJ, zero-width space, BOM, ...)
+        // is not a tag: `trim` misses them, so the old filters
+        // kept them and the entry landed with an invisible tag
+        // chip, unseeable and unremovable by name; same hole the
+        // editor closed for typed tags in run 30 and generic
+        // import closed for its group column this run.
         let tags_cell = g("tags");
-        let tags: Vec<String> = if cols.has("tags") && !tags_cell.trim().is_empty() {
+        let parsed_tags: Vec<String> = if cols.has("tags") && !tags_cell.trim().is_empty() {
             match serde_json::from_str::<Vec<String>>(tags_cell.trim()) {
-                Ok(list) => list,
+                Ok(list) => list
+                    .into_iter()
+                    .filter(|t| !has_no_visible_characters(t))
+                    .collect(),
                 Err(_) => tags_cell
                     .split(';')
                     .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty())
+                    .filter(|t| !t.is_empty() && !has_no_visible_characters(t))
                     .collect(),
             }
-        } else if cols.has("tags") {
+        } else {
             Vec::new()
-        } else if folder.is_empty() {
+        };
+        // An empty tags column (or one holding only "[]"/invisible
+        // marks) must not block the folder fallback: the folder is
+        // the tag whenever no real tag survived parsing.
+        let tags: Vec<String> = if !parsed_tags.is_empty() {
+            parsed_tags
+        } else if folder.is_empty() || has_no_visible_characters(&folder) {
             vec![]
         } else {
             vec![folder]
@@ -807,6 +868,20 @@ fn import_csv(raw: &str) -> Imported {
             if e.card_pin.as_deref().unwrap_or("").is_empty() && !g("card_pin").is_empty() {
                 e.card_pin = Some(g("card_pin"));
             }
+            if e.full_name.is_empty() {
+                // Our exporter writes full_name into
+                // identity_firstname for EVERY category; a
+                // login/card/note carrying one must get it back,
+                // not only identities.
+                e.full_name = join_nonempty(
+                    &[
+                        &g("identity_firstname"),
+                        &g("identity_middlename"),
+                        &g("identity_lastname"),
+                    ],
+                    " ",
+                );
+            }
             if e.email.is_empty() {
                 e.email = g("identity_email");
             }
@@ -835,7 +910,11 @@ fn import_csv(raw: &str) -> Imported {
             e.custom_fields.extend(extra_fields);
         }
     }
-    Ok(ImportResult { entries, skipped })
+    Ok(ImportResult {
+        entries,
+        skipped,
+        warnings: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -883,8 +962,11 @@ mod tests {
             .iter()
             .any(|f| f.label == "Brand" && f.value == "Visa"));
         assert_eq!(r.entries[1].username, "u");
-        assert_eq!(r.skipped.len(), 1);
-        assert!(r.skipped[0].contains("Passkey Site") && r.skipped[0].contains("passkey"));
+        // The passkey login DID import: a warning, never a
+        // skipped/failed item in the preview count.
+        assert!(r.skipped.is_empty());
+        assert_eq!(r.warnings.len(), 1);
+        assert!(r.warnings[0].contains("Passkey Site") && r.warnings[0].contains("passkey"));
     }
 
     #[test]
@@ -893,6 +975,62 @@ mod tests {
             import(&json!({"encrypted": true, "data": "x"}).to_string()).err(),
             Some(ImportError::EncryptedBitwarden)
         );
+    }
+
+    #[test]
+    fn json_invisible_only_totp_lands_no_secret() {
+        let data = json!({"encrypted": false, "items": [
+            {"type": 1, "name": "Site", "login": {"username": "u", "password": "p",
+              "totp": "\u{200c}", "uris": [{"uri": "https://x.example.com"}]}}
+        ]});
+        let r = run(&data.to_string());
+        assert_eq!(r.entries.len(), 1);
+        assert!(!r.entries[0].has_totp());
+    }
+
+    #[test]
+    fn json_invisible_only_fields_land_empty() {
+        // The JSON path read every value through plain
+        // `or_default`/`is_empty`, so a ZWNJ/BOM-only name,
+        // username, password, URI, cardholder, brand, expiry or
+        // identity field landed as-is — the CSV `g()` reader
+        // was guarded in run 65, the JSON path was not. Visible
+        // values with a mark inside still pass.
+        let data = json!({"encrypted": false, "items": [
+            {"type": 1, "name": "\u{200c}", "login": {"username": "\u{200c}",
+              "password": "\u{200b}", "uris": [{"uri": "\u{200c}"}]}},
+            {"type": 3, "name": "Card", "card": {"cardholderName": "\u{200c}",
+              "brand": "\u{200b}", "number": "4111111111111111",
+              "expMonth": "\u{200c}", "expYear": "", "code": "321"}},
+            {"type": 4, "name": "Person", "identity": {"firstName": "\u{200c}",
+              "lastName": "Doe", "email": "\u{200b}", "company": "\u{200c}"}}
+        ]});
+        let r = run(&data.to_string());
+        assert_eq!(r.entries.len(), 3);
+        let login = &r.entries[0];
+        assert_eq!(login.title, "Imported Login");
+        assert!(login.username.is_empty());
+        assert!(login.password().is_empty());
+        assert!(login.url.is_empty());
+        let card = &r.entries[1];
+        assert!(card.cardholder_name.is_empty());
+        assert!(card
+            .custom_fields
+            .iter()
+            .all(|f| f.label != "Brand" && f.label != "Card expiry month"));
+        assert!(card.card_expiry.as_deref().unwrap_or("").is_empty());
+        let ident = &r.entries[2];
+        assert_eq!(ident.full_name, "Doe");
+        assert!(ident.email.is_empty());
+        assert!(ident.custom_fields.iter().all(|f| f.label != "Company"));
+        // Visible values with a mark inside still pass.
+        let data = json!({"encrypted": false, "items": [
+            {"type": 1, "name": "Site", "login": {"username": "ali\u{200c}ce",
+              "password": "p", "uris": [{"uri": "https://x.example.com"}]}}
+        ]});
+        let r = run(&data.to_string());
+        assert_eq!(r.entries[0].username, "ali\u{200c}ce");
+        assert_eq!(r.entries[0].url, "https://x.example.com");
     }
 
     #[test]
@@ -925,6 +1063,96 @@ mod tests {
             .custom_fields
             .iter()
             .any(|f| f.value == "https://b.example.com"));
+    }
+
+    #[test]
+    fn csv_invisible_only_tags_and_folder_land_no_tag() {
+        // `;`-split tags cell: an invisible-only piece is dropped,
+        // visible tags survive.
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,tags\n,,login,Site,,,,https://x.example.com,user,pass,,\"bank;\u{200c};home\"";
+        let r = run(csv);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(
+            r.entries[0].tags,
+            vec!["bank".to_string(), "home".to_string()]
+        );
+        // JSON-array tags cell: an invisible-only entry is dropped.
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,tags\n,,login,Site,,,,https://x.example.com,user,pass,,\"[\"\"\u{200c}\"\",\"\"work\"\"]\"";
+        let r = run(csv);
+        assert_eq!(r.entries[0].tags, vec!["work".to_string()]);
+        // Folder standing in for a tag: an invisible-only folder
+        // lands no tag either.
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n\u{200c},,login,Site,,,,https://x.example.com,user,pass,";
+        let r = run(csv);
+        assert!(r.entries[0].tags.is_empty());
+    }
+
+    #[test]
+    fn csv_empty_tags_column_falls_back_to_folder() {
+        // A tags column that is present but empty (or "[]") used
+        // to block the folder fallback, losing the folder tag.
+        for tags_cell in ["", "\"[]\"", "\";\""] {
+            let csv = format!(
+                "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,tags\nBanking,,login,Site,,,,https://x.example.com,user,pass,,{tags_cell}"
+            );
+            let r = run(&csv);
+            assert_eq!(
+                r.entries[0].tags,
+                vec!["Banking".to_string()],
+                "{tags_cell}"
+            );
+        }
+        // Real tags still win over the folder (no duplicate).
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp,tags\nBanking,,login,Site,,,,https://x.example.com,user,pass,,\"[\"\"work\"\"]\"";
+        assert_eq!(run(csv).entries[0].tags, vec!["work".to_string()]);
+    }
+
+    #[test]
+    fn csv_invisible_only_login_fields_land_empty() {
+        // A ZWNJ-only name/username/password in the CSV lands as
+        // nothing: the name falls back to "Imported Item" and the
+        // credentials land empty, instead of an entry nobody can
+        // see or retype — same hole runs 40/41 closed in generic
+        // import and run 45 in 1Password.
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,\u{200c},,,,https://x.example.com,\u{200c},\u{200b},";
+        let r = run(csv);
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].title, "Imported Item");
+        assert!(r.entries[0].username.is_empty());
+        assert!(r.entries[0].password().is_empty());
+        // Visible values with a mark inside still pass.
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,Site,,,,https://x.example.com,ali\u{200c}ce,pass,";
+        let r = run(csv);
+        assert_eq!(r.entries[0].username, "ali\u{200c}ce");
+    }
+
+    #[test]
+    fn json_invisible_only_folder_name_lands_no_tag() {
+        let data = json!({"encrypted": false, "folders": [{"id": "f1", "name": "\u{200c}"}], "items": [
+            {"type": 1, "name": "Site", "folderId": "f1", "login": {"username": "u", "password": "p", "uris": [{"uri": "https://x.example.com"}]}}
+        ]});
+        let r = run(&data.to_string());
+        assert_eq!(r.entries.len(), 1);
+        assert!(r.entries[0].tags.is_empty());
+    }
+
+    #[test]
+    fn invisible_only_notes_land_empty() {
+        // JSON path: a ZWNJ-only note lands empty, a visible note
+        // with a ZWNJ inside still passes.
+        let data = json!({"encrypted": false, "items": [
+            {"type": 1, "name": "Site", "notes": "\u{200c}", "login": {"username": "u", "password": "p", "uris": [{"uri": "https://x.example.com"}]}},
+            {"type": 1, "name": "Site 2", "notes": "real\u{200c}note", "login": {"username": "u", "password": "p", "uris": []}}
+        ]});
+        let r = run(&data.to_string());
+        assert_eq!(r.entries.len(), 2);
+        assert!(r.entries[0].notes.is_empty());
+        assert_eq!(r.entries[1].notes, "real\u{200c}note");
+        // CSV path: same, through the same funnel.
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,Site,\u{200c},,,https://x.example.com,user,pass,";
+        let r = run(csv);
+        assert_eq!(r.entries.len(), 1);
+        assert!(r.entries[0].notes.is_empty());
     }
 
     #[test]

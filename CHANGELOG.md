@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.2.0
+
+## What's different since 2.1.0
+
+### Added
+
+- **Updates.** AetherVault can check GitHub for a newer release when it starts (on by default, turn it off in Settings, Security), shows the release notes before anything is downloaded, and installs only when you click Install update: the download must come from this project's own release page and match its published SHA-256 checksum, your vault locks first and reopens locked, the previous version is kept until the new one has opened your vault and is restored automatically if it cannot, and your vault file is never changed by an update.
+
+### Changed
+
+- **Network, honestly.** The update check is the only network request AetherVault makes: it asks GitHub for the latest release, tells GitHub the app version, and, only after you click Install update, downloads that release. The checksum proves the download matches what GitHub published for this project, so the safety of an update rests on this project's GitHub account. Nothing about your vault is ever sent, and turning the startup check off makes AetherVault fully offline again.
+- **Recovery key safety.** The recovery key made when you first create your vault now gets the same protection as a later one: AetherVault will not quit until you confirm you saved it, and it is shown again after locking until then.
+
+### Fixed
+
+- **Update safety.** An update can now only come from this project's own release download, every redirect on the way is checked, oversized or stalled downloads stop instead of hanging, cancelling works until the final swap, a power cut mid-install no longer leaves you without the app, and a failed restart after installing no longer traps you in a window that will not close.
+- **Vault safety.** A weaker old backup copy that could not be updated now warns you instead of staying silent, saving refuses when the vault file changed on disk since you unlocked instead of overwriting the newer copy, and a secret copied at the exact moment the vault locks is cleared instead of staying on the clipboard.
+- **Imports keep more.** An empty tags column no longer hides an entry's folder, a second web address or two-factor secret under a different column name is kept instead of dropped, names survive a CSV export and re-import on every entry type, and the import preview shows everything that was skipped, with passkey warnings counted honestly.
+- **Health check layout.** The nine health check cards now wrap onto two rows instead of running off the right edge of the window, and problem rows that could stay invisible at normal window sizes now paint, so every count and problem is visible.
+- **Locking wipes more.** Locking now wipes every entry field, the search index, and generator history leftovers from memory, and search for expired cards stays correct when the month changes while the vault is open.
+
 ## 2.1.0
 
 ### Added

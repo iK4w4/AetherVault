@@ -33,8 +33,9 @@ use crate::ui::widgets::meter::meter;
 use crate::ui::widgets::segmented::{segmented, Seg};
 use crate::ui::widgets::select::select;
 use crate::ui::widgets::slider::slider;
-use crate::ui::widgets::toggle::checkbox;
+use crate::ui::widgets::toggle::{checkbox, switch_row};
 use crate::ui::wipe;
+use crate::update::UpdateStatus;
 
 /// Inline text in a horizontal row: allocate only its measured
 /// width, so it never claims the row or pushes the trailing
@@ -88,9 +89,18 @@ struct PwForm {
 
 impl PwForm {
     fn wipe(&mut self) {
-        for s in [&mut self.current, &mut self.new, &mut self.confirm] {
+        for s in [
+            &mut self.current,
+            &mut self.new,
+            &mut self.confirm,
+            &mut self.current_error,
+            &mut self.new_error,
+            &mut self.confirm_error,
+            &mut self.error,
+        ] {
             wipe(s);
         }
+        self.reveal = false;
     }
 }
 
@@ -107,6 +117,9 @@ struct Preview {
     source: Source,
     items: Vec<VaultEntry>,
     skipped: Vec<String>,
+    /// Imported, but something was left behind (passkeys).
+    /// Shown apart from `skipped`, never counted as failed.
+    warnings: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -161,6 +174,9 @@ pub enum SettingsAction {
     ExportCsv,
     Erased,
     Notify(String),
+    CheckUpdates,
+    OpenUpdate,
+    ToggleUpdateCheck(bool),
 }
 
 impl SettingsState {
@@ -196,10 +212,29 @@ impl SettingsState {
         }
         if let Some(r) = self.restore.as_mut() {
             wipe(&mut r.pw);
+            wipe(&mut r.exported);
+            wipe(&mut r.error);
         }
         if let Some(p) = self.paste.as_mut() {
             wipe(p);
         }
+        if let Some((_, pw, error, _, _)) = self.encrypted.as_mut() {
+            wipe(pw);
+            wipe(error);
+        }
+        // The import preview holds whole entries plus the
+        // skipped/warning lines (entry titles): wipe them all.
+        if let Some(p) = self.preview.as_mut() {
+            for e in &mut p.items {
+                super::wipe_entry(e);
+            }
+            p.skipped.iter_mut().for_each(wipe);
+            p.warnings.iter_mut().for_each(wipe);
+        }
+        wipe(&mut self.import_error);
+        // Jobs reset via Self::new() below: dropping each
+        // receiver means a result landing after lock is never
+        // polled into the next session.
         *self = Self::new();
     }
 
@@ -282,6 +317,7 @@ pub fn show(
     svc: &Arc<Service>,
     via_recovery: bool,
     cache: &StrengthCache,
+    update_status: &UpdateStatus,
 ) -> Option<SettingsAction> {
     let ctx = ui.ctx().clone();
     let mut action = poll(st, entries, svc);
@@ -343,7 +379,7 @@ pub fn show(
                         // column whether it shows or not.
                         ui.set_width(w - 2.0 * CARD_PAD - space::S);
                         let a = match prefs.settings_tab {
-                            0 => security(ui, th, st, settings),
+                            0 => security(ui, th, st, prefs, settings, update_status),
                             1 => appearance(ui, th, prefs),
                             _ => backup(ui, th, st, settings),
                         };
@@ -376,7 +412,9 @@ fn security(
     ui: &mut Ui,
     th: &Theme,
     st: &mut SettingsState,
+    prefs: &Prefs,
     settings: &VaultSettings,
+    update_status: &UpdateStatus,
 ) -> Option<SettingsAction> {
     let mut action = None;
     header(
@@ -463,6 +501,70 @@ fn security(
         },
     );
     crate::ui::widgets::para(ui, &info, 12.0, th.text);
+    if let Some(a) = updates(ui, th, prefs, update_status) {
+        action = Some(a);
+    }
+    action
+}
+
+/// Updates: check by hand, see the waiting version, and turn the
+/// startup check off. Installing happens in the notes dialog the
+/// shell owns, so the changelog is always read first.
+fn updates(
+    ui: &mut Ui,
+    th: &Theme,
+    prefs: &Prefs,
+    status: &UpdateStatus,
+) -> Option<SettingsAction> {
+    let mut action = None;
+    ui.add_space(space::XL);
+    crate::ui::widgets::text(ui, "Updates", sans(12.0, Weight::Medium), th.muted);
+    ui.add_space(space::XS);
+    let label = status.label();
+    let available = matches!(status, UpdateStatus::Available(_));
+    let busy = status.busy();
+    row(
+        ui,
+        th,
+        Icon::Download,
+        "AetherVault Updates",
+        &label,
+        126.0,
+        |ui| {
+            let text = if available {
+                "View changes"
+            } else if busy {
+                "Checking…"
+            } else {
+                "Check now"
+            };
+            if Button::new(text)
+                .size(BTN_H_S, space::M, RADIUS_CTRL)
+                .enabled(!busy)
+                .show(ui, th)
+                .clicked()
+            {
+                action = Some(if available {
+                    SettingsAction::OpenUpdate
+                } else {
+                    SettingsAction::CheckUpdates
+                });
+            }
+        },
+    );
+    let mut check_on_start = prefs.update_check;
+    if switch_row(
+        ui,
+        th,
+        &mut check_on_start,
+        "Check for updates when AetherVault starts",
+        Some("On by default. Only asks GitHub if a newer version exists, and tells GitHub the app version. Installing always needs your click, and your vault is never sent anywhere. Turn it off to stay fully offline."),
+        true,
+    )
+    .clicked()
+    {
+        action = Some(SettingsAction::ToggleUpdateCheck(check_on_start));
+    }
     action
 }
 
@@ -543,7 +645,15 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
             ui.set_width(ui.available_width() - BTN_H_S - space::S);
             // Centre the 28pt slider track on the stepper row.
             ui.add_space(space::XXS);
-            let out = slider(ui, th, Id::unique("zoom-slider"), &mut draft, lo, hi);
+            let out = slider(
+                ui,
+                th,
+                Id::unique("zoom-slider"),
+                "Zoom",
+                &mut draft,
+                lo,
+                hi,
+            );
             if out.released {
                 action = Some(SettingsAction::Zoom(f64::from(draft) / 100.0));
             }
@@ -947,7 +1057,8 @@ fn pick_import(st: &mut SettingsState) {
 fn parse_import(st: &mut SettingsState, source: Source, text: &str) {
     st.import_error.clear();
     match source.import(text) {
-        Ok(r) if r.entries.is_empty() && r.skipped.is_empty() => st.import_error =
+        Ok(r) if r.entries.is_empty() && r.skipped.is_empty() && r.warnings.is_empty() => st
+            .import_error =
             "No entries were found in that file. Check you picked the right export and try again."
                 .into(),
         Ok(r) => {
@@ -955,6 +1066,7 @@ fn parse_import(st: &mut SettingsState, source: Source, text: &str) {
                 source,
                 items: r.entries,
                 skipped: r.skipped,
+                warnings: r.warnings,
             });
             st.paste = None;
         }
@@ -1070,9 +1182,9 @@ fn poll(st: &mut SettingsState, entries: &[VaultEntry], svc: &Service) -> Option
                             "Your vault locked while you were choosing a file, so the backup wasn't saved. Unlock and export again.".into(),
                         ));
                     }
-                    return Some(match files::write_atomic(&path, json.as_bytes()) {
+                    return Some(match files::write_atomic_verified(&path, json.as_bytes()) {
                         Ok(()) => SettingsAction::BackupSaved,
-                        Err(_) => SettingsAction::Notify("Couldn't save the backup file. Check the folder isn't read-only, then try again.".into()),
+                        Err(_) => SettingsAction::Notify("Couldn't save a good backup file — the saved file didn't check out. Check the folder isn't read-only, then try again.".into()),
                     });
                 }
             }
@@ -1656,25 +1768,38 @@ fn dialogs_layer(
                 "Skip exact duplicates (same site, username and password)",
             );
             st.skip_dupes = skip;
-            if !p.skipped.is_empty() {
+            // Every skipped/warning line is shown, in a bounded
+            // scroll area — never a take(5) with "…and N more"
+            // hiding which items failed. Warnings (imported,
+            // something left behind, e.g. a passkey) get their
+            // own heading and are not counted as failed.
+            let notes_list = |ui: &mut Ui,
+                              salt: &'static str,
+                              heading: String,
+                              lines: &[String]| {
                 ui.add_space(space::S);
-                let n = p.skipped.len();
-                crate::ui::widgets::text(
-                    ui,
-                    &format!(
-                        "{n} item{} could not be imported:",
-                        if n == 1 { "" } else { "s" }
-                    ),
-                    sans(12.0, Weight::SemiBold),
-                    th.warning,
-                );
+                crate::ui::widgets::text(ui, &heading, sans(12.0, Weight::SemiBold), th.warning);
                 ui.add_space(space::XS);
-                for s in p.skipped.iter().take(5) {
-                    crate::ui::widgets::para(ui, &format!("• {s}"), 12.0, th.muted);
-                }
-                if n > 5 {
-                    crate::ui::widgets::para(ui, &format!("…and {} more.", n - 5), 12.0, th.muted);
-                }
+                ScrollArea::vertical()
+                    .id_salt(("import-preview-notes", salt))
+                    .max_height(160.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for s in lines {
+                            crate::ui::widgets::para(ui, &format!("• {s}"), 12.0, th.muted);
+                        }
+                    });
+            };
+            if !p.skipped.is_empty() {
+                notes_list(ui, "skipped", skipped_heading(p.skipped.len()), &p.skipped);
+            }
+            if !p.warnings.is_empty() {
+                notes_list(
+                    ui,
+                    "warnings",
+                    warnings_heading(p.warnings.len()),
+                    &p.warnings,
+                );
             }
             if !st.import_error.is_empty() {
                 field::message(ui, th.danger, &st.import_error);
@@ -1749,6 +1874,24 @@ fn dialogs_layer(
     action
 }
 
+/// Import-preview heading for items that did not import.
+fn skipped_heading(n: usize) -> String {
+    format!(
+        "{n} item{} could not be imported:",
+        if n == 1 { "" } else { "s" }
+    )
+}
+
+/// Import-preview heading for warnings: those items DID import
+/// (e.g. a passkey was left behind), so they are never counted
+/// under "could not be imported".
+fn warnings_heading(n: usize) -> String {
+    format!(
+        "{n} warning{} — these items will import:",
+        if n == 1 { "" } else { "s" }
+    )
+}
+
 /// Palette cards per row for the width on offer: four on a wide
 /// pane, fewer when narrow or zoomed in, so names never crush.
 fn palette_columns(width: f32) -> usize {
@@ -1789,6 +1932,19 @@ mod tests {
         assert!(src.contains("Entries in Trash and old passwords aren't included."));
         assert!(!src.contains(concat!("only the first ", "tag")));
         assert!(!src.contains(concat!("Card PINs and old passwords ", "aren't included")));
+    }
+
+    #[test]
+    fn import_preview_headings_keep_warnings_out_of_the_failed_count() {
+        assert_eq!(skipped_heading(1), "1 item could not be imported:");
+        assert_eq!(skipped_heading(3), "3 items could not be imported:");
+        assert_eq!(warnings_heading(1), "1 warning — these items will import:");
+        assert_eq!(warnings_heading(2), "2 warnings — these items will import:");
+        // The preview shows every line in a scroll area, never
+        // a truncated take(5) with the rest hidden.
+        let src = include_str!("settings.rs");
+        assert!(!src.contains(concat!("skipped.iter().take(", "5)")));
+        assert!(src.contains("import-preview-notes"));
     }
 
     #[test]

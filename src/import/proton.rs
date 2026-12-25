@@ -9,6 +9,7 @@ use super::{
     ImportResult, Imported,
 };
 use crate::logic::ids::{new_id, now_ms};
+use crate::logic::validate::has_no_visible_characters;
 use crate::model::{Category, CustomField, VaultEntry};
 
 fn s(v: Option<&Value>) -> String {
@@ -22,9 +23,19 @@ fn s(v: Option<&Value>) -> String {
 
 fn first_nonempty(vals: &[String]) -> String {
     vals.iter()
-        .find(|v| !v.is_empty())
+        .find(|v| !has_no_visible_characters(v))
         .cloned()
         .unwrap_or_default()
+}
+
+/// A value with no visible characters lands as empty, so an invisible-only
+/// cardholder/identity value never becomes stored text nobody can see.
+fn vis(v: String) -> String {
+    if has_no_visible_characters(&v) {
+        String::new()
+    } else {
+        v
+    }
 }
 
 pub fn import(raw: &str) -> Imported {
@@ -52,7 +63,7 @@ pub fn import(raw: &str) -> Imported {
         for v in vaults.values() {
             let vault_name = {
                 let name = s(v.get("name"));
-                if name.is_empty() {
+                if has_no_visible_characters(&name) {
                     None
                 } else {
                     Some(name)
@@ -69,6 +80,7 @@ pub fn import(raw: &str) -> Imported {
     let now = now_ms();
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
     let empty = Value::Object(Default::default());
     for (item, vault_name) in &items {
         if !item.is_object() {
@@ -80,13 +92,18 @@ pub fn import(raw: &str) -> Imported {
         let meta = d.get("metadata");
         let title = {
             let t = s(meta.and_then(|m| m.get("name")));
-            if t.is_empty() {
+            if has_no_visible_characters(&t) {
                 "Imported Item".to_string()
             } else {
                 t
             }
         };
         let note = s(meta.and_then(|m| m.get("note")));
+        let note = if has_no_visible_characters(&note) {
+            String::new()
+        } else {
+            note
+        };
         if item.get("state").and_then(Value::as_f64) == Some(2.0) {
             skipped.push(format!("\"{title}\" — was in Proton's trash."));
             continue;
@@ -170,7 +187,8 @@ pub fn import(raw: &str) -> Imported {
             for (key, value) in content {
                 if key == "passkeys" {
                     if value.as_array().is_some_and(|list| !list.is_empty()) {
-                        skipped.push(format!("\"{title}\" — its passkey could not be imported."));
+                        // The item itself imports: a warning, not a skipped/failed item.
+                        warnings.push(format!("\"{title}\" — its passkey could not be imported."));
                     }
                     continue;
                 }
@@ -178,7 +196,7 @@ pub fn import(raw: &str) -> Imported {
                     continue;
                 }
                 let text = s(Some(value));
-                if !text.is_empty() {
+                if !has_no_visible_characters(&text) {
                     let lower = key.to_lowercase();
                     let hidden = [
                         "password", "secret", "token", "key", "pin", "ssn", "passport", "license",
@@ -198,7 +216,7 @@ pub fn import(raw: &str) -> Imported {
                     .map(|a| {
                         a.iter()
                             .map(|u| s(Some(u)))
-                            .filter(|u| !u.is_empty())
+                            .filter(|u| !has_no_visible_characters(u))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -217,7 +235,12 @@ pub fn import(raw: &str) -> Imported {
                     }
                     username
                 };
-                e.password = Some(s(c.get("password")));
+                let pw = s(c.get("password"));
+                e.password = if has_no_visible_characters(&pw) {
+                    None
+                } else {
+                    Some(pw)
+                };
                 e.url = urls.first().cloned().unwrap_or_default();
                 let chosen_totp =
                     normalize_totp(&first_nonempty(&[s(c.get("totpUri")), proton_totp.clone()]));
@@ -235,6 +258,11 @@ pub fn import(raw: &str) -> Imported {
             Some("note") => {
                 e.category = Category::Note;
                 let content_note = s(c.get("note"));
+                let content_note = if has_no_visible_characters(&content_note) {
+                    String::new()
+                } else {
+                    content_note
+                };
                 e.notes = if !content_note.is_empty() && !note.is_empty() && content_note != note {
                     format!("{content_note}\n\n{note}")
                 } else {
@@ -247,25 +275,25 @@ pub fn import(raw: &str) -> Imported {
                 e.category = Category::Card;
                 extra.extend(hidden_totp);
                 e.custom_fields = extra;
-                e.cardholder_name = s(c.get("cardholderName"));
-                e.card_number = s(c.get("number"));
+                e.cardholder_name = vis(s(c.get("cardholderName")));
+                e.card_number = vis(s(c.get("number")));
                 e.card_expiry = Some(normalize_expiry(&s(c.get("expirationDate"))));
-                e.card_cvv = Some(s(c.get("verificationNumber")));
-                e.card_pin = Some(s(c.get("pin")));
+                e.card_cvv = Some(vis(s(c.get("verificationNumber"))));
+                e.card_pin = Some(vis(s(c.get("pin"))));
             }
             Some("identity") => {
                 e.category = Category::Identity;
                 let mut fields = extra;
                 fields.extend(hidden_totp);
                 for (label, key) in [("Birthdate", "birthdate"), ("Company", "company")] {
-                    let v = s(c.get(key));
+                    let v = vis(s(c.get(key)));
                     if !v.is_empty() {
                         fields.push(field(label, v, false));
                     }
                 }
-                let passport = s(c.get("passportNumber"));
-                let ssn = s(c.get("socialSecurityNumber"));
-                let license = s(c.get("licenseNumber"));
+                let passport = vis(s(c.get("passportNumber")));
+                let ssn = vis(s(c.get("socialSecurityNumber")));
+                let license = vis(s(c.get("licenseNumber")));
                 if !passport.is_empty() && !ssn.is_empty() {
                     fields.push(field("SSN", ssn.clone(), true));
                 }
@@ -274,9 +302,9 @@ pub fn import(raw: &str) -> Imported {
                     fields.push(field("License Number", license, true));
                 }
                 e.custom_fields = fields;
-                e.full_name = s(c.get("fullName"));
-                e.email = s(c.get("email"));
-                e.phone = s(c.get("phoneNumber"));
+                e.full_name = vis(s(c.get("fullName")));
+                e.email = vis(s(c.get("email")));
+                e.phone = vis(s(c.get("phoneNumber")));
                 e.address = [
                     "streetAddress",
                     "city",
@@ -285,7 +313,7 @@ pub fn import(raw: &str) -> Imported {
                     "countryOrRegion",
                 ]
                 .iter()
-                .map(|k| s(c.get(*k)))
+                .map(|k| vis(s(c.get(*k))))
                 .filter(|v| !v.is_empty())
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -302,7 +330,11 @@ pub fn import(raw: &str) -> Imported {
         }
         entries.push(e);
     }
-    Ok(ImportResult { entries, skipped })
+    Ok(ImportResult {
+        entries,
+        skipped,
+        warnings,
+    })
 }
 
 #[cfg(test)]
@@ -344,7 +376,8 @@ mod tests {
             .custom_fields
             .iter()
             .any(|f| f.label == "organization" && f.value == "Example"));
-        assert!(r.skipped.iter().any(|s| s.contains("passkey")));
+        assert!(r.skipped.is_empty());
+        assert!(r.warnings.iter().any(|s| s.contains("passkey")));
     }
 
     #[test]
@@ -417,5 +450,53 @@ mod tests {
             .iter()
             .any(|f| f.value == "JBSWY3DPEHPK3PXP" && !f.hidden));
         assert!(e.custom_fields.iter().any(|f| f.value == "hello"));
+    }
+
+    #[test]
+    fn invisible_only_login_fields_land_empty() {
+        let data = json!({"vaults": {"v1": {"name": "\u{200b}", "items": [
+            {"data": {"type": "login", "metadata": {"name": "\u{200b}", "note": "\u{200c}"},
+              "content": {"itemUsername": "\u{200c}", "password": "\u{200b}\u{200b}",
+                          "urls": ["\u{200b}"]}}}
+        ]}}});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.title, "Imported Item");
+        assert!(e.username.is_empty());
+        assert!(e.password.is_none());
+        assert!(e.url.is_empty());
+        assert!(e.notes.is_empty());
+        assert!(e.tags.is_empty());
+    }
+
+    #[test]
+    fn invisible_only_card_and_identity_fields_land_empty() {
+        let data = json!({"items": [
+            {"data": {"type": "creditCard", "metadata": {"name": "Card", "note": ""},
+              "content": {"cardholderName": "\u{200c}", "number": "\u{200b}",
+                          "verificationNumber": "\u{200c}", "pin": "\u{200b}"}}},
+            {"data": {"type": "identity", "metadata": {"name": "Person", "note": ""},
+              "content": {"fullName": "\u{200c}", "email": "\u{200b}",
+                          "phoneNumber": "\u{200c}", "passportNumber": "\u{200b}",
+                          "socialSecurityNumber": "\u{200c}", "licenseNumber": "\u{200b}",
+                          "birthdate": "\u{200c}", "company": "\u{200b}",
+                          "streetAddress": "\u{200c}", "city": "\u{200b}"}}}
+        ]});
+        let r = import(&data.to_string()).unwrap();
+        let card = &r.entries[0];
+        assert!(card.cardholder_name.is_empty());
+        assert!(card.card_number.is_empty());
+        assert!(card.card_cvv.as_deref().unwrap_or_default().is_empty());
+        assert!(card.card_pin.as_deref().unwrap_or_default().is_empty());
+        let id = &r.entries[1];
+        assert!(id.full_name.is_empty());
+        assert!(id.email.is_empty());
+        assert!(id.phone.is_empty());
+        assert!(id.address.is_empty());
+        assert!(id.id_number.is_empty());
+        assert!(!id.custom_fields.iter().any(|f| f.label == "Birthdate"
+            || f.label == "Company"
+            || f.label == "SSN"
+            || f.label == "License Number"));
     }
 }

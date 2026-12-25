@@ -74,6 +74,15 @@ static LAST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 #[cfg(test)]
 static TEST_CLIPBOARD: Mutex<Option<String>> = Mutex::new(None);
 
+/// Clipboard tests (here and in `service`) share one
+/// process-global clipboard and one tracking slot: serialize
+/// them, or a parallel test's copy lands mid-assertion.
+#[cfg(test)]
+pub(crate) fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Test seams: simulate a write that lands the text and then
 /// fails (the Windows exclusion-format failure), and a clear
 /// that fails while the secret stays put.
@@ -681,7 +690,17 @@ pub fn clear_clipboard() {
 /// for the next sweep; a poisoned mutex is recovered via
 /// `into_inner()`.
 pub fn clear_tracked_secret() {
-    clear_tracked_secret_inner(false);
+    clear_tracked_secret_inner(false, None);
+}
+
+/// Clear the tracked secret only if it is exactly `expected`.
+/// The copy-after-lock recheck in `service` uses this: a copy
+/// that landed while a lock/erase raced it must come straight
+/// back off the clipboard, but a newer copy (different value,
+/// possibly from a fresh unlock) must not be wiped by the
+/// stale copy's cleanup.
+pub fn clear_tracked_secret_if(expected: &str) {
+    clear_tracked_secret_inner(false, Some(expected));
 }
 
 /// Final sweep on process exit. A failed clear cannot hand off
@@ -690,7 +709,7 @@ pub fn clear_tracked_secret() {
 /// secret is still tracked.
 pub fn clear_tracked_secret_final() {
     for attempt in 0..5 {
-        clear_tracked_secret_inner(true);
+        clear_tracked_secret_inner(true, None);
         let still_tracked = LAST_SECRET
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -704,7 +723,7 @@ pub fn clear_tracked_secret_final() {
     }
 }
 
-fn clear_tracked_secret_inner(final_sweep: bool) {
+fn clear_tracked_secret_inner(final_sweep: bool, expected: Option<&str>) {
     // Wait out any in-flight copy first (bounded): sweeping
     // mid-copy could wipe a same-value re-copy whose TTL just
     // restarted, or miss the new secret entirely. After the
@@ -730,6 +749,14 @@ fn clear_tracked_secret_inner(final_sweep: bool) {
         let Some(tracked) = tracked else {
             return;
         };
+        // Scoped sweep (`clear_tracked_secret_if`): a tracked
+        // value that is not the caller's copy belongs to a
+        // newer copy — leave it and its tracking alone.
+        if let Some(expected) = expected {
+            if !clipboard_eq(tracked.as_bytes(), expected.as_bytes()) {
+                return;
+            }
+        }
         match clipboard_holds_state(tracked.as_bytes()) {
             Holds::Yes => {
                 if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen || copy_inflight() {
@@ -772,17 +799,10 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Clipboard tests share one process-global clipboard and
-    /// one tracking slot: serialize them, or a parallel test's
-    /// copy lands mid-assertion. The guard is held across the
-    /// sleeps; a stale reaper from an earlier test is harmless
-    /// — its generation is stale by then, so it stands down
-    /// before touching anything.
-    fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-        static SERIAL: Mutex<()> = Mutex::new(());
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
+    // `lock_tests` (shared with `service` tests) is held
+    // across the sleeps; a stale reaper from an earlier test
+    // is harmless — its generation is stale by then, so it
+    // stands down before touching anything.
     fn reset() {
         TEST_FAIL_WRITE_AFTER_SET.store(false, std::sync::atomic::Ordering::SeqCst);
         TEST_FAIL_CLEAR.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -951,6 +971,21 @@ mod tests {
         assert_eq!(clip_now().as_deref(), Some("same-placeholder"));
         clear_tracked_secret();
         assert_eq!(clip_now(), None);
+    }
+
+    #[test]
+    fn clear_tracked_secret_if_only_clears_its_own_copy() {
+        let _g = lock_tests();
+        reset();
+        copy_secret("ours-placeholder", Duration::from_secs(60)).unwrap();
+        // A stale copy's cleanup must not wipe a newer copy.
+        clear_tracked_secret_if("someone-elses-placeholder");
+        assert_eq!(clip_now().as_deref(), Some("ours-placeholder"));
+        assert!(LAST_SECRET.lock().unwrap().is_some());
+        // Its own copy comes straight off, tracking dropped.
+        clear_tracked_secret_if("ours-placeholder");
+        assert_eq!(clip_now(), None);
+        assert!(LAST_SECRET.lock().unwrap().is_none());
     }
 
     #[test]

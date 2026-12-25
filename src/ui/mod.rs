@@ -16,6 +16,7 @@ pub mod notices;
 pub mod prefs;
 pub mod style;
 pub mod titlebar;
+pub mod update_ui;
 pub mod vault;
 pub mod widgets;
 

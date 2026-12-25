@@ -74,9 +74,19 @@ pub fn parse_algorithm(raw: &str) -> Result<Algorithm> {
 /// silently produce wrong codes forever. Anything else outside
 /// the base32 alphabet still fails decoding below.
 pub fn sanitize_secret(raw: &str) -> String {
+    // A BOM (U+FEFF) or zero-width space (U+200B) pasted in from
+    // a web page is not `is_whitespace`, so it is dropped
+    // explicitly — same rule as `logic::totp_input::clean_secret`,
+    // which must stay in lockstep with this function. Both drop
+    // the full invisible paste-mark set (`is_invisible_paste_mark`,
+    // the same set the editor refuses in URLs): a soft hyphen,
+    // bidi control or variation selector pasted into a secret
+    // used to fail validation and never generate a code.
     let compact: String = raw
         .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
+        .filter(|c| {
+            !c.is_whitespace() && *c != '-' && !crate::logic::validate::is_invisible_paste_mark(*c)
+        })
         .collect();
     compact
         .trim_end_matches('=')
@@ -314,6 +324,31 @@ mod tests {
         let (code, _, _) = code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("code");
         assert_eq!(code.len(), 6);
         assert!(code.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn sanitize_secret_drops_full_invisible_paste_mark_set() {
+        // Engine side of the validator's clean_secret: the same
+        // full set, so a secret that validates also generates.
+        assert_eq!(
+            sanitize_secret("JBSW\u{00ad}Y3DPEHPK3PXP"),
+            "JBSWY3DPEHPK3PXP"
+        );
+        assert_eq!(
+            sanitize_secret("JBSW\u{202a}Y3DPEHPK3PXP"),
+            "JBSWY3DPEHPK3PXP"
+        );
+        assert_eq!(
+            sanitize_secret("JBSW\u{200c}Y3DPEHPK3PXP"),
+            "JBSWY3DPEHPK3PXP"
+        );
+        assert_eq!(
+            sanitize_secret("JBSW\u{fe0f}Y3DPEHPK3PXP"),
+            "JBSWY3DPEHPK3PXP"
+        );
+        let (code, _, _) =
+            code_with_params("JBSW\u{00ad}Y3DPEHPK3PXP", 30, 6, "SHA1").expect("code");
+        assert_eq!(code.len(), 6);
     }
 
     #[test]

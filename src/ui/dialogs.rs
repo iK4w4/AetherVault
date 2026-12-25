@@ -3,7 +3,9 @@
 //! credential prompt (master password, or recovery key where
 //! allowed) whose check runs in the backend.
 
-use eframe::egui::{self, Context, Frame, Id, Key, Margin, Modal, ScrollArea, Shape, Ui};
+use eframe::egui::{
+    self, Context, Frame, Id, Key, Margin, Modal, Role, ScrollArea, Sense, Shape, Ui,
+};
 
 use super::fonts::{sans, Weight};
 use super::icons::Icon;
@@ -12,6 +14,15 @@ use super::neu::{self, Depth};
 use super::style::Theme;
 use super::widgets::button::{Button, Kind};
 use super::widgets::field::{self, Field};
+use super::widgets::name_widget;
+
+/// What a screen reader hears for a dialog title. The title is
+/// painted as a galley, so without this a screen-reader user
+/// tabbing into a dialog — a destructive confirm most of all —
+/// never hears what the dialog is for.
+pub fn title_accessible_text(title: &str) -> String {
+    format!("Dialog: {title}")
+}
 
 /// The one word that confirms a destructive action, everywhere.
 pub const CONFIRM_WORD: &str = "CONFIRM";
@@ -110,7 +121,27 @@ pub fn title_row(ui: &mut Ui, th: &Theme, icon: Icon, title: &str, danger: bool)
         let text_w = ui.available_width().max(80.0);
         let g = super::widgets::wrap_galley(ui, title, sans(18.0, Weight::Bold), th.text, text_w);
         let h = g.size().y.max(layout::ICON_BTN_L);
-        let (trect, _) = ui.allocate_exact_size(egui::vec2(text_w, h), egui::Sense::hover());
+        let (trect, title_resp) = ui.allocate_exact_size(
+            egui::vec2(text_w, h),
+            // Focusable only when a screen reader is on, like
+            // the clipboard pill and the 2FA card: otherwise the
+            // title stays out of the tab order.
+            if ui.memory(|mem| mem.options.screen_reader) {
+                Sense::focusable_noninteractive()
+            } else {
+                Sense::hover()
+            },
+        );
+        // The title is painter-only, so without this a screen
+        // reader never hears what the dialog is — including a
+        // destructive confirm, whose CONFIRM field announces
+        // only its own hint.
+        name_widget(
+            &title_resp,
+            Role::Label,
+            true,
+            &title_accessible_text(title),
+        );
         ui.painter().galley(
             egui::pos2(trect.left(), trect.center().y - g.size().y / 2.0),
             g,
@@ -499,4 +530,21 @@ pub fn credential(
         st.clear();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_accessible_text_names_the_dialog() {
+        assert_eq!(
+            title_accessible_text("Delete Forever?"),
+            "Dialog: Delete Forever?"
+        );
+        assert_eq!(
+            title_accessible_text("Save Your Recovery Key"),
+            "Dialog: Save Your Recovery Key"
+        );
+    }
 }

@@ -74,6 +74,9 @@ pub enum VaultEvent {
     HideToTray,
     /// The vault was erased (credential verified in the backend).
     Erased,
+    CheckUpdates,
+    OpenUpdate,
+    ToggleUpdateCheck(bool),
 }
 
 enum PendingConfirm {
@@ -81,14 +84,79 @@ enum PendingConfirm {
     EmptyTrash,
 }
 
-/// What the visible-row order depends on.
+/// What the visible-row order depends on. `year_month` rides
+/// along because search terms like "expired"/"expiring" are
+/// baked into the index from the current month: a cached row
+/// order from last month would keep answering with last
+/// month's expiry state.
 #[derive(PartialEq)]
 struct VisibleKey {
     generation: u64,
+    year_month: (u32, u32),
     section: Section,
     tag: Option<String>,
     search: String,
     sort_recent: bool,
+}
+
+/// The search-index rebuild key: vault generation AND current
+/// month. The index bakes in month-dependent terms ("expired",
+/// "expiring soon"), so a month rollover with no vault change
+/// must still rebuild it.
+fn index_rebuild_key(generation: u64, year_month: (u32, u32)) -> (u64, u32, u32) {
+    (generation, year_month.0, year_month.1)
+}
+
+/// Zero every string an entry holds — title/url/email/etc.,
+/// tags, custom-field labels+values, password history, the
+/// unknown-category raw value and both `rest` maps (unknown
+/// fields can carry secrets too). `VaultEntry`'s Drop does the
+/// same; wiping explicitly before the drop keeps the lock path
+/// from depending on drop order alone.
+pub(crate) fn wipe_entry(e: &mut VaultEntry) {
+    for s in [
+        &mut e.id,
+        &mut e.title,
+        &mut e.notes,
+        &mut e.username,
+        &mut e.url,
+        &mut e.cardholder_name,
+        &mut e.card_number,
+        &mut e.full_name,
+        &mut e.email,
+        &mut e.phone,
+        &mut e.address,
+        &mut e.id_number,
+    ] {
+        crate::ui::wipe(s);
+    }
+    for s in [
+        e.password.as_mut(),
+        e.totp_secret.as_mut(),
+        e.card_expiry.as_mut(),
+        e.card_cvv.as_mut(),
+        e.card_pin.as_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        crate::ui::wipe(s);
+    }
+    e.tags.iter_mut().for_each(crate::ui::wipe);
+    for f in &mut e.custom_fields {
+        crate::ui::wipe(&mut f.id);
+        crate::ui::wipe(&mut f.label);
+        crate::ui::wipe(&mut f.value);
+        crate::model::json::wipe_map(&mut f.rest);
+    }
+    for h in &mut e.password_history {
+        crate::ui::wipe(&mut h.password);
+        crate::model::json::wipe_map(&mut h.rest);
+    }
+    if let Some(raw) = &mut e.unknown_category {
+        crate::model::json::wipe_value(raw);
+    }
+    crate::model::json::wipe_map(&mut e.rest);
 }
 
 pub struct Vault {
@@ -101,7 +169,7 @@ pub struct Vault {
     sort_recent: bool,
     index: Vec<Indexed>,
     generation: u64,
-    indexed_generation: u64,
+    indexed_key: (u64, u32, u32),
     report: Option<Arc<HealthReport>>,
     report_generation: u64,
     audit_job: Job<(u64, HealthReport)>,
@@ -146,7 +214,7 @@ impl Vault {
             sort_recent: true,
             index: Vec::new(),
             generation: 1,
-            indexed_generation: 0,
+            indexed_key: (0, 0, 0),
             report: None,
             report_generation: 0,
             audit_job: Job::default(),
@@ -178,44 +246,51 @@ impl Vault {
     /// report, detail/editor residue, and the view caches.
     pub fn wipe(&mut self) {
         for e in &mut self.payload.entries {
-            for s in [
-                &mut e.notes,
-                &mut e.username,
-                &mut e.card_number,
-                &mut e.id_number,
-            ] {
-                crate::ui::wipe(s);
-            }
-            for s in [
-                e.password.as_mut(),
-                e.totp_secret.as_mut(),
-                e.card_cvv.as_mut(),
-                e.card_pin.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                crate::ui::wipe(s);
-            }
-            for h in &mut e.password_history {
-                crate::ui::wipe(&mut h.password);
-            }
-            for f in &mut e.custom_fields {
-                crate::ui::wipe(&mut f.value);
-            }
+            wipe_entry(e);
         }
         self.payload.entries.clear();
+        self.payload.entries.shrink_to_fit();
+        crate::model::json::wipe_map(&mut self.payload.rest);
+        crate::model::json::wipe_map(&mut self.payload.settings.rest);
+        crate::ui::wipe(&mut self.payload.settings.palette);
+        // The search index holds entry text: zero it explicitly.
+        for indexed in &mut self.index {
+            indexed.wipe();
+        }
         self.index.clear();
         self.index.shrink_to_fit();
-        self.indexed_generation = 0;
+        self.indexed_key = (0, 0, 0);
         self.report = None;
         self.report_generation = 0;
+        // Reset the audit job: its worker holds a clone of every
+        // entry, and a result landing after lock must never be
+        // polled into the next session. Dropping the receiver
+        // makes the worker's send fail and its entry clone drop
+        // (zeroizing) with the thread.
+        self.audit_job = Job::default();
         self.audit_ui = audit::AuditState::default();
         self.detail.clear();
         self.counts_cache = None;
+        // Cache keys carry the search text / tag: wipe before drop.
+        if let Some((key, _)) = self.visible_cache.as_mut() {
+            crate::ui::wipe(&mut key.search);
+            if let Some(tag) = key.tag.as_mut() {
+                crate::ui::wipe(tag);
+            }
+        }
         self.visible_cache = None;
-        self.tags_cache = None;
+        if let Some((_, tags)) = self.tags_cache.take() {
+            if let Ok(mut tags) = Arc::try_unwrap(tags) {
+                tags.iter_mut().for_each(crate::ui::wipe);
+            }
+        }
+        if let Some(s) = self.selected.as_mut() {
+            crate::ui::wipe(s);
+        }
         self.selected = None;
+        if let Some(s) = self.tag.as_mut() {
+            crate::ui::wipe(s);
+        }
         self.tag = None;
         self.confirm = None;
         self.confirm_state = ConfirmState::default();
@@ -226,6 +301,11 @@ impl Vault {
             ed.wipe();
         }
         self.editor = None;
+        // The undo copy is a whole entry: wipe it like one,
+        // not just drop the Option.
+        if let Some(e) = self.undo_edit.as_mut() {
+            wipe_entry(e);
+        }
         self.undo_edit = None;
         // Never drop the only copy of a rotated key on lock:
         // park it in the hold; it re-presents on next unlock
@@ -235,6 +315,17 @@ impl Vault {
         }
         self.rotated_key = None;
         crate::ui::wipe(&mut self.search);
+    }
+
+    /// Work that locking would wipe: a dirty editor, a settings
+    /// form, a confirm, an audit merge, or a rotated key still
+    /// on screen. An update install waits for none of these.
+    pub fn has_unsaved_work(&self) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.dirty())
+            || self.settings.modal_open()
+            || self.confirm.is_some()
+            || self.rotated_key.is_some()
+            || self.audit_ui.modal_open()
     }
 
     fn clipboard_secs(&self) -> u64 {
@@ -306,14 +397,15 @@ impl Vault {
     }
 
     fn ensure_index(&mut self) {
-        if self.indexed_generation != self.generation {
+        let key = index_rebuild_key(self.generation, crate::logic::card::current_year_month());
+        if self.indexed_key != key {
             self.index = self
                 .payload
                 .entries
                 .iter()
                 .map(search::index_entry)
                 .collect();
-            self.indexed_generation = self.generation;
+            self.indexed_key = key;
         }
     }
 
@@ -343,8 +435,10 @@ impl Vault {
     /// Cached: the filter/sort/search runs only when the vault or
     /// the view state changed, not every frame.
     fn visible(&mut self) -> Vec<usize> {
+        let year_month = crate::logic::card::current_year_month();
         let hit = self.visible_cache.as_ref().is_some_and(|(k, _)| {
             k.generation == self.generation
+                && k.year_month == year_month
                 && k.section == self.section
                 && k.tag == self.tag
                 && k.search == self.search
@@ -355,6 +449,7 @@ impl Vault {
             self.visible_cache = Some((
                 VisibleKey {
                     generation: self.generation,
+                    year_month,
                     section: self.section,
                     tag: self.tag.clone(),
                     search: self.search.clone(),
@@ -472,6 +567,7 @@ impl Vault {
         self.editor = Some(editor::Editor::new(entry, cat, prefill));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -480,6 +576,7 @@ impl Vault {
         notices: &mut Notices,
         prefs: &mut Prefs,
         toast_action: Option<ToastAction>,
+        update_status: &crate::update::UpdateStatus,
     ) -> Option<VaultEvent> {
         let ctx = ui.ctx().clone();
         self.look = Some((prefs.dark, prefs.palette.clone(), prefs.zoom));
@@ -675,6 +772,7 @@ impl Vault {
                     svc,
                     via,
                     &self.strength,
+                    update_status,
                 ) {
                     if let Some(e) = self.settings_action(a, svc, notices, prefs) {
                         event = Some(e);
@@ -1081,6 +1179,9 @@ impl Vault {
             S::ExportCsv => self.export_csv(svc, notices),
             S::Erased => return Some(VaultEvent::Erased),
             S::Notify(m) => notices.toast(m),
+            S::CheckUpdates => return Some(VaultEvent::CheckUpdates),
+            S::OpenUpdate => return Some(VaultEvent::OpenUpdate),
+            S::ToggleUpdateCheck(on) => return Some(VaultEvent::ToggleUpdateCheck(on)),
         }
         None
     }
@@ -1111,7 +1212,7 @@ impl Vault {
             return;
         }
         let csv = Zeroizing::new(crate::import::export::bitwarden_csv(&self.payload.entries));
-        match files::write_atomic(&path, csv.as_bytes()) {
+        match files::write_atomic_verified(&path, csv.as_bytes()) {
             Ok(()) => {
                 crate::log::line("plaintext CSV export written");
                 notices.toast(
@@ -1355,5 +1456,106 @@ impl Vault {
                 crate::autolock::clear_recovery_hold();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CustomField, HistoryItem};
+
+    #[test]
+    fn index_rebuild_key_changes_with_the_month() {
+        // "expired"/"expiring" terms are baked into the index
+        // from the current month, so the same generation in a
+        // new month must rebuild; within a month it must not.
+        assert_eq!(index_rebuild_key(7, (2026, 12)), (7, 2026, 12));
+        assert_ne!(
+            index_rebuild_key(7, (2026, 12)),
+            index_rebuild_key(7, (2027, 1))
+        );
+        assert_ne!(
+            index_rebuild_key(7, (2026, 12)),
+            index_rebuild_key(8, (2026, 12))
+        );
+    }
+
+    #[test]
+    fn wipe_entry_zeroes_every_field_including_rest_maps() {
+        let mut e = VaultEntry::new(Category::Identity, 1);
+        e.title = "Title".into();
+        e.notes = "notes".into();
+        e.username = "user".into();
+        e.password = Some("pw".into());
+        e.url = "https://x.example.com".into();
+        e.totp_secret = Some("JBSWY3DPEHPK3PXP".into());
+        e.cardholder_name = "Ada".into();
+        e.card_number = "4111111111111111".into();
+        e.card_expiry = Some("12/28".into());
+        e.card_cvv = Some("321".into());
+        e.card_pin = Some("9876".into());
+        e.full_name = "Ada Lovelace".into();
+        e.email = "ada@example.com".into();
+        e.phone = "555".into();
+        e.address = "1 Street".into();
+        e.id_number = "P1".into();
+        e.tags = vec!["bank".into()];
+        e.custom_fields = vec![CustomField {
+            id: "f1".into(),
+            label: "Recovery".into(),
+            value: "secret".into(),
+            hidden: true,
+            rest: serde_json::json!({"future": "field-secret"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        }];
+        e.password_history = vec![HistoryItem {
+            password: "old-pw".into(),
+            changed_at: 1,
+            rest: serde_json::json!({"future": ["history-secret"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+        }];
+        e.unknown_category = Some(serde_json::json!("future-category"));
+        e.rest = serde_json::json!({"future": {"nested": "rest-secret"}})
+            .as_object()
+            .unwrap()
+            .clone();
+        wipe_entry(&mut e);
+        for s in [
+            &e.id,
+            &e.title,
+            &e.notes,
+            &e.username,
+            &e.url,
+            &e.cardholder_name,
+            &e.card_number,
+            &e.full_name,
+            &e.email,
+            &e.phone,
+            &e.address,
+            &e.id_number,
+        ] {
+            assert!(s.is_empty(), "{s:?}");
+        }
+        for s in [
+            e.password.as_deref(),
+            e.totp_secret.as_deref(),
+            e.card_expiry.as_deref(),
+            e.card_cvv.as_deref(),
+            e.card_pin.as_deref(),
+        ] {
+            assert_eq!(s, Some(""));
+        }
+        assert!(e.tags.iter().all(|t| t.is_empty()));
+        assert!(e.custom_fields[0].label.is_empty());
+        assert!(e.custom_fields[0].value.is_empty());
+        assert_eq!(e.custom_fields[0].rest["future"], "");
+        assert!(e.password_history[0].password.is_empty());
+        assert_eq!(e.password_history[0].rest["future"][0], "");
+        assert_eq!(e.unknown_category, Some(serde_json::json!("")));
+        assert_eq!(e.rest["future"]["nested"], "");
     }
 }

@@ -35,8 +35,11 @@ the Linux dependency graph, never the shipped Windows exe).
 CI runs the same checks on Windows and Linux, plus a release
 build whose exe version info must match `Cargo.toml`.
 
-Nothing is downloaded at runtime. Fonts, icons, the EFF word list
-and the 2FA domain list are compiled into the exe.
+Fonts, icons, the EFF word list and the 2FA domain list are
+compiled into the exe. At runtime the only download is the
+optional update check against GitHub releases (WinHTTP on
+Windows; other platforms report that updates install on Windows
+only).
 
 Never commit a vault: `vault.dat`, `vault.dat.bak`,
 `*.aevbackup`, `vault.throttle.json`, `.vault.*.tmp`,

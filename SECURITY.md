@@ -22,6 +22,23 @@ Download `AetherVault.exe` only from this repository's
 [releases](https://github.com/iK4w4/AetherVault/releases). Check
 the file against the fingerprint below before running it.
 
+The in-app updater does the same check automatically: it only
+downloads `AetherVault.exe` from this repository's release
+address for that version, and installs it only if its SHA-256
+matches the digest GitHub publishes with the release. That
+proves the download matches the release metadata — nothing
+more. The trust root is the GitHub account and this
+repository; a compromised account could publish a release
+whose published checksum matches a bad download, and the
+check would pass. There is no separate signing key. The
+previous version is kept beside the app and restored
+automatically if the new version never unlocks the vault.
+
+Release 2.2.0:
+
+- Size: 12,014,592 bytes
+- SHA-256: `cc2fedbdc6d1c96107c2474da5641c9e35ca8fbff5dc6f854294e71be499415a`
+
 Release 2.1.0:
 
 - Size: 11,650,048 bytes
@@ -90,9 +107,18 @@ Get-FileHash .\AetherVault.exe -Algorithm SHA256
 
 ## Scope notes
 
-AetherVault is fully offline: it makes no network connections and
-collects no telemetry. Your vault file (`vault.dat`) never leaves
-your device. Anyone with your master password (or your recovery
+AetherVault collects no telemetry. Its only network request is
+the update check, which is on by default (Settings, Security):
+at startup, a GET of the latest-release data from GitHub, plus
+the release download after you click Install update, checked
+against the SHA-256 GitHub publishes with the release before
+anything is replaced (see the trust note above). The requests
+carry a `User-Agent: AetherVault/<version>` header, so GitHub
+sees the app name, its version, and your IP address, as with
+any download. Turn the startup check off and it makes no
+network connections at all. Your vault file
+(`vault.dat`) never leaves your device, and an update never
+reads or changes it. Anyone with your master password (or your recovery
 key) and a copy of `vault.dat` can open your vault — protect both.
 Changing your password or recovery key protects the current files;
 an older vault copy kept elsewhere can still be opened with the

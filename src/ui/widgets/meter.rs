@@ -1,12 +1,26 @@
 //! The four-bar strength meter with its label line.
 
-use eframe::egui::{Pos2, Rect, Sense, Ui, Vec2};
+use eframe::egui::{Pos2, Rect, Role, Sense, Ui, Vec2};
 
 use super::super::fonts::{sans, Weight};
 use super::super::layout::space;
 use super::super::neu::{self, Depth};
 use super::super::style::Theme;
+use super::name_widget;
 use crate::logic::strength::Strength;
+
+/// What a screen reader announces for the meter. The bars and
+/// the label/feedback line are painted with the painter, not real
+/// widgets, so without this a screen reader sees nothing at all
+/// where a sighted user reads "Strong" — the one place the app
+/// tells the user whether their password is good enough.
+pub fn accessible_text(strength: Option<&Strength>) -> String {
+    match strength {
+        None => "Password strength: not entered yet.".to_string(),
+        Some(s) if s.feedback.is_empty() => format!("Password strength: {}.", s.label),
+        Some(s) => format!("Password strength: {}. {}", s.label, s.feedback),
+    }
+}
 
 pub fn meter(ui: &mut Ui, th: &Theme, strength: Option<&Strength>, compact: bool) {
     let width = ui.available_width().max(0.0);
@@ -20,7 +34,21 @@ pub fn meter(ui: &mut Ui, th: &Theme, strength: Option<&Strength>, compact: bool
         3 => th.accent,
         _ => th.success,
     };
-    let (bars, _) = ui.allocate_exact_size(Vec2::new(width, space::XS), Sense::hover());
+    let (bars, bars_resp) = ui.allocate_exact_size(
+        Vec2::new(width, space::XS),
+        // Focusable only when a screen reader is on, like the
+        // inline text widgets: otherwise the meter stays out of
+        // the tab order, as before.
+        if ui.memory(|mem| mem.options.screen_reader) {
+            Sense::focusable_noninteractive()
+        } else {
+            Sense::hover()
+        },
+    );
+    // The painted bars carry the whole reading — label plus
+    // feedback — so the meter is announced once, here, and the
+    // painted label row below is not named again.
+    name_widget(&bars_resp, Role::Label, true, &accessible_text(strength));
     let gap = space::XS;
     let bw = ((width - 3.0 * gap) / 4.0).max(0.0);
     for i in 0..4 {
@@ -57,4 +85,33 @@ pub fn meter(ui: &mut Ui, th: &Theme, strength: Option<&Strength>, compact: bool
     // Right-align the wrapped block as a whole.
     let x = (row.right() - fg.size().x).max(row.left() + lw + space::S);
     ui.painter().galley(Pos2::new(x, row.top()), fg, th.muted);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strength(score: u8, label: &'static str, feedback: &str) -> Strength {
+        Strength {
+            score,
+            label,
+            feedback: feedback.to_string(),
+        }
+    }
+
+    #[test]
+    fn accessible_text_names_label_and_feedback() {
+        // The painted meter is invisible to a screen reader, so
+        // this text is the whole announcement: label first, then
+        // the feedback the sighted user reads beside it.
+        assert_eq!(
+            accessible_text(Some(&strength(4, "Excellent", "Hard for anyone to guess."))),
+            "Password strength: Excellent. Hard for anyone to guess."
+        );
+        assert_eq!(
+            accessible_text(Some(&strength(0, "Very weak", ""))),
+            "Password strength: Very weak."
+        );
+        assert_eq!(accessible_text(None), "Password strength: not entered yet.");
+    }
 }

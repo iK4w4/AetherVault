@@ -20,7 +20,7 @@ use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
 use crate::ui::jobs::Job;
 use crate::ui::layout::{
-    space, BTN_H, BTN_H_S, FIELD_H, ICON, ICON_BTN_GLYPH, ICON_S, RADIUS_CTRL, RADIUS_S,
+    space, BTN_H, BTN_H_S, FIELD_H, ICON_BTN_GLYPH, ICON_S, RADIUS_CTRL, RADIUS_S, TARGET_MIN,
 };
 use crate::ui::neu::{self, Depth};
 use crate::ui::style::Theme;
@@ -137,46 +137,29 @@ impl Editor {
     /// Zero the secret-bearing strings before the editor is
     /// dropped on lock (draft + original + TOTP preview + prompt).
     pub fn wipe(&mut self) {
-        fn wipe_entry(e: &mut VaultEntry) {
-            for s in [
-                &mut e.notes,
-                &mut e.username,
-                &mut e.card_number,
-                &mut e.id_number,
-            ] {
-                wipe(s);
-            }
-            for s in [
-                e.password.as_mut(),
-                e.totp_secret.as_mut(),
-                e.card_cvv.as_mut(),
-                e.card_pin.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                wipe(s);
-            }
-            for h in &mut e.password_history {
-                wipe(&mut h.password);
-            }
-            for f in &mut e.custom_fields {
-                wipe(&mut f.value);
-            }
-        }
-        wipe_entry(&mut self.draft);
+        // The shared full-entry wipe (title/url/email/rest maps
+        // included), not a secret-fields-only subset.
+        super::wipe_entry(&mut self.draft);
         if let Some(e) = self.original.as_mut() {
-            wipe_entry(e);
+            super::wipe_entry(e);
         }
         if let Some((e, prev)) = self.pending.as_mut() {
-            wipe_entry(e);
+            super::wipe_entry(e);
             if let Some(p) = prev.as_mut() {
                 wipe(p);
             }
         }
+        self.pending = None;
+        self.original = None;
+        wipe(&mut self.tag_input);
+        wipe(&mut self.gen_error);
+        // Reset the verify job so a result landing after lock
+        // is never polled into the next session.
+        self.verify_job = Job::default();
         if let Some(p) = self.prompt.as_mut() {
             p.clear();
         }
+        self.prompt = None;
         self.totp.wipe();
     }
 
@@ -228,7 +211,7 @@ impl Editor {
     /// Unsaved work worth a discard warning: an existing entry
     /// that differs from the original, or a new entry with
     /// anything typed into it. An untouched editor closes quietly.
-    fn dirty(&self) -> bool {
+    pub(crate) fn dirty(&self) -> bool {
         if !self.tag_input.trim().is_empty() {
             return true;
         }
@@ -301,7 +284,7 @@ impl Editor {
             .tags
             .iter()
             .cloned()
-            .chain(self.tag_input.split(',').map(str::to_string))
+            .chain(validate::split_tags(&self.tag_input))
         {
             let t = t.trim().to_string();
             if !t.is_empty() && !tags.contains(&t) {
@@ -675,10 +658,17 @@ impl Editor {
             Category::Identity => self.identity_fields(ui, th),
             Category::Note => {
                 field::label(ui, th, "Notes");
-                Field::new("entry-notes", &mut self.draft.notes)
+                let out = Field::new("entry-notes", &mut self.draft.notes)
                     .hint("Recovery instructions, security questions, or private notes...")
                     .rows(10)
+                    .error(err(&self.errors, "notes").is_some())
                     .show(ui, th);
+                if out.changed {
+                    self.errors.retain(|(k, _)| *k != "notes");
+                }
+                if let Some(m) = err(&self.errors, "notes") {
+                    field::message(ui, th.danger, m);
+                }
             }
         }
         copy
@@ -734,6 +724,7 @@ impl Editor {
             Field::new("entry-password", &mut pw)
                 .hint("Enter or generate a password")
                 .password(&mut reveal)
+                .error(err(&self.errors, "password").is_some())
                 .mono()
                 .width(w)
                 .show(ui, th);
@@ -756,6 +747,9 @@ impl Editor {
             }
         });
         self.draft.password = Some(pw);
+        if let Some(m) = err(&self.errors, "password") {
+            field::message(ui, th.danger, m);
+        }
         if !self.gen_error.is_empty() {
             field::message(ui, th.danger, &self.gen_error);
         }
@@ -802,12 +796,21 @@ impl Editor {
                             ui,
                             th,
                             Id::unique("gen-words"),
+                            "Word count",
                             &mut self.gen_word_count,
                             3,
                             10,
                         );
                     } else {
-                        slider(ui, th, Id::unique("gen-len"), &mut self.gen_length, 8, 64);
+                        slider(
+                            ui,
+                            th,
+                            Id::unique("gen-len"),
+                            "Password length",
+                            &mut self.gen_length,
+                            8,
+                            64,
+                        );
                     }
                 });
             ui.painter().set(
@@ -853,6 +856,14 @@ impl Editor {
         }
         let trimmed = secret.trim().to_string();
         self.draft.totp_secret = Some(secret);
+        // The detail view (run 131), list (134) and search (133) already
+        // flag a site offering 2FA with no saved key, but the editor — where
+        // the key gets added — showed nothing. A hint, not an error: the
+        // save is not blocked. A saved (even broken) key shows no hint here;
+        // the 2FA card shows its own error then.
+        if let Some(hint) = crate::ui::vault::detail::totp_offer_hint(&self.draft) {
+            field::message(ui, th.muted, &hint);
+        }
         if !trimmed.is_empty() && totp_input::is_valid(&trimmed) {
             ui.add_space(space::S);
             if let Some(code) = self.totp.show_for_secret(ui, th, svc, &trimmed) {
@@ -865,9 +876,16 @@ impl Editor {
     fn card_fields(&mut self, ui: &mut Ui, th: &Theme) {
         let reveal = self.reveal_card;
         field::label(ui, th, "Cardholder Name");
-        Field::new("card-holder", &mut self.draft.cardholder_name)
+        let out = Field::new("card-holder", &mut self.draft.cardholder_name)
             .hint("ELENA VANCE")
+            .error(err(&self.errors, "cardholderName").is_some())
             .show(ui, th);
+        if out.changed {
+            self.errors.retain(|(k, _)| *k != "cardholderName");
+        }
+        if let Some(m) = err(&self.errors, "cardholderName") {
+            field::message(ui, th.danger, m);
+        }
         ui.add_space(space::M);
         let brand = card::detect_brand(&self.draft.card_number);
         ui.horizontal(|ui| {
@@ -963,13 +981,23 @@ impl Editor {
         if let Some(m) = err(&self.errors, "cardExpiry") {
             field::message(ui, th.danger, m);
         }
+        if let Some(w) = expiry_warning(&self.draft.card_expiry) {
+            field::message(ui, th.warning, w);
+        }
     }
 
     fn identity_fields(&mut self, ui: &mut Ui, th: &Theme) {
         field::label(ui, th, "Full Name");
-        Field::new("id-name", &mut self.draft.full_name)
+        let out = Field::new("id-name", &mut self.draft.full_name)
             .hint("ELENA VANCE")
+            .error(err(&self.errors, "fullName").is_some())
             .show(ui, th);
+        if out.changed {
+            self.errors.retain(|(k, _)| *k != "fullName");
+        }
+        if let Some(m) = err(&self.errors, "fullName") {
+            field::message(ui, th.danger, m);
+        }
         ui.add_space(space::M);
         field::label(ui, th, "Email");
         let out = Field::new("id-email", &mut self.draft.email)
@@ -984,21 +1012,42 @@ impl Editor {
         }
         ui.add_space(space::M);
         field::label(ui, th, "Phone");
-        Field::new("id-phone", &mut self.draft.phone)
+        let out = Field::new("id-phone", &mut self.draft.phone)
             .hint("+1 555 0100")
             .mono()
+            .error(err(&self.errors, "phone").is_some())
             .show(ui, th);
+        if out.changed {
+            self.errors.retain(|(k, _)| *k != "phone");
+        }
+        if let Some(m) = err(&self.errors, "phone") {
+            field::message(ui, th.danger, m);
+        }
         ui.add_space(space::M);
         field::label(ui, th, "Address");
-        Field::new("id-address", &mut self.draft.address)
+        let out = Field::new("id-address", &mut self.draft.address)
             .hint("Street, city, postal code")
+            .error(err(&self.errors, "address").is_some())
             .show(ui, th);
+        if out.changed {
+            self.errors.retain(|(k, _)| *k != "address");
+        }
+        if let Some(m) = err(&self.errors, "address") {
+            field::message(ui, th.danger, m);
+        }
         ui.add_space(space::M);
         field::label(ui, th, "ID / Passport Number");
-        Field::new("id-number", &mut self.draft.id_number)
+        let out = Field::new("id-number", &mut self.draft.id_number)
             .hint("Passport or national ID")
             .mono()
+            .error(err(&self.errors, "idNumber").is_some())
             .show(ui, th);
+        if out.changed {
+            self.errors.retain(|(k, _)| *k != "idNumber");
+        }
+        if let Some(m) = err(&self.errors, "idNumber") {
+            field::message(ui, th.danger, m);
+        }
     }
 
     fn extras(&mut self, ui: &mut Ui, th: &Theme) {
@@ -1043,9 +1092,9 @@ impl Editor {
                         );
                     let x = Rect::from_center_size(
                         Pos2::new(r.right() - space::S, r.center().y),
-                        Vec2::splat(ICON),
+                        Vec2::splat(TARGET_MIN),
                     );
-                    if Button::icon_only(Icon::X, ICON)
+                    if Button::icon_only(Icon::X, TARGET_MIN)
                         .kind(Kind::Ghost)
                         .icon_size(ICON_S - space::XXS)
                         .tooltip("Remove tag")
@@ -1068,14 +1117,9 @@ impl Editor {
             .show(ui, th);
         let commit = out.submitted || self.tag_input.contains(',');
         if commit {
-            for p in self
-                .tag_input
-                .split(',')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                if !self.draft.tags.iter().any(|t| t == p) {
-                    self.draft.tags.push(p.to_string());
+            for p in validate::split_tags(&self.tag_input) {
+                if !self.draft.tags.iter().any(|t| t == &p) {
+                    self.draft.tags.push(p);
                 }
             }
             self.tag_input.clear();
@@ -1166,14 +1210,49 @@ impl Editor {
         if let Some(i) = remove {
             self.draft.custom_fields.remove(i);
         }
+        if let Some(m) = err(&self.errors, "customField") {
+            field::message(ui, th.danger, m);
+        }
         if self.draft.category != Category::Note {
             ui.add_space(space::S);
             field::label(ui, th, "Notes");
-            Field::new("entry-notes", &mut self.draft.notes)
+            let out = Field::new("entry-notes", &mut self.draft.notes)
                 .hint("Recovery instructions, security questions, or private notes...")
                 .rows(5)
+                .error(err(&self.errors, "notes").is_some())
                 .show(ui, th);
+            if out.changed {
+                self.errors.retain(|(k, _)| *k != "notes");
+            }
+            if let Some(m) = err(&self.errors, "notes") {
+                field::message(ui, th.danger, m);
+            }
         }
+    }
+}
+
+/// Warning under the expiry field when the draft card is already
+/// expired, expires within the next two months, or is not a valid
+/// MM/YY date — the detail view (run 98) and the list row (run 100)
+/// flag expired cards, but the editor, where the user would fix it,
+/// showed nothing (run 102), and nothing anywhere flagged a card
+/// about to expire (run 104) or an invalid format (run 118: the
+/// save gate only speaks at save time). A warning, not an error:
+/// the save is not blocked, the card may just be kept for reference.
+fn expiry_warning(expiry: &Option<String>) -> Option<&'static str> {
+    let x = expiry.as_deref()?;
+    let (y, m) = card::current_year_month();
+    if card::expiry_is_expired(x, y, m) {
+        Some("This card has expired.")
+    } else if card::expiry_is_expiring_soon(x, y, m) {
+        Some("This card expires soon.")
+    } else if !x.is_empty() && !card::expiry_has_valid_format(x) {
+        // Unparseable input reads as not-expired above, so without
+        // this branch a draft "13/29" or "12/299" showed nothing
+        // until the save gate (valid_expiry) spoke at save time.
+        Some("This expiry date is not a valid MM/YY date.")
+    } else {
+        None
     }
 }
 
@@ -1248,5 +1327,65 @@ mod tests {
             ed.apply_verify(true),
             Some(EditorOutcome::Save { .. })
         ));
+    }
+
+    #[test]
+    fn editor_warns_when_the_draft_card_is_expired() {
+        // Expired (01/20) and live (12/99) bracket any real "now",
+        // so the test does not depend on the clock — same bracket
+        // the list-row test (run 100) uses.
+        assert_eq!(
+            expiry_warning(&Some("01/20".to_string())),
+            Some("This card has expired.")
+        );
+        assert_eq!(expiry_warning(&Some("12/99".to_string())), None);
+        assert_eq!(expiry_warning(&None), None);
+        // Expiring soon: built from the real clock, so it holds
+        // whatever "now" is — next month's expiry warns, the
+        // month after next warns, three months out does not.
+        let (y, m) = card::current_year_month();
+        let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+        let (fy, fm) = if m >= 10 { (y + 1, m - 9) } else { (y, m + 3) };
+        assert_eq!(
+            expiry_warning(&Some(format!("{:02}/{:02}", nm, ny % 100))),
+            Some("This card expires soon.")
+        );
+        assert_eq!(
+            expiry_warning(&Some(format!("{:02}/{:02}", fm, fy % 100))),
+            None
+        );
+        // Invalid format: the detail view (run 117), list (115),
+        // search (114) and audit (113) all flag it, but the editor
+        // — where the user would fix it — shows nothing until the
+        // save gate (valid_expiry) speaks at save time.
+        assert_eq!(
+            expiry_warning(&Some("13/29".to_string())),
+            Some("This expiry date is not a valid MM/YY date.")
+        );
+        assert_eq!(
+            expiry_warning(&Some("12/299".to_string())),
+            Some("This expiry date is not a valid MM/YY date.")
+        );
+        assert_eq!(
+            expiry_warning(&Some("28.12".to_string())),
+            Some("This expiry date is not a valid MM/YY date.")
+        );
+    }
+
+    #[test]
+    fn editor_hints_when_the_draft_site_offers_2fa_without_a_saved_key() {
+        // The shared hint (detail.rs, run 131) fed with the editor's own
+        // draft: github.com with no key typed hints, a saved key (valid or
+        // broken) does not, and a non-directory domain does not.
+        let mut ed = Editor::new(None, Category::Login, None);
+        ed.draft.url = "https://github.com".to_string();
+        assert!(crate::ui::vault::detail::totp_offer_hint(&ed.draft).is_some());
+        ed.draft.totp_secret = Some("JBSWY3DPEHPK3PXP".to_string());
+        assert!(crate::ui::vault::detail::totp_offer_hint(&ed.draft).is_none());
+        ed.draft.totp_secret = Some("JBSW!".to_string());
+        assert!(crate::ui::vault::detail::totp_offer_hint(&ed.draft).is_none());
+        ed.draft.totp_secret = None;
+        ed.draft.url = "https://example.com".to_string();
+        assert!(crate::ui::vault::detail::totp_offer_hint(&ed.draft).is_none());
     }
 }

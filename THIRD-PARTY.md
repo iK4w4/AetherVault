@@ -41,7 +41,7 @@ MIT / Apache-2.0 / BSD-style license. Why each one is there:
 | zxcvbn | the password strength meter |
 | unicode-normalization | NFKD folding so search matches accented text |
 | png | decoding the bundled icon for the window, logo and tray |
-| windows-sys (Windows) | the hand-written notification-area tray and its menu, clipboard sequence checks, native file dialogs, single instance, opening links, regional date format, Caps Lock state |
+| windows-sys (Windows) | the hand-written notification-area tray and its menu, clipboard sequence checks, native file dialogs, single instance, opening links, regional date format, Caps Lock state, the WinHTTP update check and download |
 | embed-resource (build only) | embedding the icon, manifest and version info in the exe |
 
 ## License texts and attributions

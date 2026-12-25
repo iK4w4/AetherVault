@@ -19,6 +19,12 @@ pub struct Prefs {
     pub palette: String,
     pub zoom: f64,
     pub settings_tab: u8,
+    /// Ask GitHub on startup whether a newer release exists.
+    /// Check-only: installing always needs the user's click.
+    pub update_check: bool,
+    /// Version the user answered Later to; the banner stays
+    /// quiet for it, Settings still shows the update.
+    pub update_dismissed: String,
     /// Keys this version does not know, kept verbatim so saving
     /// never throws away another version's preferences.
     extra: Map<String, Value>,
@@ -31,6 +37,8 @@ impl Default for Prefs {
             palette: DEFAULT_PALETTE.into(),
             zoom: ZOOM_DEFAULT,
             settings_tab: 0,
+            update_check: true,
+            update_dismissed: String::new(),
             extra: Map::new(),
         }
     }
@@ -86,6 +94,16 @@ impl Prefs {
                 p.settings_tab = (t.min(2)) as u8;
             }
         }
+        if let Some(v) = obj.remove("update_check") {
+            if let Some(on) = v.as_bool() {
+                p.update_check = on;
+            }
+        }
+        if let Some(v) = obj.remove("update_dismissed") {
+            if let Some(version) = v.as_str() {
+                p.update_dismissed = version.chars().take(32).collect();
+            }
+        }
         p.extra = obj;
         p
     }
@@ -96,14 +114,21 @@ impl Prefs {
         obj.insert("palette".into(), json!(self.palette));
         obj.insert("zoom".into(), json!(self.zoom));
         obj.insert("settings_tab".into(), json!(self.settings_tab));
+        obj.insert("update_check".into(), json!(self.update_check));
+        obj.insert("update_dismissed".into(), json!(self.update_dismissed));
         serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default()
     }
 
     /// Best effort: a read-only folder only costs the preference.
     /// Written to a temp file and renamed over the old one, so a
-    /// crash mid-write never leaves a half-written prefs file.
+    /// crash mid-write never leaves a half-written prefs file —
+    /// and read back and compared, so a bad landing is reported
+    /// as a failed save instead of silently resetting the theme
+    /// and palette to defaults on the next launch.
     pub fn save(&self) {
-        if crate::platform::files::write_atomic(&path(), self.to_json().as_bytes()).is_err() {
+        if crate::platform::files::write_atomic_verified(&path(), self.to_json().as_bytes())
+            .is_err()
+        {
             crate::log::line("preferences could not be saved");
         }
     }
@@ -157,9 +182,45 @@ mod tests {
     }
 
     #[test]
+    fn update_check_defaults_on_and_round_trips() {
+        assert!(Prefs::default().update_check);
+        let p = Prefs::parse(r#"{"update_check":false,"update_dismissed":"2.2.0"}"#);
+        assert!(!p.update_check);
+        assert_eq!(p.update_dismissed, "2.2.0");
+        let back = Prefs::parse(&p.to_json());
+        assert!(!back.update_check);
+        assert_eq!(back.update_dismissed, "2.2.0");
+        // A bad value costs only that field.
+        let bad = Prefs::parse(r#"{"update_check":"yes","update_dismissed":7}"#);
+        assert!(bad.update_check);
+        assert_eq!(bad.update_dismissed, "");
+    }
+
+    #[test]
     fn garbage_is_a_fresh_default() {
         let p = Prefs::parse("not json");
         assert_eq!(p.palette, "violet");
         assert!(!p.dark);
+    }
+
+    #[test]
+    fn save_round_trips_and_loads_back() {
+        // The save path is the test binary's directory; clean
+        // up before and after so no prefs file is left behind.
+        let _ = std::fs::remove_file(path());
+        let p = Prefs {
+            dark: true,
+            palette: "forest".to_string(),
+            zoom: 1.5,
+            settings_tab: 2,
+            ..Default::default()
+        };
+        p.save();
+        let back = Prefs::load();
+        assert!(back.dark);
+        assert_eq!(back.palette, "forest");
+        assert_eq!(back.zoom, 1.5);
+        assert_eq!(back.settings_tab, 2);
+        let _ = std::fs::remove_file(path());
     }
 }

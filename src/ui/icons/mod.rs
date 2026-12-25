@@ -138,6 +138,74 @@ impl Icon {
     fn is_brand(self) -> bool {
         matches!(self, Icon::Github | Icon::Telegram)
     }
+
+    /// Human-readable name for screen readers: the accessible name
+    /// of an icon-only button with no tooltip. The old fallback was
+    /// the Rust enum name ("EyeOff", "X"), which a screen reader
+    /// reads out verbatim — "Hide" and "Close" are what the user
+    /// actually hears now. A tooltip or label still wins over this.
+    pub fn accessible_name(self) -> &'static str {
+        match self {
+            Icon::KeyRound => "Key",
+            Icon::Star => "Favorite",
+            Icon::ShieldCheck => "Protected",
+            Icon::Globe => "Website",
+            Icon::FileText => "Note",
+            Icon::CreditCard => "Card",
+            Icon::UserCheck => "Username",
+            Icon::HeartPulse => "Health",
+            Icon::WandSparkles => "Generate",
+            Icon::Settings => "Settings",
+            Icon::Trash => "Delete",
+            Icon::Lock => "Lock",
+            Icon::Minimize => "Minimize",
+            Icon::Moon => "Dark mode",
+            Icon::Sun => "Light mode",
+            Icon::Plus => "Add",
+            Icon::Search => "Search",
+            Icon::X => "Close",
+            Icon::Tag => "Tag",
+            Icon::GitMerge => "Merge",
+            Icon::ArrowUpDown => "Sort",
+            Icon::Sparkles => "Improve",
+            Icon::Copy => "Copy",
+            Icon::Check => "Done",
+            Icon::Eye => "Show",
+            Icon::EyeOff => "Hide",
+            Icon::ExternalLink => "Open link",
+            Icon::PenLine => "Edit",
+            Icon::History => "History",
+            Icon::ChevronDown => "Expand",
+            Icon::ChevronUp => "Collapse",
+            Icon::RotateCcw => "Reset",
+            Icon::RefreshCw => "Regenerate",
+            Icon::SlidersHorizontal => "Options",
+            Icon::ArrowRight => "Next",
+            Icon::LoaderCircle => "Loading",
+            Icon::ShieldAlert => "Warning",
+            Icon::Download => "Download",
+            Icon::Upload => "Upload",
+            Icon::FileUp => "Import file",
+            Icon::Palette => "Appearance",
+            Icon::Shield => "Security",
+            Icon::Monitor => "System",
+            Icon::Minus => "Decrease",
+            Icon::Maximize => "Maximize",
+            Icon::ClipboardCheck => "Copied",
+            Icon::TriangleAlert => "Alert",
+            Icon::BellOff => "Mute notifications",
+            Icon::BellRing => "Notifications",
+            Icon::CircleCheck => "Success",
+            Icon::CopyCheck => "Copied",
+            Icon::ShieldOff => "Unprotected",
+            Icon::ClipboardPaste => "Paste",
+            Icon::Scissors => "Cut",
+            Icon::WholeWord => "Whole word",
+            Icon::ArrowLeft => "Back",
+            Icon::Github => "GitHub",
+            Icon::Telegram => "Telegram",
+        }
+    }
 }
 
 struct Geometry {
@@ -350,5 +418,34 @@ fn draw(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Icon;
+
+    #[test]
+    fn accessible_names_are_human_readable() {
+        // Every icon gets a non-empty name, and the ones whose
+        // Debug name leaked to screen readers before ("EyeOff",
+        // "X", "Check") now read as plain words.
+        assert_eq!(Icon::ALL.len(), 58);
+        for icon in Icon::ALL {
+            let name = icon.accessible_name();
+            assert!(!name.is_empty(), "{icon:?} has an empty accessible name");
+            assert!(
+                !name[1..].chars().any(char::is_uppercase)
+                    || name == "GitHub"
+                    || name == "Telegram",
+                "{icon:?} name {name:?} still looks like a code identifier"
+            );
+        }
+        assert_eq!(Icon::EyeOff.accessible_name(), "Hide");
+        assert_eq!(Icon::Eye.accessible_name(), "Show");
+        assert_eq!(Icon::X.accessible_name(), "Close");
+        assert_eq!(Icon::Trash.accessible_name(), "Delete");
+        assert_eq!(Icon::RefreshCw.accessible_name(), "Regenerate");
+        assert_eq!(Icon::ExternalLink.accessible_name(), "Open link");
     }
 }

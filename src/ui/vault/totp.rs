@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use eframe::egui::{Id, Pos2, Rect, Sense, Ui, Vec2};
+use eframe::egui::{Id, Pos2, Rect, Role, Sense, Ui, Vec2};
 
 use crate::logic::totp_input;
 use crate::service::{Service, TotpReading};
@@ -14,6 +14,7 @@ use crate::ui::layout::{self, space};
 use crate::ui::neu::{self, Depth};
 use crate::ui::style::Theme;
 use crate::ui::widgets::button::Button;
+use crate::ui::widgets::name_widget;
 use crate::ui::widgets::ring::ring;
 
 #[derive(Default)]
@@ -31,6 +32,40 @@ fn source_key(source: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut h);
     h.finish()
+}
+
+/// What a screen reader announces for the live code. The code,
+/// label and countdown are painted with the painter, not real
+/// widgets, so without this a screen reader sees nothing at all
+/// where a sighted user reads the code — the one value this card
+/// exists for.
+pub fn accessible_text(code: &str, remaining_secs: u64) -> String {
+    if remaining_secs == 1 {
+        format!("2FA sign-in code: {code}. 1 second left.")
+    } else {
+        format!("2FA sign-in code: {code}. {remaining_secs} seconds left.")
+    }
+}
+
+/// The setup-key error, painted in the error branch and announced
+/// to screen readers there. Only the fallback: when the engine
+/// returned a reason, its own plain-words message is painted
+/// instead (see `error_message`).
+const ERROR_MESSAGE: &str = "That 2FA setup key doesn't work. Open Edit and check it for typos.";
+
+/// What the error branch paints: the engine's own plain-words
+/// reason when there is one, the generic fallback when the reading
+/// never arrived. The service already maps every TOTP failure to a
+/// specific fix ("counter-based key", "missing the secret part",
+/// "too short", …), but the card discarded it and always showed the
+/// generic "check it for typos" — so a counter-based key and a
+/// mistyped secret looked identical, and the user had no way to
+/// know which fix to try.
+fn error_message(reading: &Option<Result<TotpReading, String>>) -> String {
+    match reading {
+        Some(Err(msg)) => msg.clone(),
+        _ => ERROR_MESSAGE.to_string(),
+    }
 }
 
 fn now_unix() -> u64 {
@@ -110,7 +145,17 @@ impl TotpView {
                 } else {
                     layout::LIST_ROW_H + space::XL
                 };
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(w, h),
+                    // Focusable only when a screen reader is on,
+                    // like the strength meter: otherwise the card
+                    // stays out of the tab order, as before.
+                    if ui.memory(|mem| mem.options.screen_reader) {
+                        Sense::focusable_noninteractive()
+                    } else {
+                        Sense::hover()
+                    },
+                );
                 neu::surface(
                     ui.painter(),
                     th,
@@ -158,6 +203,16 @@ impl TotpView {
                     "2FA Sign-In Code",
                     sans(12.0, Weight::Medium),
                     th.muted,
+                );
+                // The painted code carries the whole reading — code
+                // plus seconds left — so it is announced once,
+                // here, and the painted label/ring are not named
+                // again.
+                name_widget(
+                    &resp,
+                    Role::Label,
+                    true,
+                    &accessible_text(&shown, remaining),
                 );
                 let code_g = crate::ui::widgets::galley(
                     ui,
@@ -230,6 +285,7 @@ impl TotpView {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
             Some(Err(_)) | None => {
+                let message = error_message(&self.reading);
                 let retry_w =
                     crate::ui::widgets::galley(ui, "Retry", sans(12.0, Weight::SemiBold), th.text)
                         .size()
@@ -244,13 +300,23 @@ impl TotpView {
                         .max(80.0);
                 let msg = crate::ui::widgets::wrap_galley(
                     ui,
-                    "That 2FA setup key doesn't work. Open Edit and check it for typos.",
+                    &message,
                     sans(12.0, Weight::Regular),
                     th.danger,
                     text_w,
                 );
                 let row_h = (msg.size().y + 2.0 * space::S).max(layout::FIELD_H + space::XXS);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(w, row_h),
+                    if ui.memory(|mem| mem.options.screen_reader) {
+                        Sense::focusable_noninteractive()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                // The error is painted, not a real widget, so a
+                // screen reader would otherwise miss it entirely.
+                name_widget(&resp, Role::Label, true, &message);
                 neu::surface(
                     ui.painter(),
                     th,
@@ -289,5 +355,46 @@ impl TotpView {
             }
         }
         copy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessible_text_names_code_and_seconds_left() {
+        // The painted code is invisible to a screen reader, so
+        // this text is the whole announcement: the code as shown
+        // (spaced for reading) plus how long it lasts.
+        assert_eq!(
+            accessible_text("123 456", 18),
+            "2FA sign-in code: 123 456. 18 seconds left."
+        );
+        assert_eq!(
+            accessible_text("123 456", 1),
+            "2FA sign-in code: 123 456. 1 second left."
+        );
+        assert_eq!(
+            accessible_text("ABCDEF", 30),
+            "2FA sign-in code: ABCDEF. 30 seconds left."
+        );
+    }
+
+    #[test]
+    fn error_message_names_the_engine_reason() {
+        // The card used to paint the generic fallback for every
+        // failure, so a counter-based key and a mistyped secret
+        // looked identical. The engine's own plain-words reason
+        // is painted now; only a reading that never arrived falls
+        // back to the generic message.
+        let hotp = "That is a counter-based setup key, which AetherVault doesn't support. \
+            Use the time-based 2FA setup key from the site instead.";
+        assert_eq!(error_message(&Some(Err(hotp.to_string()))), hotp,);
+        assert_eq!(
+            error_message(&Some(Err("Vault is locked.".to_string()))),
+            "Vault is locked.",
+        );
+        assert_eq!(error_message(&None), ERROR_MESSAGE);
     }
 }

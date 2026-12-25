@@ -6,11 +6,12 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
+use eframe::egui::{self, Pos2, Rect, Role, ScrollArea, Sense, Ui, Vec2};
 
 use super::totp::TotpView;
 use crate::logic::card;
 use crate::logic::strength::StrengthCache;
+use crate::logic::validate::has_no_visible_characters;
 use crate::model::{Category, VaultEntry};
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
@@ -19,6 +20,7 @@ use crate::ui::neu::{self, Depth};
 use crate::ui::style::Theme;
 use crate::ui::widgets::button::{Button, Kind};
 use crate::ui::widgets::meter::meter;
+use crate::ui::widgets::name_widget;
 
 /// A revealed secret re-hides itself after this long.
 const REVEAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -317,6 +319,72 @@ pub fn empty(ui: &mut Ui, th: &Theme) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// True when the detail panel has nothing visible to show for the
+/// entry, so it renders the "this entry is empty" hint instead of
+/// blank rows. Fields holding only whitespace or invisible paste
+/// marks count as empty: an old-vault entry whose only content is
+/// such marks shows nothing the user can see, so the hint is the
+/// honest reading (the editor refuses new invisible-only values,
+/// but old vaults still carry them).
+/// Display text for a card expiry: flags an expired card, one
+/// expiring soon, and one whose format cannot be read, same wording the editor warning (run 104) uses —
+/// the detail view is where the card is actually read, and it only
+/// flagged expired (run 98) while the editor + search already
+/// flagged expiring-soon (runs 104–105).
+fn expiry_display(expiry: &str, year: u32, month: u32) -> String {
+    if card::expiry_is_expired(expiry, year, month) {
+        format!("{expiry} (expired)")
+    } else if card::expiry_is_expiring_soon(expiry, year, month) {
+        format!("{expiry} (expiring soon)")
+    } else if !expiry.is_empty() && !card::expiry_has_valid_format(expiry) {
+        format!("{expiry} (invalid expiry)")
+    } else {
+        expiry.to_string()
+    }
+}
+
+/// A login with no saved setup key whose site offers 2FA: the health
+/// audit flags it (NoTwoFactor), but the detail view — where the entry
+/// is actually read — said nothing about it. Same domain check as the
+/// audit; an entry with a saved (even invalid) key is not hinted,
+/// since the 2FA card already shows its setup-key error.
+/// Shared with the editor: the same hint, shown where the key gets added.
+/// Returns None when the entry already has a (valid or broken) key — the
+/// 2FA card shows its own error then — or the site is not in the 2FA Directory.
+pub(crate) fn totp_offer_hint(e: &VaultEntry) -> Option<String> {
+    if e.category != Category::Login || e.has_totp() {
+        return None;
+    }
+    let domain = crate::logic::audit::normalize_domain(&e.url)?;
+    if !crate::logic::audit::domain_supports_totp(&domain) {
+        return None;
+    }
+    Some(format!(
+        "{domain} offers 2FA sign-in codes, but you haven't saved a setup key here. Turn on 2FA on the site, then add the setup key to this entry."
+    ))
+}
+
+fn entry_is_visually_empty(e: &VaultEntry) -> bool {
+    has_no_visible_characters(&e.username)
+        && has_no_visible_characters(e.password())
+        && !e.has_totp()
+        && has_no_visible_characters(&e.url)
+        && has_no_visible_characters(&e.cardholder_name)
+        && has_no_visible_characters(&e.card_number)
+        && has_no_visible_characters(e.card_expiry.as_deref().unwrap_or(""))
+        && has_no_visible_characters(e.card_cvv.as_deref().unwrap_or(""))
+        && has_no_visible_characters(e.card_pin.as_deref().unwrap_or(""))
+        && has_no_visible_characters(&e.full_name)
+        && has_no_visible_characters(&e.email)
+        && has_no_visible_characters(&e.phone)
+        && has_no_visible_characters(&e.address)
+        && has_no_visible_characters(&e.id_number)
+        && e.custom_fields
+            .iter()
+            .all(|f| has_no_visible_characters(&f.label) && has_no_visible_characters(&f.value))
+        && has_no_visible_characters(&e.notes)
+}
+
 pub fn show(
     ui: &mut Ui,
     th: &Theme,
@@ -514,6 +582,33 @@ pub fn show(
                             }));
                         }
                         ui.add_space(space::S);
+                    } else if let Some(hint) = totp_offer_hint(e) {
+                        ui.add_space(space::XS);
+                        let g = crate::ui::widgets::wrap_galley(
+                            ui,
+                            &hint,
+                            sans(12.0, Weight::Regular),
+                            th.muted,
+                            (ui.available_width() - 2.0 * layout::CARD_PAD).max(40.0),
+                        );
+                        let (r, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), g.size().y),
+                            // Focusable only when a screen reader is on, like the
+                            // strength meter: otherwise the hint stays out of the
+                            // tab order, as before.
+                            if ui.memory(|mem| mem.options.screen_reader) {
+                                Sense::focusable_noninteractive()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
+                        // The hint is painter-only text, so a screen reader
+                        // never heard it — name the region with the hint
+                        // itself, announced once.
+                        name_widget(&resp, Role::Label, true, &hint);
+                        ui.painter()
+                            .galley(r.min + Vec2::new(layout::CARD_PAD, 0.0), g, th.muted);
+                        ui.add_space(space::S);
                     }
                     let mut url_row = Row::plain("Website URL", &e.url, "url");
                     url_row.url = crate::logic::validate::safe_href(&e.url);
@@ -528,20 +623,24 @@ pub fn show(
                     ));
                     let brand = card::detect_brand(&e.card_number);
                     let label = brand.map_or("Card Number".to_string(), |b| format!("{b} Number"));
-                    let mut num = Row::plain("", &e.card_number, "cardNumber")
-                        .secret(card::masked(&e.card_number));
+                    let flag = if card::number_is_invalid(&e.card_number) {
+                        " (invalid number)"
+                    } else {
+                        ""
+                    };
+                    let number = format!("{}{flag}", e.card_number);
+                    let mut num = Row::plain("", &number, "cardNumber")
+                        .secret(format!("{}{flag}", card::masked(&e.card_number)));
                     num.label = label;
                     push(row(ui, th, st, num));
+                    let expiry = e.card_expiry.as_deref().unwrap_or("");
+                    let (cy, cm) = card::current_year_month();
+                    let expiry = expiry_display(expiry, cy, cm);
                     push(row(
                         ui,
                         th,
                         st,
-                        Row::plain(
-                            "Expiry",
-                            e.card_expiry.as_deref().unwrap_or(""),
-                            "cardExpiry",
-                        )
-                        .mono(),
+                        Row::plain("Expiry", &expiry, "cardExpiry").mono(),
                     ));
                     let cvv = e.card_cvv.as_deref().unwrap_or("");
                     push(row(
@@ -663,22 +762,7 @@ pub fn show(
                     .galley(r.min + Vec2::new(layout::CARD_PAD, space::M), g, th.text);
                 ui.add_space(space::S);
             }
-            let empty = e.username.is_empty()
-                && e.password().is_empty()
-                && !e.has_totp()
-                && e.url.is_empty()
-                && e.cardholder_name.is_empty()
-                && e.card_number.is_empty()
-                && e.card_expiry.as_deref().unwrap_or("").is_empty()
-                && e.card_cvv.as_deref().unwrap_or("").is_empty()
-                && e.card_pin.as_deref().unwrap_or("").is_empty()
-                && e.full_name.is_empty()
-                && e.email.is_empty()
-                && e.phone.is_empty()
-                && e.address.is_empty()
-                && e.id_number.is_empty()
-                && e.custom_fields.is_empty()
-                && e.notes.is_empty();
+            let empty = entry_is_visually_empty(e);
             if empty {
                 let (r, _) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), layout::LIST_ROW_H + space::XS),
@@ -836,4 +920,82 @@ pub fn show(
             ui.add_space(space::M);
         });
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CustomField;
+
+    fn entry_with_invisible_only_fields() -> VaultEntry {
+        let mut e = VaultEntry::new(Category::Login, 0);
+        e.username = "\u{200b}\u{feff}".to_string();
+        e.password = Some("\u{200c}".to_string());
+        e.url = "\u{200b}".to_string();
+        e.custom_fields.push(CustomField {
+            id: "1".to_string(),
+            label: "\u{200b}".to_string(),
+            value: "\u{feff}".to_string(),
+            hidden: false,
+            rest: Default::default(),
+        });
+        e
+    }
+
+    #[test]
+    fn expiry_display_flags_expiring_soon() {
+        // Fixed Dec 2026 clock, so the cases never go stale.
+        assert_eq!(expiry_display("01/20", 2026, 12), "01/20 (expired)");
+        assert_eq!(expiry_display("12/26", 2026, 12), "12/26 (expiring soon)");
+        assert_eq!(expiry_display("02/27", 2026, 12), "02/27 (expiring soon)");
+        assert_eq!(expiry_display("03/27", 2026, 12), "03/27");
+        assert_eq!(expiry_display("12/99", 2026, 12), "12/99");
+        assert_eq!(expiry_display("", 2026, 12), "");
+        assert_eq!(expiry_display("13/29", 2026, 12), "13/29 (invalid expiry)");
+        assert_eq!(expiry_display("28.12", 2026, 12), "28.12 (invalid expiry)");
+    }
+
+    #[test]
+    fn totp_offer_hint_names_a_site_offering_2fa_without_a_saved_key() {
+        let mut no_key = VaultEntry::new(Category::Login, 0);
+        no_key.url = "https://github.com/login".to_string();
+        assert_eq!(
+            totp_offer_hint(&no_key),
+            Some(
+                "github.com offers 2FA sign-in codes, but you haven't saved a setup key here. Turn on 2FA on the site, then add the setup key to this entry."
+                    .to_string()
+            )
+        );
+        let mut other_site = VaultEntry::new(Category::Login, 0);
+        other_site.url = "https://example.com/login".to_string();
+        assert_eq!(totp_offer_hint(&other_site), None);
+        let mut with_key = VaultEntry::new(Category::Login, 0);
+        with_key.url = "https://github.com/login".to_string();
+        with_key.totp_secret = Some("JBSWY3DPEHPK3PXP".to_string());
+        assert_eq!(totp_offer_hint(&with_key), None);
+        let mut card = VaultEntry::new(Category::Card, 0);
+        card.url = "https://github.com/login".to_string();
+        assert_eq!(totp_offer_hint(&card), None);
+        let no_url = VaultEntry::new(Category::Login, 0);
+        assert_eq!(totp_offer_hint(&no_url), None);
+    }
+
+    #[test]
+    fn entry_of_only_invisible_characters_is_visually_empty() {
+        assert!(entry_is_visually_empty(&entry_with_invisible_only_fields()));
+        let blank = VaultEntry::new(Category::Login, 0);
+        assert!(entry_is_visually_empty(&blank));
+        let mut visible = VaultEntry::new(Category::Login, 0);
+        visible.username = "alice".to_string();
+        assert!(!entry_is_visually_empty(&visible));
+        let mut visible_custom = VaultEntry::new(Category::Login, 0);
+        visible_custom.custom_fields.push(CustomField {
+            id: "1".to_string(),
+            label: "PIN".to_string(),
+            value: "1234".to_string(),
+            hidden: false,
+            rest: Default::default(),
+        });
+        assert!(!entry_is_visually_empty(&visible_custom));
+    }
 }

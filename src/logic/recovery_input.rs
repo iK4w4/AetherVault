@@ -22,7 +22,11 @@ pub fn format_input(raw: &str) -> String {
         return clean;
     }
     let explicit_prefix = raw
-        .trim_start()
+        .trim_start_matches(|c: char| {
+            c.is_whitespace()
+                || super::validate::is_invisible_paste_mark(c)
+                || super::validate::is_combining_mark(c)
+        })
         .get(..4)
         .is_some_and(|p| p.eq_ignore_ascii_case("AEV-"));
     // A bare 24 characters starting with AEV is what
@@ -95,6 +99,36 @@ mod tests {
         assert_eq!(format_input(&formatted), formatted);
         let prefixed = format_input(&format!("AEV-{body}"));
         assert_eq!(prefixed, formatted);
+    }
+
+    #[test]
+    fn leading_invisible_mark_does_not_hide_explicit_prefix() {
+        // A recovery key pasted from a web page can carry a BOM,
+        // zero-width space or LRM before "AEV-"; trim_start does
+        // not strip those (not whitespace), so the prefix check
+        // missed and a truncated 24-char key was grouped as a
+        // bare body ("AEV2-U9MD-…") instead of the prefixed
+        // reading ("AEV-2U9M-…") the same key shows clean.
+        let clean = "AEV-2U9MDRN54LHADK8U836YE";
+        let expected = "AEV-2U9M-DRN5-4LHA-DK8U-836Y-E";
+        assert_eq!(format_input(clean), expected);
+        assert_eq!(format_input("\u{feff}AEV-2U9MDRN54LHADK8U836YE"), expected);
+        assert_eq!(format_input("\u{200b}AEV-2U9MDRN54LHADK8U836YE"), expected);
+        assert_eq!(format_input("\u{200e}AEV-2U9MDRN54LHADK8U836YE"), expected);
+    }
+
+    #[test]
+    fn leading_combining_mark_does_not_hide_explicit_prefix() {
+        // Same display bug run 23 closed for BOM/ZWSP/LRM, now for
+        // a leading combining mark (run 56's set): a pasted key
+        // carrying one before "AEV-" had its prefix missed, so a
+        // truncated 24-char key grouped as a bare body instead of
+        // the prefixed reading the same key shows clean.
+        let clean = "AEV-2U9MDRN54LHADK8U836YE";
+        let expected = "AEV-2U9M-DRN5-4LHA-DK8U-836Y-E";
+        assert_eq!(format_input("\u{301}AEV-2U9MDRN54LHADK8U836YE"), expected);
+        assert_eq!(format_input("\u{20d0}AEV-2U9MDRN54LHADK8U836YE"), expected);
+        assert_eq!(format_input(clean), expected);
     }
 
     #[test]

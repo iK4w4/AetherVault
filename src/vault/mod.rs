@@ -128,9 +128,9 @@ pub fn default_payload() -> Value {
     })
 }
 
-/// Master-password floor: at least 8 characters and not in
-/// the embedded common-password list. That is ALL the backend
-/// judges. Strength judgment lives in ONE place — the
+/// Master-password floor: at least 8 characters, not only
+/// whitespace, and not in the embedded common-password list.
+/// That is ALL the backend judges. Strength judgment lives in ONE place — the
 /// interface's zxcvbn gate, the same evaluation the strength
 /// meter shows — after the revamp's first build shipped a
 /// contradiction: the meter (zxcvbn) called a password
@@ -143,6 +143,23 @@ pub fn validate_master_password(pw: &str) -> Result<()> {
     if pw.chars().count() < 8 {
         return Err(VaultError::Validation(
             "Master password must be at least 8 characters.".into(),
+        ));
+    }
+    // All-whitespace is almost always an accident (pasted
+    // spaces, a stuck spacebar), not a password: zxcvbn scores
+    // it 0 and the UI gate would block it, but this backend is
+    // the last line — and the backup export has no zxcvbn gate
+    // at all — so refuse it here rather than letting eight
+    // spaces protect a vault. The same goes for invisible
+    // paste marks (zero-width space, BOM, …): none of them is
+    // whitespace, so `trim` misses them and eight of them
+    // cleared the floor while showing the user nothing they
+    // could retype. A password with real content plus
+    // surrounding spaces still passes; only a password with
+    // nothing in it is rejected.
+    if crate::logic::validate::has_no_visible_characters(pw) {
+        return Err(VaultError::Validation(
+            "Password can't be only spaces or invisible characters — type a password with letters or numbers.".into(),
         ));
     }
     // Argon2id does not save a password that is in every
@@ -1170,10 +1187,20 @@ impl VaultStore {
             // A crash between the primary landing and the backup
             // sync can leave a weak/old-format envelope in
             // `.bak` with no upgrade trigger left. Heal it here.
-            if !from_backup {
-                self.heal_stale_backup(session);
-            }
-            session.upgrade_note = fallback_warning;
+            // The heal warning must survive: assigning the
+            // fallback warning over it (the old shape) silently
+            // dropped the "delete vault.dat.bak" instruction
+            // exactly when the weak backup could not be healed.
+            let heal_warning = if from_backup {
+                None
+            } else {
+                self.heal_stale_backup(session)
+            };
+            session.upgrade_note = match (fallback_warning, heal_warning) {
+                (Some(fallback), Some(heal)) => Some(format!("{fallback} {heal}")),
+                (Some(fallback), None) => Some(fallback),
+                (None, heal) => heal,
+            };
             return;
         }
         // Parse the payload BEFORE mutating the session:
@@ -1270,13 +1297,24 @@ impl VaultStore {
 
     /// If `.bak` still holds an older-format or below-floor
     /// envelope while the primary is current, sync it to the
-    /// primary bytes. Best-effort with a plain note on failure:
-    /// a weak backup copy undoes slot strengthening.
-    fn heal_stale_backup(&self, session: &mut Session) {
+    /// primary bytes. Best-effort: returns the plain warning
+    /// for the caller to surface when the sync fails (a weak
+    /// backup copy undoes slot strengthening), instead of
+    /// writing `session.upgrade_note` itself — the caller owns
+    /// that field and must combine, never overwrite, warnings.
+    fn heal_stale_backup(&self, session: &Session) -> Option<String> {
+        self.heal_stale_backup_with(session, |bytes| self.sync_backup(bytes))
+    }
+
+    /// `heal_stale_backup` with the backup sync injected, so
+    /// tests can force the sync-failure warning branch.
+    fn heal_stale_backup_with(
+        &self,
+        session: &Session,
+        sync: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Option<String> {
         let bak = self.backup_path();
-        let Ok(bak_env) = self.read_envelope_from(&bak) else {
-            return;
-        };
+        let bak_env = self.read_envelope_from(&bak).ok()?;
         let stale = bak_env.version < session.version
             || (bak_env.password_slot.params.below_floor()
                 && !session.password_slot.params.below_floor())
@@ -1285,27 +1323,21 @@ impl VaultStore {
                 _ => false,
             };
         if !stale {
-            return;
+            return None;
         }
-        let Ok(bytes) = read_capped(&self.path, MAX_VAULT_BYTES) else {
-            return;
-        };
+        let bytes = read_capped(&self.path, MAX_VAULT_BYTES).ok()?;
         if bytes.len() as u64 > MAX_VAULT_BYTES {
-            return;
+            return None;
         }
         // Only sync bytes that provably belong to this session.
-        let Ok(primary) = parse_envelope(&bytes) else {
-            return;
-        };
+        let primary = parse_envelope(&bytes).ok()?;
         if assert_envelope_belongs_to(&primary, &session.master_key).is_err() {
-            return;
+            return None;
         }
-        if self.sync_backup(&bytes).is_err() {
-            session.upgrade_note = Some(
-                "The backup copy (vault.dat.bak) still holds older, weaker protection and could not be updated. Delete vault.dat.bak next to the app yourself."
-                    .to_string(),
-            );
-        }
+        sync(&bytes).is_err().then(|| {
+            "The backup copy (vault.dat.bak) still holds older, weaker protection and could not be updated. Delete vault.dat.bak next to the app yourself."
+                .to_string()
+        })
     }
 
     /// Rotate the current vault into `vault.dat.bak` (fsynced)
@@ -1671,7 +1703,7 @@ impl VaultStore {
     /// Create a brand-new vault AND persist it. Returns the session
     /// plus the recovery key (shown exactly once, on the Emergency
     /// Recovery Sheet). Starts unlocked (`via_recovery = false`).
-    pub fn create(&self, master_password: &str) -> Result<(Session, String)> {
+    pub fn create(&self, master_password: &str) -> Result<(Session, Zeroizing<String>)> {
         // Serialized: two concurrent creates must not both pass the
         // exists-check (the loser would orphan the winner's session
         // and show the user a recovery key for a vault that no
@@ -2040,6 +2072,54 @@ impl VaultStore {
         }
     }
 
+    /// Ordinary-save guard, the `rewrap_base` rule applied to
+    /// payload writes: if the healthy primary on disk is no
+    /// longer the envelope this session unlocked or last wrote
+    /// (generation, format version, or either credential slot
+    /// differs — another copy saved, a sync rollback, a
+    /// credential change elsewhere; a rewrap reuses the
+    /// generation, so slots are checked too), refuse instead of
+    /// silently overwriting that newer copy with this session's
+    /// payload and slots. Locking and unlocking again re-syncs
+    /// session and disk; nothing is merged automatically.
+    ///
+    /// The repair paths stay open: a missing or unparseable
+    /// primary, and a damaged-but-ours primary, are still
+    /// repaired by the save (rotation suppressed downstream).
+    /// A foreign or unreadable primary is left to
+    /// `check_primary_belongs`, which refuses it with its own
+    /// message before any backup moves.
+    fn check_disk_unchanged_for_save(&self, session: &Session) -> Result<()> {
+        let Ok(env) = self.read_envelope_from(&self.path) else {
+            return Ok(());
+        };
+        if envelope_belongs_but_damaged(
+            &env,
+            &session.master_key,
+            &session.password_slot,
+            session.recovery_slot.as_ref(),
+        ) || assert_envelope_belongs_to(&env, &session.master_key).is_err()
+        {
+            return Ok(());
+        }
+        let slots_changed = !slot_same(&env.password_slot, &session.password_slot)
+            || match (&env.recovery_slot, &session.recovery_slot) {
+                (Some(disk), Some(session_slot)) => !slot_same(disk, session_slot),
+                (None, None) => false,
+                _ => true,
+            };
+        if env.generation != session.generation || env.version != session.version || slots_changed {
+            crate::log::line(
+                "save refused: vault file on disk changed since unlock (generation/version/slot mismatch)",
+            );
+            return Err(VaultError::Validation(
+                "The vault file on disk has changed since you unlocked it, so your changes were not saved over it. Lock AetherVault and unlock it again to see the copy on disk, then re-apply your changes."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Save the (interface-supplied) payload with a fresh payload
     /// nonce. Updates the session's cached plaintext payload.
     /// On a write failure the session is marked `save_failed` so
@@ -2054,10 +2134,10 @@ impl VaultStore {
         // WITHOUT rotating — the primary on disk is the corrupt
         // one, and rotating it would overwrite the good `.bak`
         // this session came from.
-        let result = if session.from_backup {
-            self.persist_payload_keep_backup(session, payload)
-        } else {
-            self.persist_payload(session, payload)
+        let result = match self.check_disk_unchanged_for_save(session) {
+            Err(e) => Err(e),
+            Ok(()) if session.from_backup => self.persist_payload_keep_backup(session, payload),
+            Ok(()) => self.persist_payload(session, payload),
         };
         if let Err(e) = result {
             session.save_failed = true;
@@ -2228,7 +2308,7 @@ impl VaultStore {
     /// crypto module docs). The old key stops working on the
     /// new files as soon as the write lands. Generation rules
     /// as in `change_password` (see `rewrap_base`).
-    pub fn rotate_recovery_key(&self, session: &mut Session) -> Result<String> {
+    pub fn rotate_recovery_key(&self, session: &mut Session) -> Result<Zeroizing<String>> {
         let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
         let recovery_key = generator::generate_recovery_key();
         let new_slot = KeySlot::create(
@@ -2656,6 +2736,24 @@ mod tests {
         // (Checked at the validator: a successful create would
         // write the vault file this test still needs.)
         assert!(validate_master_password("aaaaaaaa").is_ok());
+        // All whitespace (8 spaces, tabs, mixed) is rejected
+        // even though it clears the length floor — it is
+        // almost always pasted spaces, not a password.
+        assert!(validate_master_password("        ").is_err());
+        assert!(validate_master_password("\t \t \t \t").is_err());
+        // Invisible paste marks are not whitespace, so `trim`
+        // missed them: eight zero-width spaces / a mix of spaces
+        // and BOMs cleared the length floor while showing the
+        // user nothing they could retype.
+        assert!(validate_master_password(
+            "\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}"
+        )
+        .is_err());
+        assert!(validate_master_password(" \u{feff} \u{200b} \u{200c} \u{200b}").is_err());
+        // Visible content plus an invisible mark still passes.
+        assert!(validate_master_password("aaaa\u{200b}aaaa").is_ok());
+        // Real content with surrounding spaces still passes.
+        assert!(validate_master_password("  aaaaaaaa  ").is_ok());
         // A strong passphrase still passes.
         assert!(store.create("correct horse battery staple 9!").is_ok());
     }
@@ -3996,6 +4094,137 @@ mod tests {
         drop(session);
         assert!(store.unlock_recovery(&old_key).is_ok());
         assert!(store.unlock_password("brand new passphrase 42!").is_err());
+    }
+
+    #[test]
+    fn save_refuses_when_disk_changed_since_unlock() {
+        // Ordinary save, the rewrap_base rule: a healthy
+        // primary that is no longer this session's envelope
+        // (another session/copy saved, or a credential slot
+        // rotated — a rewrap reuses the generation) must not
+        // be silently overwritten by the stale session.
+        let store = temp_store("save-generation-mismatch");
+        let (mut session, _) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        store
+            .save(&mut session, &payload_with_title("A"))
+            .expect("save A");
+        store
+            .save(&mut session, &payload_with_title("B"))
+            .expect("save B");
+        // Second session on generation B; the first then saves C.
+        let mut stale = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect("second unlock");
+        store
+            .save(&mut session, &payload_with_title("C"))
+            .expect("save C");
+        let disk_before = std::fs::read(&store.path).expect("disk before");
+        let bak_before = std::fs::read(store.backup_path()).expect("bak before");
+        let err = store
+            .save(&mut stale, &payload_with_title("D-overwrites-C"))
+            .expect_err("stale save must refuse");
+        assert!(
+            err.to_string().contains("changed since you unlocked"),
+            "{err}"
+        );
+        assert!(stale.save_failed, "refused save marks save_failed");
+        assert_eq!(
+            std::fs::read(&store.path).expect("disk after"),
+            disk_before,
+            "newer disk copy untouched"
+        );
+        assert_eq!(
+            std::fs::read(store.backup_path()).expect("bak after"),
+            bak_before,
+            "backup untouched"
+        );
+        drop(stale);
+        // Slot-only change: password rotation reuses the
+        // generation, so generation alone would miss it. A
+        // session from before the rotation must not resurrect
+        // the old slot by saving over it.
+        let mut pre_rotation = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect("unlock C");
+        store
+            .change_password(
+                &mut session,
+                "correct horse battery staple 9!",
+                "brand new passphrase 42!",
+                false,
+            )
+            .expect("rotate password");
+        let err = store
+            .save(&mut pre_rotation, &payload_with_title("resurrect-old-slot"))
+            .expect_err("pre-rotation save must refuse");
+        assert!(
+            err.to_string().contains("changed since you unlocked"),
+            "{err}"
+        );
+        drop(pre_rotation);
+        drop(session);
+        let session = store
+            .unlock_password("brand new passphrase 42!")
+            .expect("new password still opens the vault");
+        let back: Value = serde_json::from_str(&session.last_payload).expect("payload");
+        assert_eq!(back["entries"][0]["title"], "C", "disk payload kept");
+    }
+
+    #[test]
+    fn heal_stale_backup_warning_survives_to_the_caller() {
+        // Primary current, .bak weak: a failed heal sync must
+        // produce the delete-the-backup warning for the caller
+        // to surface (it used to be written into
+        // `upgrade_note` and then overwritten by the caller).
+        let store = temp_store("heal-stale-backup-warning");
+        let (mut session, _) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        store
+            .save(&mut session, &payload_with_title("T"))
+            .expect("save");
+        let write_weak_bak = |store: &VaultStore, session: &Session| {
+            let mut env = store.read_envelope_from(&store.path).expect("read env");
+            env.password_slot = KeySlot::create_with_params(
+                "correct horse battery staple 9!",
+                session.master_key.expose(),
+                SLOT_PASSWORD_AAD,
+                weak_params(),
+            )
+            .expect("weak slot");
+            std::fs::write(
+                store.backup_path(),
+                serialize_envelope(&env, &session.master_key),
+            )
+            .expect("write weak bak");
+        };
+        write_weak_bak(&store, &session);
+        let warning = store
+            .heal_stale_backup_with(&session, |_| {
+                Err(VaultError::Validation("injected sync failure".into()))
+            })
+            .expect("failed heal must warn");
+        assert!(warning.contains("Delete vault.dat.bak"), "{warning}");
+        assert!(
+            session.upgrade_note.is_none(),
+            "heal returns the warning; it does not write the note itself"
+        );
+        // A heal that lands syncs the weak backup away and
+        // warns about nothing — end to end through the
+        // post-unlock caller that used to overwrite the note.
+        store.post_unlock_upgrade(
+            &mut session,
+            "correct horse battery staple 9!",
+            SLOT_PASSWORD_AAD,
+            false,
+        );
+        assert!(session.upgrade_note.is_none(), "clean heal, no note");
+        let bak_env = store
+            .read_envelope_from(&store.backup_path())
+            .expect("read healed bak");
+        assert_eq!(bak_env.password_slot.params, KdfParams::DEFAULT);
     }
 
     #[test]

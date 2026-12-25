@@ -230,6 +230,47 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_result
 }
 
+/// Write `bytes` to `path` atomically, then read the file back
+/// and compare it byte-for-byte before reporting success: a
+/// backup the user believes is good must actually be good, and
+/// a disk/AV fault that truncates or corrupts the landed file
+/// must surface as a failed save instead of a false "saved".
+/// On mismatch the bad destination is removed so no corrupt
+/// backup is left behind looking valid.
+pub fn write_atomic_verified(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic(path, bytes)?;
+    // Antivirus/indexers can hold the file briefly after the
+    // rename on Windows; retry the read-back like the rename
+    // retry above instead of failing a good write.
+    let mut last_err = None;
+    for _ in 0..5 {
+        // Capped read-back: never load more than one byte past
+        // what was written, even if the file was swapped or
+        // grown between the rename and this read.
+        let read_back = std::fs::File::open(path).and_then(|f| {
+            use std::io::Read;
+            let mut back = Vec::new();
+            f.take(bytes.len() as u64 + 1).read_to_end(&mut back)?;
+            Ok(back)
+        });
+        match read_back {
+            Ok(back) if back == bytes => return Ok(()),
+            Ok(_) => {
+                let _ = std::fs::remove_file(path);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "written file does not match the data that was saved",
+                ));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("could not read back the written file")))
+}
+
 /// A filter: display name and extensions without dots.
 pub struct Filter<'a> {
     pub name: &'a str,
@@ -372,6 +413,21 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_verified_reads_back_and_matches() {
+        let dir = temp_dir("verified");
+        let path = dir.join("backup.aevbackup");
+        let data = b"{\"format\":\"aevbackup\",\"entries\":[]}";
+        write_atomic_verified(&path, data).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        // A write into a missing folder fails instead of
+        // reporting a backup saved.
+        let bad = dir.join("no-such-dir").join("backup.aevbackup");
+        assert!(write_atomic_verified(&bad, data).is_err());
+        assert!(!bad.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

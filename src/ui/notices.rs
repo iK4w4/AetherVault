@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Area, Context, Id, Order, Pos2, Sense, Vec2};
+use eframe::egui::{self, Area, Context, Id, Order, Pos2, Role, Sense, Vec2};
 
 use super::fonts::{mono, sans, Weight};
 use super::icons::{self, Icon};
@@ -12,6 +12,7 @@ use super::layout::{self, space};
 use super::neu::{self, Depth};
 use super::style::Theme;
 use super::widgets::button::{Button, Kind};
+use super::widgets::name_widget;
 
 /// What a toast's action button does; handled by the vault screen.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +42,23 @@ const EDGE: f32 = space::M;
 const PILL_H: f32 = layout::BTN_H_XS + 2.0 * space::XS;
 const PILL_W: f32 = 336.0;
 const TOAST_W: f32 = 384.0;
+
+/// What a screen reader hears for a toast: the message plus, when
+/// one exists, the action button's label, so the Undo/Relock choice
+/// is announced with the news instead of staying silent.
+pub fn accessible_text(message: &str, action: Option<&str>) -> String {
+    match action {
+        Some(label) => format!("Notification: {message} Action available: {label}."),
+        None => format!("Notification: {message}"),
+    }
+}
+
+/// What a screen reader hears for the clipboard pill: what was
+/// copied. The countdown is deliberately not in the name — it
+/// ticks every second and would re-announce constantly.
+pub fn pill_accessible_text(label: &str) -> String {
+    format!("Clipboard: {label} copied.")
+}
 
 #[derive(Default)]
 pub struct Notices {
@@ -135,8 +153,27 @@ impl Notices {
                         .order(Order::Foreground)
                         .fixed_pos(Pos2::new(screen.right() - EDGE - pill_w, bottom - PILL_H))
                         .show(ctx, |ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::new(pill_w, PILL_H), Sense::hover());
+                            let (rect, pill_resp) = ui.allocate_exact_size(
+                                Vec2::new(pill_w, PILL_H),
+                                // Focusable only when a screen reader
+                                // is on, like the 2FA card and the
+                                // strength meter: otherwise the pill
+                                // stays out of the tab order.
+                                if ui.memory(|mem| mem.options.screen_reader) {
+                                    Sense::focusable_noninteractive()
+                                } else {
+                                    Sense::hover()
+                                },
+                            );
+                            // The pill text is painter-only galleys,
+                            // so without this a screen reader never
+                            // hears what was copied.
+                            name_widget(
+                                &pill_resp,
+                                Role::Label,
+                                true,
+                                &pill_accessible_text(&label),
+                            );
                             neu::surface(
                                 ui.painter(),
                                 th,
@@ -259,7 +296,27 @@ impl Notices {
                         text_w,
                     );
                     let h = (g.size().y + 2.0 * space::S).max(PILL_H);
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, h), Sense::hover());
+                    let (rect, toast_resp) = ui.allocate_exact_size(
+                        Vec2::new(width, h),
+                        // Focusable only when a screen reader is on,
+                        // like the 2FA card and the strength meter:
+                        // otherwise the toast stays out of the tab
+                        // order, as before.
+                        if ui.memory(|mem| mem.options.screen_reader) {
+                            Sense::focusable_noninteractive()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    // The toast text is a painter-only galley, so
+                    // without this a screen reader never hears a
+                    // save, a copy, or a save failure.
+                    name_widget(
+                        &toast_resp,
+                        Role::Label,
+                        true,
+                        &accessible_text(&msg, act.as_ref().map(|(label, _)| label.as_str())),
+                    );
                     neu::surface(
                         ui.painter(),
                         th,
@@ -328,6 +385,35 @@ impl Notices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accessible_text_names_message_and_action() {
+        assert_eq!(
+            accessible_text("Vault saved.", None),
+            "Notification: Vault saved."
+        );
+        assert_eq!(
+            accessible_text("Entry moved to Trash.", Some("Undo")),
+            "Notification: Entry moved to Trash. Action available: Undo."
+        );
+        assert_eq!(
+            accessible_text("Save failed.", Some("Lock")),
+            "Notification: Save failed. Action available: Lock."
+        );
+    }
+
+    #[test]
+    fn pill_accessible_text_names_what_was_copied() {
+        assert_eq!(
+            pill_accessible_text("Password"),
+            "Clipboard: Password copied."
+        );
+        // No countdown in the name: it ticks every second and
+        // would re-announce constantly.
+        let text = pill_accessible_text("Password");
+        assert!(!text.contains("Clears in"));
+        assert!(!text.chars().any(|c| c.is_ascii_digit()));
+    }
 
     #[test]
     fn sticky_toast_is_not_overwritten_by_a_plain_one() {

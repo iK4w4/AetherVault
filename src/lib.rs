@@ -1,4 +1,4 @@
-//! AetherVault 2.1.0 — local-first, offline password manager.
+//! AetherVault 2.2.0 — local-first password manager.
 //!
 //! * `crypto`, `vault`, `errors`, `log` — the vault engine.
 //!   Vault, backup and recovery-key formats stay compatible
@@ -6,6 +6,8 @@
 //! * `autolock`, `service` — the engine's session surface.
 //! * `model`, `logic`, `import`, `theme` — data model and pure rules.
 //! * `ui`, `platform` — the native neumorphic shell.
+//! * `update` — the optional GitHub update check and install;
+//!   it never touches vault data.
 
 pub mod autolock;
 pub mod crypto;
@@ -18,4 +20,5 @@ pub mod platform;
 pub mod service;
 pub mod theme;
 pub mod ui;
+pub mod update;
 pub mod vault;

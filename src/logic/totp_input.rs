@@ -212,10 +212,20 @@ pub fn parse(input: &str) -> ParsedTotp {
 
 /// Clean a base32 secret the way authenticator apps do: drop
 /// spaces/hyphens and trailing '=', uppercase, map 0→O 1→L 8→B.
+/// A BOM (U+FEFF) or zero-width space (U+200B) pasted in from a
+/// web page is not `is_whitespace`, so it is dropped explicitly —
+/// otherwise a pasted secret silently failed validation.
 pub fn clean_secret(secret: &str) -> String {
+    // Same full invisible paste-mark set as the engine's
+    // `sanitize_secret`, which must stay in lockstep with this
+    // function: a soft hyphen, bidi control or variation
+    // selector pasted into a secret used to fail validation and
+    // never generate a code.
     let mut s: String = secret
         .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
+        .filter(|c| {
+            !c.is_whitespace() && *c != '-' && !super::validate::is_invisible_paste_mark(*c)
+        })
         .collect();
     while s.ends_with('=') {
         s.pop();
@@ -527,6 +537,27 @@ mod tests {
         assert!(!is_valid("JBSWY3DPEHPK3Pß"));
         assert!(!is_valid("JBSWY3DPEHPK3ﬀ"));
         assert_eq!(parse("JBSWY3DPEHPK3Pß").secret, "JBSWY3DPEHPK3Pß");
+    }
+
+    #[test]
+    fn bom_and_zero_width_space_in_pasted_secret_are_dropped() {
+        // Secrets copied from a web page can carry a BOM or a
+        // zero-width space; neither is `is_whitespace`, so they
+        // used to fail validation and never generate a code.
+        assert_eq!(clean_secret("\u{feff}JBSWY3DPEHPK3PXP"), "JBSWY3DPEHPK3PXP");
+        assert_eq!(clean_secret("JBSW\u{200b}Y3DPEHPK3PXP"), "JBSWY3DPEHPK3PXP");
+        assert!(is_valid("\u{feff}JBSWY3DPEHPK3PXP"));
+        assert!(is_valid("JBSW\u{200b}Y3DPEHPK3PXP"));
+        // The full invisible paste-mark set, not just BOM/ZWSP:
+        // soft hyphen, LRM, bidi embedding, ZWNJ, variation
+        // selector — all pasted from web/RTL text, none whitespace.
+        assert_eq!(clean_secret("JBSW\u{00ad}Y3DPEHPK3PXP"), "JBSWY3DPEHPK3PXP");
+        assert_eq!(clean_secret("JBSW\u{200e}Y3DPEHPK3PXP"), "JBSWY3DPEHPK3PXP");
+        assert_eq!(clean_secret("JBSW\u{202a}Y3DPEHPK3PXP"), "JBSWY3DPEHPK3PXP");
+        assert_eq!(clean_secret("JBSW\u{200c}Y3DPEHPK3PXP"), "JBSWY3DPEHPK3PXP");
+        assert_eq!(clean_secret("JBSW\u{fe0f}Y3DPEHPK3PXP"), "JBSWY3DPEHPK3PXP");
+        assert!(is_valid("JBSW\u{00ad}Y3DPEHPK3PXP"));
+        assert!(is_valid("JBSW\u{202a}Y3DPEHPK3PXP"));
     }
 
     #[test]

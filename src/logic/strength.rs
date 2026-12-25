@@ -8,6 +8,8 @@ use std::sync::Mutex;
 
 use zeroize::Zeroize;
 
+use super::validate::has_no_visible_characters;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Strength {
     /// zxcvbn score 0..=4.
@@ -23,6 +25,20 @@ const LABELS: [&str; 5] = ["Very weak", "Weak", "Fair", "Strong", "Excellent"];
 pub const MASTER_PASSWORD_MIN_SCORE: u8 = 2;
 
 pub fn evaluate(password: &str, user_inputs: &[&str]) -> Strength {
+    // A password of only spaces/invisible paste marks has
+    // nothing the user can see or retype: zxcvbn can score
+    // eight distinct invisible chars 2+, so without this the
+    // live meter calls it "Fair" while the backend gate refuses
+    // it. Score it 0 here so meter and gate can never disagree
+    // — the same promise this module's header makes.
+    if !password.is_empty() && has_no_visible_characters(password) {
+        return Strength {
+            score: 0,
+            label: LABELS[0],
+            feedback: "Only spaces or invisible characters — nothing you can see or retype."
+                .to_string(),
+        };
+    }
     let inputs: Vec<&str> = user_inputs
         .iter()
         .copied()
@@ -58,6 +74,15 @@ pub fn evaluate(password: &str, user_inputs: &[&str]) -> Strength {
 pub fn master_password_problem(password: &str, label: &str) -> Option<String> {
     if password.chars().count() < 8 {
         return Some(format!("{label} must be at least 8 characters long."));
+    }
+    // Same wording as the backend `validate_master_password`
+    // refusal, so the user hears one reason, not a green meter
+    // followed by a failed save: the score check below alone
+    // would accept eight distinct invisible marks.
+    if has_no_visible_characters(password) {
+        return Some(format!(
+            "{label} can't be only spaces or invisible characters — type a password with letters or numbers."
+        ));
     }
     let strength = evaluate(password, &[]);
     if strength.score >= MASTER_PASSWORD_MIN_SCORE {
@@ -178,5 +203,47 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn master_password_problem_rejects_password_of_only_invisible_characters() {
+        // Eight distinct invisible paste marks: the length floor
+        // passes and zxcvbn can score distinct chars 2+, so
+        // without an explicit check the UI gate accepts a
+        // password the backend `validate_master_password`
+        // refuses — meter and gate disagreeing.
+        let invisible_only = "\u{200b}\u{feff}\u{200c}\u{200d}\u{00ad}\u{200e}\u{200f}\u{2060}";
+        let problem = master_password_problem(invisible_only, "Master password").unwrap();
+        assert!(problem.contains("invisible characters"));
+        assert_eq!(evaluate(invisible_only, &[]).score, 0);
+        // All-whitespace gets the same plain-words message, not
+        // the generic "too easy to guess".
+        let problem = master_password_problem("        ", "Master password").unwrap();
+        assert!(problem.contains("invisible characters"));
+    }
+
+    #[test]
+    fn master_password_problem_rejects_password_of_only_combining_marks() {
+        // Eight combining accents, no base character: same hole
+        // as the paste-mark case above, one character class
+        // further out — the length floor passes and zxcvbn scores
+        // distinct marks, so without the check the meter would
+        // call it fair while the backend gate refuses it.
+        let combining_only = "\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}\u{307}\u{308}";
+        let problem = master_password_problem(combining_only, "Master password").unwrap();
+        assert!(problem.contains("invisible characters"));
+        assert_eq!(evaluate(combining_only, &[]).score, 0);
+        // A combining mark ON a base letter is a real accented
+        // password and still passes.
+        let candidate = "Tr7!mango#Quiz9e\u{301}";
+        assert!(evaluate(candidate, &[]).score >= 2);
+        assert_eq!(master_password_problem(candidate, "Master password"), None);
+    }
+
+    #[test]
+    fn visible_password_with_an_invisible_mark_inside_still_passes() {
+        let candidate = "Tr7!mango#Quiz9\u{200c}";
+        assert!(evaluate(candidate, &[]).score >= 2);
+        assert_eq!(master_password_problem(candidate, "Master password"), None);
     }
 }

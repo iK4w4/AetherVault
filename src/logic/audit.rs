@@ -3,7 +3,8 @@
 //! Findings: weak (zxcvbn score ≤ 1, title + username as user
 //! inputs), reused (same password on 2+ active logins), insecure
 //! URL (plain http://), no-2FA (the site supports TOTP but the
-//! entry stores none). Site checks run over every active login,
+//! entry stores none), invalid-2FA (a saved setup key that does
+//! not decode). Site checks run over every active login,
 //! passwordless ones included. Each entry is charged once at its
 //! worst finding (weak 12, reused 9, no-2FA 5, insecure 3); score =
 //! 100·(1 − charged / max-chargeable), where an entry's maximum is
@@ -28,6 +29,11 @@ pub enum IssueKind {
     Reused,
     InsecureUrl,
     NoTwoFactor,
+    InvalidTotp,
+    ExpiredCard,
+    ExpiringSoonCard,
+    InvalidCardExpiry,
+    InvalidCardNumber,
 }
 
 impl IssueKind {
@@ -36,7 +42,17 @@ impl IssueKind {
             IssueKind::Weak => 12,
             IssueKind::Reused => 9,
             IssueKind::NoTwoFactor => 5,
+            // A saved setup key that cannot decode is no protection
+            // at all, so it charges the same as no 2FA.
+            IssueKind::InvalidTotp => 5,
             IssueKind::InsecureUrl => 3,
+            // Cards are not logins, so they are outside the score
+            // denominator — an expired or expiring-soon card is
+            // flagged, never charged against the health score.
+            IssueKind::ExpiredCard => 0,
+            IssueKind::ExpiringSoonCard => 0,
+            IssueKind::InvalidCardExpiry => 0,
+            IssueKind::InvalidCardNumber => 0,
         }
     }
 
@@ -46,6 +62,11 @@ impl IssueKind {
             IssueKind::Reused => "reused",
             IssueKind::InsecureUrl => "insecure-url",
             IssueKind::NoTwoFactor => "no-2fa",
+            IssueKind::InvalidTotp => "invalid-totp",
+            IssueKind::ExpiredCard => "expired-card",
+            IssueKind::ExpiringSoonCard => "expiring-soon-card",
+            IssueKind::InvalidCardExpiry => "invalid-card-expiry",
+            IssueKind::InvalidCardNumber => "invalid-card-number",
         }
     }
 
@@ -55,7 +76,12 @@ impl IssueKind {
             IssueKind::Weak => "Weak Passwords",
             IssueKind::Reused => "Reused Passwords",
             IssueKind::NoTwoFactor => "Logins Without 2FA",
+            IssueKind::InvalidTotp => "Logins With an Invalid 2FA Key",
             IssueKind::InsecureUrl => "Logins on Unsafe Websites",
+            IssueKind::ExpiredCard => "Expired Cards",
+            IssueKind::ExpiringSoonCard => "Cards Expiring Soon",
+            IssueKind::InvalidCardExpiry => "Cards With an Invalid Expiry",
+            IssueKind::InvalidCardNumber => "Cards With an Invalid Number",
         }
     }
 }
@@ -104,6 +130,11 @@ pub struct HealthReport {
     pub reused_count: usize,
     pub insecure_url_count: usize,
     pub no_two_factor_count: usize,
+    pub invalid_totp_count: usize,
+    pub expired_count: usize,
+    pub expiring_soon_count: usize,
+    pub invalid_expiry_count: usize,
+    pub invalid_card_number_count: usize,
     pub totp_protected: usize,
     pub issues: Vec<Issue>,
     pub muted_issues: Vec<Issue>,
@@ -117,12 +148,62 @@ impl HealthReport {
             IssueKind::Reused => self.reused_count,
             IssueKind::InsecureUrl => self.insecure_url_count,
             IssueKind::NoTwoFactor => self.no_two_factor_count,
+            IssueKind::InvalidTotp => self.invalid_totp_count,
+            IssueKind::ExpiredCard => self.expired_count,
+            IssueKind::ExpiringSoonCard => self.expiring_soon_count,
+            IssueKind::InvalidCardExpiry => self.invalid_expiry_count,
+            IssueKind::InvalidCardNumber => self.invalid_card_number_count,
         }
     }
 }
 
+/// Invisible formatting marks pasted from web/RTL text (the
+/// same set search::normalize strips): a zero-width space
+/// inside a host ("gith\u{200b}ub.com") is not whitespace, so
+/// `trim()` misses it and the audit groups that entry under a
+/// different domain than the clean one — duplicate-domain and
+/// TOTP checks then miss it.
+fn is_invisible_format(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{200b}'
+                | '\u{200c}'
+                | '\u{200d}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2060}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{feff}'
+        )
+        || ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2061}'..='\u{2064}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+        || ('\u{fe00}'..='\u{fe0f}').contains(&c)
+        || ('\u{e0100}'..='\u{e01ef}').contains(&c)
+}
+
+/// Strip invisible paste marks from a comparison key
+/// (usernames, titles) before grouping duplicates: the domain
+/// half already goes through `normalize_domain`, but the
+/// username/title halves only `trim()`ed, so "alice" and
+/// "ali\u{200c}ce" (ZWNJ, typed constantly in Persian text)
+/// formed two groups for the same account and the health
+/// report missed the duplicate. Passwords are NOT stripped
+/// here — a pasted invisible mark in a password is a real,
+/// different credential.
+fn strip_invisible_marks(s: &str) -> String {
+    s.chars().filter(|c| !is_invisible_format(*c)).collect()
+}
+
 pub fn normalize_domain(raw_url: &str) -> Option<String> {
-    let raw = raw_url.trim();
+    let raw: String = raw_url
+        .chars()
+        .filter(|c| !is_invisible_format(*c))
+        .collect();
+    let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
@@ -320,7 +401,20 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
                 "This address starts with http:// instead of https://, so the connection isn't private. If the site offers https://, update the address here.".to_string(),
             );
         }
-        if let Some(domain) = normalize_domain(&e.url) {
+        if e.has_totp() && !super::totp_input::is_valid(e.totp()) {
+            // A saved key that cannot decode is not "no 2FA" — the
+            // user thinks the entry is protected, and the old
+            // NoTwoFactor finding told them they had saved no key
+            // at all. Flagged on any domain, not just the 2FA
+            // directory: a broken key produces no codes anywhere.
+            c.push(
+                e,
+                IssueKind::InvalidTotp,
+                Severity::Medium,
+                "Invalid 2FA Setup Key",
+                "The saved 2FA setup key doesn't decode, so this entry can't produce sign-in codes. Replace it with a fresh setup key from the site.".to_string(),
+            );
+        } else if let Some(domain) = normalize_domain(&e.url) {
             if !has_valid_totp(e) && domain_supports_totp(&domain) {
                 c.push(
                     e,
@@ -333,21 +427,88 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
         }
     }
 
+    // Expired cards: the detail view, list row, editor and search
+    // already flag them (runs 98–102), but the health audit never
+    // did — `compute` takes no "now", and none existed until
+    // `card::current_year_month` (run 98). Cards are not logins,
+    // so they stay out of the score denominator; the issue
+    // carries weight 0 and never charges the score.
+    let (year, month) = super::card::current_year_month();
+    for e in entries
+        .iter()
+        .filter(|e| !e.is_trashed() && e.category == Category::Card)
+    {
+        if let Some(exp) = e.card_expiry.as_deref() {
+            if super::card::expiry_is_expired(exp, year, month) {
+                c.push(
+                e,
+                IssueKind::ExpiredCard,
+                Severity::Medium,
+                "Expired Card",
+                format!("This card expired {exp}. Update the expiry date, or remove the card if you no longer use it."),
+            );
+            } else if super::card::expiry_is_expiring_soon(exp, year, month) {
+                // Else-if with the expired branch, so an expired
+                // card never carries both findings.
+                c.push(
+                    e,
+                    IssueKind::ExpiringSoonCard,
+                    Severity::Medium,
+                    "Card Expiring Soon",
+                    format!("This card expires {exp}. Update the expiry date before it lapses, or remove the card if you no longer use it."),
+                );
+            } else if !exp.is_empty() && !super::card::expiry_has_valid_format(exp) {
+                // Unparseable: `expiry_is_expired` and
+                // `expiry_is_expiring_soon` both read it as
+                // not-expired, so a card imported with one
+                // ("13/29", "28.12" — `normalize_expiry` leaves
+                // shapes it cannot read raw) got no finding at
+                // all. Empty means no expiry set, not invalid.
+                c.push(
+                    e,
+                    IssueKind::InvalidCardExpiry,
+                    Severity::Medium,
+                    "Invalid Card Expiry",
+                    format!("This card's expiry date \"{exp}\" isn't a real month/year. Fix the expiry date, or remove the card if you no longer use it."),
+                );
+            }
+        }
+        // Separate if, not else-if: a bad number and a bad expiry
+        // are independent findings, and a card can carry both.
+        // The editor warns on a failing Luhn (editor.rs) but only
+        // while editing — an imported card with a mistyped number
+        // got no finding anywhere. Same 13-digit floor as the
+        // editor: shorter numbers are partial/legacy, not a
+        // failed checksum.
+        if super::card::number_is_invalid(&e.card_number) {
+            c.push(
+                e,
+                IssueKind::InvalidCardNumber,
+                Severity::Medium,
+                "Invalid Card Number",
+                "This card number fails its checksum — it was probably mistyped. Check the number, or remove the card if you no longer use it."
+                    .to_string(),
+            );
+        }
+    }
+
     // Duplicates, in first-seen order.
     let mut group_order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, DuplicateGroup> = HashMap::new();
     for e in &active {
         let domain = normalize_domain(&e.url);
-        if domain.is_none() && e.title.trim().is_empty() {
+        // Same strip as the no-URL key below: a title of only
+        // invisible paste marks reads as blank, so the entry has
+        // no identity to group under (editor/import now refuse
+        // such titles, but older vaults can still hold one).
+        if domain.is_none() && strip_invisible_marks(&e.title).trim().is_empty() {
             continue;
         }
+        let username_key = strip_invisible_marks(&e.username).trim().to_lowercase();
+        let title_key = strip_invisible_marks(&e.title).trim().to_lowercase();
         let key = match &domain {
-            Some(d) => format!("domain:{d}|{}", e.username.trim().to_lowercase()),
-            None => format!(
-                "account:{}|{}",
-                e.title.trim().to_lowercase(),
-                e.username.trim().to_lowercase()
-            ),
+            Some(d) => format!("domain:{d}|{username_key}"),
+            None => format!("account:{title_key}|{username_key}"),
         };
         let label = domain.unwrap_or_else(|| format!("{} (no website address)", e.title));
         let member = DuplicateMember {
@@ -359,7 +520,13 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
             password_length: e
                 .password
                 .as_ref()
-                .filter(|p| !p.is_empty())
+                // An invisible-only password (old vaults can still
+                // hold one — the editor refuses them since run 31)
+                // is no usable credential, so it reads as "No
+                // password" instead of "· 8 chars": `is_empty`
+                // misses zero-width/BOM marks, none of which is
+                // whitespace.
+                .filter(|p| !super::validate::has_no_visible_characters(p))
                 .map(|p| p.chars().count()),
         };
         groups
@@ -410,6 +577,11 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
         reused_count: count(IssueKind::Reused),
         insecure_url_count: count(IssueKind::InsecureUrl),
         no_two_factor_count: count(IssueKind::NoTwoFactor),
+        invalid_totp_count: count(IssueKind::InvalidTotp),
+        expired_count: count(IssueKind::ExpiredCard),
+        expiring_soon_count: count(IssueKind::ExpiringSoonCard),
+        invalid_expiry_count: count(IssueKind::InvalidCardExpiry),
+        invalid_card_number_count: count(IssueKind::InvalidCardNumber),
         // Same population as total_logins (non-muted), so the
         // protected/total pair can never read e.g. 3/2.
         totp_protected: active
@@ -425,7 +597,19 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
 /// Locale-style title comparison (case-insensitive first, then
 /// exact), close to `localeCompare` for the strings titles hold.
 pub fn compare_titles(a: &str, b: &str) -> std::cmp::Ordering {
-    let fold = |s: &str| super::search::normalize(s);
+    // A title with no visible characters folds to "" via
+    // search::normalize, so it sorted before every real title
+    // — while the list row displays it as "Untitled Entry"
+    // (ui/vault/list.rs, run 74). Sort it where it shows.
+    let fold = |s: &str| {
+        if super::validate::has_no_visible_characters(s) {
+            // Same fallback the list row displays, normalized
+            // like every other title so case folds match.
+            super::search::normalize("Untitled Entry")
+        } else {
+            super::search::normalize(s)
+        }
+    };
     fold(a).cmp(&fold(b)).then_with(|| a.cmp(b))
 }
 
@@ -462,6 +646,81 @@ mod tests {
             Some("sub.example.com")
         );
         assert_eq!(normalize_domain(""), None);
+    }
+
+    #[test]
+    fn normalize_domain_strips_invisible_paste_marks() {
+        // Explicit \u escapes — no invisible chars in source.
+        assert_eq!(
+            normalize_domain("https://gith\u{200b}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://\u{feff}github.com").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://github\u{202e}.com").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://github\u{fe00}.com").as_deref(),
+            Some("github.com")
+        );
+        // Variation selectors supplement (U+E0100-U+E01EF):
+        // same class as U+FE00-U+FE0F, invisible in the host.
+        assert_eq!(
+            normalize_domain("https://gith\u{e0100}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://gith\u{200c}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://gith\u{200d}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://gith\u{61c}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://gith\u{180e}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://gith\u{2066}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://gith\u{2069}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://gith\u{2061}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://gith\u{2064}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        // Control characters (BEL, DEL, C1 NEL): invisible, not
+        // whitespace — the editor refuses them at save time, but
+        // an old vault can still hold one, and the strip missed
+        // them, so the host grouped under a phantom domain.
+        assert_eq!(
+            normalize_domain("https://gith\u{7}ub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://\u{7f}github.com").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            normalize_domain("https://gith\u{85}ub.com/x").as_deref(),
+            Some("github.com")
+        );
     }
 
     #[test]
@@ -596,6 +855,31 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_member_with_only_an_invisible_password_has_no_password_length() {
+        let r = audit(&[
+            login(|e| {
+                e.title = "Router".into();
+                e.username = "admin".into();
+            }),
+            login(|e| {
+                e.title = "Router".into();
+                e.username = "admin".into();
+                // Eight zero-width non-joiners: an old vault can
+                // still hold one (the editor refuses them since
+                // run 31); the member line must read "No password",
+                // not "· 8 chars".
+                e.password =
+                    Some("\u{200c}\u{200c}\u{200c}\u{200c}\u{200c}\u{200c}\u{200c}\u{200c}".into());
+            }),
+        ]);
+        assert_eq!(r.duplicates.len(), 1);
+        let members = &r.duplicates[0].members;
+        assert_eq!(members.len(), 2);
+        assert!(members[0].password_length.is_some());
+        assert!(members[1].password_length.is_none());
+    }
+
+    #[test]
     fn empty_vault_scores_100_with_no_findings() {
         let r = audit(&[]);
         assert_eq!(r.score, 100);
@@ -666,6 +950,60 @@ mod tests {
     }
 
     #[test]
+    fn duplicates_group_names_differing_only_by_invisible_marks() {
+        let r = audit(&[
+            login(|e| {
+                e.title = "GH alice".into();
+                e.username = "alice".into();
+                e.url = "https://github.com".into();
+            }),
+            login(|e| {
+                e.title = "GH alice 2".into();
+                // ZWNJ inside the username, as typed in Persian text.
+                e.username = "ali\u{200c}ce".into();
+                e.url = "https://github.com".into();
+            }),
+            login(|e| {
+                e.title = "Rout\u{200b}er".into();
+                e.username = "admin".into();
+            }),
+            login(|e| {
+                e.title = "Router".into();
+                e.username = "admin".into();
+            }),
+        ]);
+        assert_eq!(r.duplicates.len(), 2);
+        assert!(r.duplicates.iter().all(|g| g.members.len() == 2));
+    }
+
+    #[test]
+    fn url_less_entry_with_only_an_invisible_title_is_not_a_duplicate() {
+        let r = audit(&[
+            login(|e| {
+                // Zero-width space + ZWNJ only — no visible title.
+                e.title = "\u{200b}\u{200c}".into();
+                e.username = "admin".into();
+            }),
+            login(|e| {
+                e.title = "\u{feff}".into();
+                e.username = "admin".into();
+            }),
+            login(|e| {
+                e.title = "Router".into();
+                e.username = "admin".into();
+            }),
+            login(|e| {
+                e.title = "Router".into();
+                e.username = "admin".into();
+            }),
+        ]);
+        // Only the visible-title pair groups; the invisible-title
+        // entries have no identity to group under.
+        assert_eq!(r.duplicates.len(), 1);
+        assert_eq!(r.duplicates[0].members.len(), 2);
+    }
+
+    #[test]
     fn invalid_totp_secret_is_not_protection_and_counts_are_consistent() {
         let r = audit(&[
             login(|e| {
@@ -682,7 +1020,39 @@ mod tests {
         ]);
         assert_eq!(r.total_logins, 1);
         assert_eq!(r.totp_protected, 0);
-        assert_eq!(r.no_two_factor_count, 1);
+        // The broken key is now its own finding, not "no 2FA" —
+        // a key IS saved, it just cannot decode.
+        assert_eq!(r.invalid_totp_count, 1);
+        assert_eq!(r.no_two_factor_count, 0);
+    }
+
+    #[test]
+    fn health_audit_flags_an_invalid_totp_secret_as_its_own_finding() {
+        let r = audit(&[
+            login(|e| {
+                e.title = "Typo 2FA".into();
+                e.url = "https://github.com".into();
+                e.totp_secret = Some("JBSW!".into());
+            }),
+            login(|e| {
+                e.title = "Typo Elsewhere".into();
+                e.url = "https://example.com".into();
+                e.totp_secret = Some("JBSW!".into());
+            }),
+            login(|e| {
+                e.title = "Good 2FA".into();
+                e.url = "https://github.com".into();
+                e.totp_secret = Some("JBSWY3DPEHPK3PXP".into());
+            }),
+        ]);
+        assert_eq!(r.invalid_totp_count, 2);
+        assert_eq!(r.no_two_factor_count, 0);
+        assert_eq!(r.totp_protected, 1);
+        assert!(r
+            .issues
+            .iter()
+            .filter(|i| i.kind == IssueKind::InvalidTotp)
+            .all(|i| i.title == "Invalid 2FA Setup Key"));
     }
 
     #[test]
@@ -721,5 +1091,128 @@ mod tests {
         assert_eq!(r.duplicates.len(), 1);
         assert!(r.duplicates[0].members[0].has_totp);
         assert!(!r.duplicates[0].members[1].has_totp);
+    }
+
+    #[test]
+    fn compare_titles_sorts_invisible_only_titles_as_untitled_entry() {
+        // The list row displays an invisible-only title as
+        // "Untitled Entry" (run 74), but compare_titles folded
+        // it to "" via search::normalize, so it sorted before
+        // every real title instead of under "U" where it shows.
+        use std::cmp::Ordering;
+        assert_eq!(compare_titles("\u{200c}", "Apple"), Ordering::Greater);
+        assert_eq!(compare_titles("\u{200c}", "Zebra"), Ordering::Less);
+        assert_eq!(compare_titles("Bank", "Bank\u{200c}"), Ordering::Less);
+    }
+
+    fn card(expiry: &str) -> VaultEntry {
+        let mut e = VaultEntry::new(Category::Card, 1_700_000_000_000);
+        e.title = "Card".into();
+        e.card_expiry = Some(expiry.into());
+        e
+    }
+
+    #[test]
+    fn health_audit_flags_cards_expiring_soon_without_charging_the_score() {
+        // The detail view, list row, editor and search already
+        // flag cards expiring soon (runs 104–106, 108), and the
+        // audit flags expired cards (run 103) — but a card
+        // expiring this month got no audit finding. The expiry
+        // is built off the real clock so the test holds
+        // whenever it runs.
+        let (year, month) = super::super::card::current_year_month();
+        let soon = format!("{:02}/{:02}", month, year % 100);
+        let r = audit(&[card(&soon), card("12/99"), card("01/20")]);
+        assert_eq!(r.expiring_soon_count, 1);
+        assert_eq!(r.expired_count, 1);
+        assert_eq!(r.issues.len(), 2);
+        let soon_issue = r
+            .issues
+            .iter()
+            .find(|i| i.kind == IssueKind::ExpiringSoonCard)
+            .expect("expiring-soon issue");
+        assert_eq!(soon_issue.title, "Card Expiring Soon");
+        // Cards are not logins, so they sit outside the score
+        // denominator — the flag must not move the score.
+        assert_eq!(r.score, 100);
+    }
+
+    #[test]
+    fn health_audit_flags_cards_with_an_invalid_expiry_without_charging_the_score() {
+        // The audit flags expired cards (run 103) and cards
+        // expiring soon (run 109) — but an unparseable expiry
+        // ("13/29", "28.12") read as not-expired in both checks,
+        // so an imported card carrying one got no finding at all:
+        // `normalize_expiry` leaves shapes it cannot read raw,
+        // and the editor's `valid_expiry` only guards new saves.
+        // "12/99" is a real date, "" means no expiry set.
+        let r = audit(&[card("13/29"), card("28.12"), card("12/99"), card("")]);
+        assert_eq!(r.invalid_expiry_count, 2);
+        assert_eq!(r.issues.len(), 2);
+        assert!(r
+            .issues
+            .iter()
+            .all(|i| i.kind == IssueKind::InvalidCardExpiry));
+        assert_eq!(r.issues[0].title, "Invalid Card Expiry");
+        // Cards are not logins, so they sit outside the score
+        // denominator — the flag must not move the score.
+        assert_eq!(r.score, 100);
+        // A trashed card with an invalid expiry is not flagged.
+        let mut trashed = card("13/29");
+        trashed.trashed_at = Some(1_700_000_000_000);
+        assert_eq!(audit(&[trashed]).invalid_expiry_count, 0);
+    }
+
+    #[test]
+    fn health_audit_flags_cards_with_an_invalid_number_without_charging_the_score() {
+        // The editor warns on a failing Luhn while editing, but
+        // an imported card with a mistyped number got no audit
+        // finding at all. "4111 1111 1111 1112" fails Luhn by
+        // one digit; "4111 1111 1111 1111" passes; "4111" is too
+        // short to judge, "" means no number stored.
+        fn card_with_number(number: &str) -> VaultEntry {
+            let mut e = card("12/99");
+            e.card_number = number.into();
+            e
+        }
+        let r = audit(&[
+            card_with_number("4111 1111 1111 1112"),
+            card_with_number("4111 1111 1111 1111"),
+            card_with_number("4111"),
+            card_with_number(""),
+        ]);
+        assert_eq!(r.invalid_card_number_count, 1);
+        assert_eq!(r.issues.len(), 1);
+        assert_eq!(r.issues[0].kind, IssueKind::InvalidCardNumber);
+        assert_eq!(r.issues[0].title, "Invalid Card Number");
+        // Cards are not logins, so they sit outside the score
+        // denominator — the flag must not move the score.
+        assert_eq!(r.score, 100);
+        // A trashed card with an invalid number is not flagged.
+        let mut trashed = card_with_number("4111 1111 1111 1112");
+        trashed.trashed_at = Some(1_700_000_000_000);
+        assert_eq!(audit(&[trashed]).invalid_card_number_count, 0);
+    }
+
+    #[test]
+    fn health_audit_flags_expired_cards_without_charging_the_score() {
+        // The detail view, list row, editor and search already
+        // flagged expired cards (runs 98–102), but the health
+        // audit never did — `compute` took no "now" until
+        // `card::current_year_month` (run 98). "01/20" expired
+        // in 2020 and "12/99" runs to 2099, so the test holds
+        // whenever it runs.
+        let r = audit(&[card("01/20"), card("12/99")]);
+        assert_eq!(r.expired_count, 1);
+        assert_eq!(r.issues.len(), 1);
+        assert_eq!(r.issues[0].kind, IssueKind::ExpiredCard);
+        assert_eq!(r.issues[0].title, "Expired Card");
+        // Cards are not logins, so they sit outside the score
+        // denominator — the flag must not move the score.
+        assert_eq!(r.score, 100);
+        // A trashed expired card is not flagged.
+        let mut trashed = card("01/20");
+        trashed.trashed_at = Some(1_700_000_000_000);
+        assert_eq!(audit(&[trashed]).expired_count, 0);
     }
 }

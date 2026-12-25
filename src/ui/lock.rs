@@ -60,6 +60,16 @@ enum Stage {
     Unlock,
 }
 
+impl Stage {
+    /// The recovery card holds the only copy of a new vault's
+    /// key, unacknowledged — same state as a rotated key on
+    /// screen: auto-lock must not take it away, and the hold
+    /// (parked when the card was reached) refuses quitting.
+    fn holds_unacknowledged_recovery_key(&self) -> bool {
+        matches!(self, Stage::RecoveryCard { .. })
+    }
+}
+
 #[derive(PartialEq)]
 enum Mode {
     Password,
@@ -76,6 +86,19 @@ pub enum LockOutcome {
 /// step it belongs to.
 type CreateResult = Result<(Zeroizing<String>, Value), (String, u8)>;
 
+/// Park a freshly created vault's recovery key in the hold,
+/// exactly like a rotated key: it is the only copy, so quitting
+/// is refused while held (see `ui::app`) and an auto-lock/tray
+/// lock re-presents it on the next unlock. Cleared only by the
+/// user's saved-it confirmation on the recovery card.
+fn park_created_recovery_key(key: &str) {
+    crate::autolock::hold_recovery_key(key);
+}
+
+fn acknowledge_created_recovery_key() {
+    crate::autolock::clear_recovery_hold();
+}
+
 pub struct LockScreen {
     stage: Stage,
     mode: Mode,
@@ -86,6 +109,11 @@ pub struct LockScreen {
     damaged: bool,
     shake_until: Option<Instant>,
     lock_deadline: Option<Instant>,
+    /// Failed unlock attempts since the last success (0 after a
+    /// successful unlock or an expired lockout — the throttle
+    /// store's effective count). Shown as a warning so the
+    /// lockout at 5 never arrives unannounced.
+    failed_attempts: u32,
     focus_next: bool,
     // Setup
     setup_pw: String,
@@ -130,6 +158,7 @@ impl LockScreen {
             damaged: false,
             shake_until: None,
             lock_deadline: None,
+            failed_attempts: 0,
             focus_next: true,
             setup_pw: String::new(),
             setup_confirm: String::new(),
@@ -169,6 +198,7 @@ impl LockScreen {
 
     fn refresh_throttle(&mut self, svc: &Service) {
         let s = svc.throttle_status();
+        self.failed_attempts = s.failed_attempts;
         self.lock_deadline = (s.remaining_secs > 0)
             .then(|| Instant::now() + Duration::from_secs(s.remaining_secs as u64));
     }
@@ -257,6 +287,11 @@ impl LockScreen {
                 Ok((key, payload)) => {
                     self.wipe_inputs();
                     self.saved_confirmed = false;
+                    // Park the only copy in the hold before the
+                    // card shows, like a rotated key: quitting is
+                    // refused while held, and a lock before the
+                    // user confirms re-presents it on unlock.
+                    park_created_recovery_key(&key);
                     self.stage = Stage::RecoveryCard { key, payload };
                 }
                 // 0: general, 1: backup password, 2: new password.
@@ -317,6 +352,13 @@ impl LockScreen {
         let polled = self.poll(svc);
         if !matches!(polled, LockOutcome::None) {
             return polled;
+        }
+        if self.stage.holds_unacknowledged_recovery_key() {
+            // The only copy of the new key is on screen: keep
+            // auto-lock from taking it away before it is saved,
+            // the same guard the rotated-key modal uses.
+            crate::autolock::note_activity();
+            ui.ctx().request_repaint_after(Duration::from_secs(20));
         }
         let mut outcome = LockOutcome::None;
         let area = ui.max_rect();
@@ -476,6 +518,62 @@ impl LockScreen {
         ui.add_space(space::XL);
     }
 
+    /// Warning line for the unlock form: how many failed attempts
+    /// stand against the lockout at `MAX_FAILED_UNLOCKS` (5).
+    /// `None` when there is nothing to warn about (no failures
+    /// yet) or the lockout has already engaged — then the
+    /// countdown and the error message say so instead.
+    fn attempts_warning(failed: u32) -> Option<String> {
+        let max = crate::vault::throttle::MAX_FAILED_UNLOCKS;
+        if failed == 0 || failed >= max {
+            return None;
+        }
+        Some(format!(
+            "{} failed attempt{} — {} left before a lockout.",
+            failed,
+            if failed == 1 { "" } else { "s" },
+            max - failed
+        ))
+    }
+
+    /// The lockout countdown line: password unlock is paused, the
+    /// recovery key still works. Pure so the wording is testable;
+    /// the screen names it for screen readers at the call site.
+    fn lockout_message(lock_left: u64) -> String {
+        let t = if lock_left >= 60 {
+            format!("{}m {}s", lock_left / 60, lock_left % 60)
+        } else {
+            format!("{lock_left}s")
+        };
+        format!("Too many wrong tries, so password unlock is paused for {t}. Your recovery key still works.")
+    }
+
+    /// A `field::message` line that a screen reader announces:
+    /// same 12 px Medium rendering, but the label is named
+    /// (Role::Label) and focusable while a screen reader is on —
+    /// the same pattern as the strength meter. `field::message`
+    /// is painter-only, so the attempts warning (run 107) and
+    /// the lockout countdown below were invisible to screen
+    /// readers even though they are the two lines that say
+    /// whether the vault can be unlocked right now.
+    fn announced_message(ui: &mut Ui, color: egui::Color32, text: &str) {
+        ui.add_space(space::XS);
+        let resp = ui.add(
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .font(sans(12.0, Weight::Medium))
+                    .color(color),
+            )
+            .wrap()
+            .sense(if ui.memory(|mem| mem.options.screen_reader) {
+                Sense::focusable_noninteractive()
+            } else {
+                Sense::hover()
+            }),
+        );
+        super::widgets::name_widget(&resp, egui::Role::Label, true, text);
+    }
+
     fn caps_hint(ui: &mut Ui, th: &Theme, has_focus: bool) {
         if has_focus && crate::platform::caps_lock_on() {
             field::message(ui, th.warning, "Caps Lock is on");
@@ -570,6 +668,18 @@ impl LockScreen {
         if !self.error.is_empty() {
             field::message(ui, th.danger, &self.error);
         }
+        // Warn before the lockout, not after it: the throttle
+        // locks the vault after MAX_FAILED_UNLOCKS failures, and
+        // until now the screen never said how close the user was
+        // — the lockout arrived as a surprise countdown. Shown
+        // for both password and recovery-key unlocks (both count
+        // failures). Not shown while locked out: the countdown +
+        // error already say so, and the count is at the limit.
+        if lock_left == 0 {
+            if let Some(warning) = Self::attempts_warning(self.failed_attempts) {
+                Self::announced_message(ui, th.warning, &warning);
+            }
+        }
         if self.damaged {
             ui.add_space(space::S);
             self.notice_box(
@@ -582,12 +692,9 @@ impl LockScreen {
         }
         if lock_left > 0 && password_mode {
             ui.add_space(space::S);
-            let t = if lock_left >= 60 {
-                format!("{}m {}s", lock_left / 60, lock_left % 60)
-            } else {
-                format!("{lock_left}s")
-            };
-            super::widgets::para(ui, &format!("Too many wrong tries, so password unlock is paused for {t}. Your recovery key still works."), 12.0, th.warning);
+            let text = Self::lockout_message(lock_left);
+            let resp = super::widgets::para(ui, &text, 12.0, th.warning);
+            super::widgets::name_widget(&resp, egui::Role::Label, true, &text);
         }
         ui.add_space(space::L);
         let can = !busy
@@ -1081,7 +1188,7 @@ impl LockScreen {
                 (ui.available_width() - layout::ICON_COL - space::XS).max(80.0);
             let g = super::widgets::wrap_galley(
                 ui,
-                "AetherVault works fully offline. There is no company server and no way to reset a forgotten password. If you lose both your master password and this recovery key, nobody can get your passwords back.",
+                "Your vault works fully offline. There is no company server and no way to reset a forgotten password. If you lose both your master password and this recovery key, nobody can get your passwords back.",
                 sans(12.0, Weight::Regular),
                 th.muted,
                 text_w,
@@ -1130,6 +1237,12 @@ impl LockScreen {
             if let Stage::RecoveryCard { payload, .. } =
                 std::mem::replace(&mut self.stage, Stage::Unlock)
             {
+                // Saved-it confirmed (the button is disabled
+                // until then): release the hold before opening,
+                // so the vault screen does not re-present the
+                // key as an unacknowledged rotated one.
+                acknowledge_created_recovery_key();
+                self.saved_confirmed = false;
                 self.pending_open = Some(payload);
             }
         }
@@ -1153,9 +1266,68 @@ pub fn save_recovery_file(key: &str, when: &str, notices: &mut Notices) {
         "AetherVault Emergency Recovery Key\n===================================\n\nKeep this key somewhere safe and offline. Printed on paper is a good choice.\nIt replaces any older recovery key for this vault.\n\nRecovery Key: {key}\n{when}: {}",
         crate::vault::backup::iso8601_utc(crate::vault::now_unix())
     ));
-    if files::write_atomic(&path, text.as_bytes()).is_err() {
+    if files::write_atomic_verified(&path, text.as_bytes()).is_err() {
         notices.toast(
             "Couldn't save that file. Try again, or copy the key and paste it somewhere safe.",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LockScreen, Stage};
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn recovery_card_stage_holds_the_unacknowledged_key() {
+        // The create-flow card gets the rotated key's treatment:
+        // parked in the hold (quit refused, re-presented after a
+        // lock) and auto-lock kept away while it is on screen.
+        // The hold itself is a process global other tests use,
+        // so this pins the stage predicate + wiring, not the
+        // global's contents.
+        let card = Stage::RecoveryCard {
+            key: Zeroizing::new("AEV-TEST".to_string()),
+            payload: serde_json::json!({}),
+        };
+        assert!(card.holds_unacknowledged_recovery_key());
+        assert!(!Stage::Unlock.holds_unacknowledged_recovery_key());
+        assert!(!Stage::Setup.holds_unacknowledged_recovery_key());
+        let src = include_str!("lock.rs");
+        assert!(src.contains("park_created_recovery_key(&key)"));
+        assert!(src.contains("acknowledge_created_recovery_key()"));
+    }
+
+    #[test]
+    fn attempts_warning_counts_down_to_the_lockout() {
+        assert_eq!(LockScreen::attempts_warning(0), None);
+        assert_eq!(
+            LockScreen::attempts_warning(1).as_deref(),
+            Some("1 failed attempt — 4 left before a lockout.")
+        );
+        assert_eq!(
+            LockScreen::attempts_warning(4).as_deref(),
+            Some("4 failed attempts — 1 left before a lockout.")
+        );
+        // At the limit the lockout itself (countdown + error) is
+        // the message, so no warning line.
+        assert_eq!(LockScreen::attempts_warning(5), None);
+        assert_eq!(LockScreen::attempts_warning(9), None);
+    }
+
+    #[test]
+    fn lockout_message_counts_down_in_minutes_and_seconds() {
+        assert_eq!(
+            LockScreen::lockout_message(90),
+            "Too many wrong tries, so password unlock is paused for 1m 30s. Your recovery key still works."
+        );
+        assert_eq!(
+            LockScreen::lockout_message(45),
+            "Too many wrong tries, so password unlock is paused for 45s. Your recovery key still works."
+        );
+        assert_eq!(
+            LockScreen::lockout_message(60),
+            "Too many wrong tries, so password unlock is paused for 1m 0s. Your recovery key still works."
         );
     }
 }

@@ -175,6 +175,21 @@ impl<'a> Field<'a> {
         self
     }
 
+    /// The accessible name for this field: the hint text a sighted
+    /// user reads in the empty field, when one is set. egui's
+    /// TextEdit reports role + value + hint but no name, so without
+    /// this the field is announced as an unnamed text input — every
+    /// field in the app (search, title, passwords, …) included.
+    /// A field with no hint stays unnamed; wiring its visible label
+    /// in is a per-call-site job, not this one.
+    fn accessible_name(&self) -> Option<&str> {
+        if self.hint.is_empty() {
+            None
+        } else {
+            Some(self.hint)
+        }
+    }
+
     pub fn show(self, ui: &mut Ui, th: &Theme) -> FieldOutput {
         register(ui.ctx(), self.id);
         let width = self.width.unwrap_or_else(|| ui.available_width()).max(0.0);
@@ -264,6 +279,14 @@ impl<'a> Field<'a> {
             })
             .inner;
         let response = output.response.response;
+        // Name the edit control from its hint, after egui's own
+        // TextEdit info is set: `accessible_name` only sets the
+        // accesskit label, so role, value and hint reporting are
+        // untouched, and it is a no-op with no screen reader.
+        let response = match self.accessible_name() {
+            Some(name) => response.accessible_name(name),
+            None => response,
+        };
         let masked_now = self.password && !revealed;
         if response.secondary_clicked() {
             if self.enabled {
@@ -468,5 +491,19 @@ mod tests {
         assert!(!stale(10, 10));
         assert!(!stale(10, 11));
         assert!(stale(10, 12));
+    }
+
+    #[test]
+    fn accessible_name_is_the_hint_when_set() {
+        let mut buf = String::new();
+        let field = Field::new("test", &mut buf).hint("Search vault (Ctrl+K)");
+        assert_eq!(field.accessible_name(), Some("Search vault (Ctrl+K)"));
+    }
+
+    #[test]
+    fn accessible_name_is_none_without_a_hint() {
+        let mut buf = String::new();
+        let field = Field::new("test", &mut buf);
+        assert_eq!(field.accessible_name(), None);
     }
 }

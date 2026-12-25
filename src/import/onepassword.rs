@@ -9,6 +9,7 @@ use super::{
     check_size, field, normalize_expiry, normalize_totp, ImportError, ImportResult, Imported,
 };
 use crate::logic::ids::{new_id, now_ms};
+use crate::logic::validate::has_no_visible_characters;
 use crate::model::json::{js_bool, js_str, js_truthy};
 use crate::model::{Category, HistoryItem, VaultEntry};
 
@@ -110,10 +111,17 @@ fn import_json(data: &Value) -> Imported {
             .get("details")
             .filter(|v| js_truthy(Some(v)))
             .unwrap_or(&empty);
-        let title = text_or(
-            overview.get("title"),
-            &text_or(item.get("title"), "Imported Item"),
-        );
+        let title = {
+            let t = text_or(
+                overview.get("title"),
+                &text_or(item.get("title"), "Imported Item"),
+            );
+            if has_no_visible_characters(&t) {
+                "Imported Item".to_string()
+            } else {
+                t
+            }
+        };
         // Trashed items must not come back live: skip
         // and report, like the Bitwarden/Proton importers.
         if js_bool(item.get("trashed")) {
@@ -129,7 +137,7 @@ fn import_json(data: &Value) -> Imported {
         let mut urls: Vec<String> = Vec::new();
         let mut push_url = |u: String| {
             let u = u.trim().to_string();
-            if !u.is_empty() && !urls.contains(&u) {
+            if !has_no_visible_characters(&u) && !urls.contains(&u) {
                 urls.push(u);
             }
         };
@@ -151,7 +159,12 @@ fn import_json(data: &Value) -> Imported {
         let tags: Vec<String> = overview
             .get("tags")
             .and_then(Value::as_array)
-            .map(|a| a.iter().map(|t| js_str(Some(t))).collect())
+            .map(|a| {
+                a.iter()
+                    .map(|t| js_str(Some(t)))
+                    .filter(|t| !has_no_visible_characters(t))
+                    .collect()
+            })
             .unwrap_or_default();
         let cat_hint = text_or(
             item.get("categoryUuid"),
@@ -170,7 +183,7 @@ fn import_json(data: &Value) -> Imported {
             .filter(|f| f.is_object())
         {
             let value = text_or(f.get("value"), "");
-            if value.is_empty() {
+            if has_no_visible_characters(&value) {
                 continue;
             }
             let label = text_or(f.get("name"), &text_or(f.get("designation"), "Field"));
@@ -189,7 +202,7 @@ fn import_json(data: &Value) -> Imported {
                 list.iter()
                     .filter_map(|h| {
                         let value = text_or(h.get("value"), &text_or(h.get("password"), ""));
-                        if value.is_empty() {
+                        if has_no_visible_characters(&value) {
                             return None;
                         }
                         Some(HistoryItem {
@@ -279,7 +292,7 @@ fn import_json(data: &Value) -> Imported {
                 let val = known
                     .iter()
                     .map(|k| text_or(vget(k), ""))
-                    .find(|v| !v.is_empty())
+                    .find(|v| !has_no_visible_characters(v))
                     .or_else(|| {
                         date_ms.map(|ms| {
                             crate::vault::backup::iso8601_utc(ms.div_euclid(1000))[..10].to_string()
@@ -297,7 +310,9 @@ fn import_json(data: &Value) -> Imported {
                                 !known.contains(&k.as_str()) && *k != "totp" && *k != "date"
                             })
                             .find_map(|(_, v)| match v {
-                                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                                Value::String(s) if !has_no_visible_characters(s) => {
+                                    Some(s.clone())
+                                }
                                 Value::Number(_) | Value::Bool(_) => Some(js_str(Some(v))),
                                 _ => None,
                             })
@@ -331,9 +346,9 @@ fn import_json(data: &Value) -> Imported {
                     // A second different value for the same slot
                     // stays as a custom field below.
                 }
-                if !val.is_empty() {
+                if !has_no_visible_characters(&val) {
                     all_fields.push((
-                        if ftitle.is_empty() {
+                        if has_no_visible_characters(&ftitle) {
                             "Field".to_string()
                         } else {
                             ftitle.clone()
@@ -348,7 +363,7 @@ fn import_json(data: &Value) -> Imported {
                     // hidden fields instead of dropping them.
                     fn collect(prefix: &str, value: &Value, out: &mut Vec<(String, String)>) {
                         match value {
-                            Value::String(text) if !text.is_empty() => {
+                            Value::String(text) if !has_no_visible_characters(text) => {
                                 out.push((prefix.to_string(), text.clone()))
                             }
                             Value::Number(_) | Value::Bool(_) => {
@@ -373,7 +388,11 @@ fn import_json(data: &Value) -> Imported {
                             collect(
                                 &format!(
                                     "{} {key}",
-                                    if ftitle.is_empty() { "Field" } else { &ftitle }
+                                    if has_no_visible_characters(&ftitle) {
+                                        "Field"
+                                    } else {
+                                        &ftitle
+                                    }
                                 ),
                                 child,
                                 &mut leaves,
@@ -415,7 +434,14 @@ fn import_json(data: &Value) -> Imported {
                 password = value.clone();
             }
         }
-        let notes = text_or(details.get("notesPlain"), "");
+        let notes = {
+            let n = text_or(details.get("notesPlain"), "");
+            if has_no_visible_characters(&n) {
+                String::new()
+            } else {
+                n
+            }
+        };
         let as_fields = |skip_card_slots: bool| {
             all_fields
                 .iter()
@@ -581,7 +607,11 @@ fn import_json(data: &Value) -> Imported {
             }
         }
     }
-    Ok(ImportResult { entries, skipped })
+    Ok(ImportResult {
+        entries,
+        skipped,
+        warnings: Vec::new(),
+    })
 }
 
 fn import_csv(raw: &str) -> Imported {
@@ -600,29 +630,36 @@ fn import_csv(raw: &str) -> Imported {
         let first = |ks: &[&str]| {
             ks.iter()
                 .map(|k| g(k))
-                .find(|v| !v.is_empty())
+                .find(|v| !has_no_visible_characters(v))
                 .unwrap_or_default()
+        };
+        let clean = |s: String| {
+            if has_no_visible_characters(&s) {
+                String::new()
+            } else {
+                s
+            }
         };
         let title = {
             let t = g("title");
-            if t.is_empty() {
+            if has_no_visible_characters(&t) {
                 "Imported Login".to_string()
             } else {
                 t
             }
         };
         let url = first(&["url", "website"]);
-        let username = g("username");
-        let password = g("password");
+        let username = clean(g("username"));
+        let password = clean(g("password"));
         let totp = normalize_totp(&first(&["otpauth", "one-time password"]));
         let tags_raw = g("tags");
         let tags: Vec<String> = tags_raw
             .split([';', ','])
             .map(str::trim)
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !has_no_visible_characters(t))
             .map(str::to_string)
             .collect();
-        let notes = g("notes");
+        let notes = clean(g("notes"));
         let type_col = g("type").to_lowercase();
         let fav = matches!(
             g("favorite").trim().to_lowercase().as_str(),
@@ -653,7 +690,7 @@ fn import_csv(raw: &str) -> Imported {
                 continue;
             }
             let value = r.get(idx).cloned().unwrap_or_default();
-            if !value.is_empty() {
+            if !has_no_visible_characters(&value) {
                 let sensitive = [
                     "password", "secret", "token", "key", "pin", "cvv", "card", "recovery",
                 ]
@@ -671,13 +708,26 @@ fn import_csv(raw: &str) -> Imported {
             }
         }
         for (idx, value) in r.iter().enumerate().skip(cols.headers().count()) {
-            if !value.is_empty() {
+            if !has_no_visible_characters(value) {
                 extra_fields.push(field(
                     format!("Extra column {}", idx + 1),
                     value.clone(),
                     true,
                 ));
             }
+        }
+        // Alias columns: the first visible value fills the slot,
+        // a second DIFFERING alias value is real data, not a
+        // duplicate — preserve it as a custom field (the same
+        // mechanism extra/duplicate columns use) instead of
+        // dropping it because both names are "consumed".
+        let website = g("website");
+        if !has_no_visible_characters(&website) && website.trim() != url.trim() {
+            extra_fields.extend(super::extra_url_fields(&[website.trim().to_string()]));
+        }
+        let otp_alias = normalize_totp(&g("one-time password"));
+        if !otp_alias.is_empty() && otp_alias != totp {
+            extra_fields.push(field("One-time password", otp_alias, true));
         }
         // A trashed/archived row must not come back live.
         let flagged = |k: &str| matches!(g(k).trim().to_lowercase().as_str(), "true" | "yes" | "1");
@@ -705,7 +755,11 @@ fn import_csv(raw: &str) -> Imported {
         e.custom_fields = extra_fields;
         entries.push(e);
     }
-    Ok(ImportResult { entries, skipped })
+    Ok(ImportResult {
+        entries,
+        skipped,
+        warnings: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -775,6 +829,44 @@ mod tests {
                 {"id": "expiry", "title": "Expiry", "value": {"string": "203012"}}]}]}}]});
         let r = import(&data.to_string()).unwrap();
         assert_eq!(r.entries[0].card_expiry.as_deref(), Some("12/30"));
+    }
+
+    #[test]
+    fn compact_mm_yyyy_card_expiry_is_normalized() {
+        // MMYYYY compact ("122030") is the shape some exports
+        // use; `normalize_expiry` only read YYYYMM, so it landed
+        // raw "122030" — not MM/YY, and `valid_expiry` rejects
+        // it the first time the card is edited.
+        let data = json!({"items": [{"categoryUuid": "002", "overview": {"title": "Card"},
+            "details": {"sections": [{"fields": [
+                {"id": "ccnum", "title": "Card Number", "value": {"string": "4111111111111111"}},
+                {"id": "expiry", "title": "Expiry", "value": {"string": "122030"}}]}]}}]});
+        let r = import(&data.to_string()).unwrap();
+        assert_eq!(r.entries[0].card_expiry.as_deref(), Some("12/30"));
+    }
+
+    #[test]
+    fn dotted_and_spaced_card_expiry_is_normalized() {
+        // Dot-separated ("12.28", the shape some European
+        // exports use) and space-padded ("12 / 28") expiries
+        // land raw — `normalize_expiry` only split on '/' and
+        // '-', and a side with a space failed the digit check —
+        // and `valid_expiry` rejects the raw value the first
+        // time the card is edited. Same failure mode run 88
+        // closed for compact MMYYYY.
+        for (raw, want) in [
+            ("12.28", "12/28"),
+            ("12 / 28", "12/28"),
+            ("12.2030", "12/30"),
+            ("2030.12", "12/30"),
+        ] {
+            let data = json!({"items": [{"categoryUuid": "002", "overview": {"title": "Card"},
+                "details": {"sections": [{"fields": [
+                    {"id": "ccnum", "title": "Card Number", "value": {"string": "4111111111111111"}},
+                    {"id": "expiry", "title": "Expiry", "value": {"string": raw}}]}]}}]});
+            let r = import(&data.to_string()).unwrap();
+            assert_eq!(r.entries[0].card_expiry.as_deref(), Some(want), "{raw}");
+        }
     }
 
     #[test]
@@ -944,11 +1036,107 @@ mod tests {
     }
 
     #[test]
+    fn invisible_only_login_fields_land_empty() {
+        let zw = "\u{200b}";
+        let data = json!({"items": [{"categoryUuid": "001",
+            "overview": {"title": zw, "url": zw, "tags": [zw, "real-tag"]},
+            "details": {"notesPlain": zw,
+                "loginFields": [{"designation": "username", "value": zw},
+                                {"designation": "password", "value": zw}],
+                "passwordHistory": [{"value": zw, "time": 1700000000}]}}]});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.title, "Imported Item");
+        assert_eq!(e.username, "");
+        assert_eq!(e.password.as_deref(), Some(""));
+        assert_eq!(e.url, "");
+        assert_eq!(e.notes, "");
+        assert_eq!(e.tags, vec!["real-tag".to_string()]);
+        assert!(e.password_history.is_empty());
+    }
+
+    #[test]
+    fn csv_differing_alias_columns_are_preserved_not_dropped() {
+        // url+website and otpauth+one-time password are alias
+        // pairs: first fills the slot, a second differing value
+        // used to vanish (both names are "consumed").
+        let csv = "title,url,website,username,password,notes,otpauth,one-time password,tags,type,favorite,trashed\n\
+                   Site,https://a.example.com,https://b.example.com,u,p,,JBSWY3DPEHPK3PXP,GEZDGNBVGY3TQOJQ,,login,,false\n";
+        let r = import(csv).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.url, "https://a.example.com");
+        assert_eq!(e.totp(), "JBSWY3DPEHPK3PXP");
+        assert!(e
+            .custom_fields
+            .iter()
+            .any(|f| f.label == "Additional URL" && f.value == "https://b.example.com"));
+        assert!(e.custom_fields.iter().any(|f| {
+            f.label == "One-time password" && f.value == "GEZDGNBVGY3TQOJQ" && f.hidden
+        }));
+        // Same value in both aliases: no duplicate field. Alias
+        // alone still fills the slot.
+        let csv = "title,url,website,username,password,notes,otpauth,one-time password,tags,type,favorite,trashed\n\
+                   Site,https://a.example.com,https://a.example.com,u,p,,,JBSWY3DPEHPK3PXP,,login,,false\n\
+                   Two,,https://only.example.com,u,p,,,,,login,,false\n";
+        let r = import(csv).unwrap();
+        assert!(r.entries[0].custom_fields.is_empty());
+        assert_eq!(r.entries[0].totp(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(r.entries[1].url, "https://only.example.com");
+        assert!(r.entries[1].custom_fields.is_empty());
+    }
+
+    #[test]
+    fn csv_invisible_only_fields_land_empty() {
+        let zw = "\u{200b}";
+        let csv = format!(
+            "title,url,username,password,notes,otpauth,tags,type,favorite,trashed\n{zw},{zw},{zw},{zw},{zw},,{zw},login,,false\n"
+        );
+        let r = import(&csv).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.title, "Imported Login");
+        assert_eq!(e.username, "");
+        assert_eq!(e.password.as_deref(), Some(""));
+        assert_eq!(e.url, "");
+        assert_eq!(e.notes, "");
+        assert!(e.tags.is_empty());
+    }
+
+    #[test]
     fn keeps_unix_second_item_timestamps() {
         let data = json!({"items": [{"categoryUuid": "001", "createdAt": 1609459200, "updatedAt": 1640995200,
             "overview": {"title": "Timed"}, "details": {"loginFields": [{"designation": "username", "value": "u"}]}}]});
         let r = import(&data.to_string()).unwrap();
         assert_eq!(r.entries[0].created_at, 1609459200000);
         assert_eq!(r.entries[0].updated_at, 1640995200000);
+    }
+
+    #[test]
+    fn invisible_only_unknown_scalar_does_not_land_in_card_slot() {
+        let zw = "\u{200b}";
+        let data = json!({"items": [{"categoryUuid": "002", "overview": {"title": "Card"},
+        "details": {"sections": [{"fields": [
+            {"id": "ccnum", "title": "Card Number", "value": {"string": "4111111111111111"}},
+            {"id": "cardholder", "title": "Cardholder", "value": {"creditCardType": zw}}
+        ]}]}}]});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert_eq!(e.category, Category::Card);
+        assert!(e.cardholder_name.is_empty());
+    }
+
+    #[test]
+    fn invisible_only_object_leaf_does_not_land_as_custom_field() {
+        let zw = "\u{200b}";
+        let data = json!({"items": [{"categoryUuid": "001", "overview": {"title": "Login"},
+        "details": {"loginFields": [{"designation": "username", "value": "u"}],
+                    "sections": [{"fields": [
+                        {"title": "Address", "value": {"street": zw}}
+                    ]}]}}]});
+        let r = import(&data.to_string()).unwrap();
+        let e = &r.entries[0];
+        assert!(!e
+            .custom_fields
+            .iter()
+            .any(|f| has_no_visible_characters(&f.value)));
     }
 }

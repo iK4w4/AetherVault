@@ -16,6 +16,7 @@
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rand::RngExt;
+use zeroize::Zeroizing;
 
 use crate::errors::{Result, VaultError};
 
@@ -232,8 +233,18 @@ pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<String> {
     }
     let mut rng = UnwrapErr(SysRng);
     let mut parts: Vec<String> = Vec::with_capacity(opts.words);
-    for _ in 0..opts.words {
-        let mut w = WORDLIST[rng.random_range(0..WORDLIST.len())].to_string();
+    // Draw without replacement: a repeated word would cost
+    // entropy the meter claims (log2(P(7776, words)) assumes
+    // distinct draws), and a 20-word draw repeats ~2.4% of
+    // the time with replacement. Rejection is cheap here —
+    // at most 20 picks out of 7,776.
+    let mut used: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    while parts.len() < opts.words {
+        let idx = rng.random_range(0..WORDLIST.len());
+        if !used.insert(idx) {
+            continue;
+        }
+        let mut w = WORDLIST[idx].to_string();
         if opts.capitalize {
             let mut cs = w.chars();
             if let Some(first) = cs.next() {
@@ -251,9 +262,15 @@ pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<String> {
 }
 
 /// Exact entropy of a passphrase under this generator:
-/// `words * log2(7776)` plus the optional digit.
+/// log2(P(7776, words)) — draws are without replacement (run 92),
+/// so each pick has one fewer word to choose from — plus the
+/// optional digit. Capitalising is deterministic, so it adds
+/// nothing.
 pub fn passphrase_entropy_bits(opts: &PassphraseOptions) -> f64 {
-    let mut bits = opts.words as f64 * (WORDLIST.len() as f64).log2();
+    let mut bits = 0.0;
+    for i in 0..opts.words {
+        bits += ((WORDLIST.len() - i) as f64).log2();
+    }
     if opts.append_digit {
         bits += (10f64).log2();
     }
@@ -265,18 +282,23 @@ pub fn passphrase_entropy_bits(opts: &PassphraseOptions) -> f64 {
 /// 24 random bytes mapped `byte % 32`.
 pub const RECOVERY_ALPHABET: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 /// Canonical grouped form: `AEV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (33 chars).
-pub fn generate_recovery_key() -> String {
-    let bytes = crate::crypto::random_bytes::<24>();
+/// Returned in a `Zeroizing` buffer, and every intermediate copy
+/// (random bytes, ungrouped body) is wiped on drop: the key is a
+/// full vault credential, shown exactly once.
+pub fn generate_recovery_key() -> Zeroizing<String> {
+    let bytes = Zeroizing::new(crate::crypto::random_bytes::<24>());
     let alpha: Vec<char> = RECOVERY_ALPHABET.chars().collect();
-    let body: String = bytes
-        .iter()
-        .map(|b| alpha[(*b as usize) % alpha.len()])
-        .collect();
+    let body: Zeroizing<String> = Zeroizing::new(
+        bytes
+            .iter()
+            .map(|b| alpha[(*b as usize) % alpha.len()])
+            .collect(),
+    );
     regroup_recovery(&body)
 }
 
-fn regroup_recovery(body: &str) -> String {
-    let mut out = String::with_capacity(33);
+fn regroup_recovery(body: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(33));
     out.push_str("AEV");
     for chunk in body.as_bytes().chunks(4) {
         out.push('-');
@@ -292,12 +314,16 @@ fn regroup_recovery(body: &str) -> String {
 /// else is a typo or a wrong key, not a recovery key — reject it
 /// instead of silently accepting a truncated key that can never
 /// unlock anything.
-pub fn try_normalize_recovery_key(input: &str) -> Result<String> {
-    let clean: String = input
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
+pub fn try_normalize_recovery_key(input: &str) -> Result<Zeroizing<String>> {
+    // The cleaned copy is the recovery key itself: wipe it on
+    // drop, like the regrouped result.
+    let clean: Zeroizing<String> = Zeroizing::new(
+        input
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect(),
+    );
     // A 24-char input starting with AEV is a TRUNCATED full key
     // (the first 24 chars of AEV + 24), not a bare body — treating
     // it as a body would silently regroup it into a different key
@@ -490,6 +516,42 @@ mod tests {
     }
 
     #[test]
+    fn passphrase_entropy_is_exact_without_replacement() {
+        // Run 92 made draws without replacement, so the exact
+        // entropy is log2(P(7776, words)) = sum log2(7776 - i),
+        // not words * log2(7776): at 20 words the naive figure
+        // overstates by ~0.035 bits (258.496 vs 258.461).
+        let opts = PassphraseOptions {
+            words: 20,
+            separator: "_".to_string(),
+            capitalize: false,
+            append_digit: false,
+        };
+        assert!((passphrase_entropy_bits(&opts) - 258.461).abs() < 0.01);
+    }
+
+    #[test]
+    fn passphrase_words_never_repeat() {
+        // A repeated word costs entropy the meter claims: with
+        // replacement, a 20-word draw repeats ~2.4% of the time,
+        // so 100 draws almost always contain a repeat.
+        let opts = PassphraseOptions {
+            words: 20,
+            separator: "_".to_string(),
+            capitalize: false,
+            append_digit: false,
+        };
+        for _ in 0..100 {
+            let pp = generate_passphrase(&opts).expect("gen");
+            let mut words: Vec<&str> = pp.split('_').collect();
+            assert_eq!(words.len(), 20);
+            words.sort_unstable();
+            words.dedup();
+            assert_eq!(words.len(), 20, "repeated word in {pp}");
+        }
+    }
+
+    #[test]
     fn recovery_key_strict_normalisation() {
         let key = generate_recovery_key();
         // Format: AEV- + 6 groups of 4 (33 chars total).
@@ -513,7 +575,7 @@ mod tests {
         // Anything that is not exactly 24 body chars is rejected.
         assert!(try_normalize_recovery_key("ABCD-1234").is_err());
         assert!(try_normalize_recovery_key("").is_err());
-        assert!(try_normalize_recovery_key(&format!("{key}-ABCD")).is_err());
+        assert!(try_normalize_recovery_key(&format!("{}-ABCD", *key)).is_err());
         // Characters outside the alphabet (0/1/I/O) are rejected.
         assert!(try_normalize_recovery_key("AEV-0000-0000-0000-0000-0000-0000").is_err());
         assert!(try_normalize_recovery_key("AEV-IIII-IIII-IIII-IIII-IIII-IIII").is_err());

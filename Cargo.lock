@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "aethervault"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes",
  "arboard",
@@ -241,6 +241,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.2.17",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]

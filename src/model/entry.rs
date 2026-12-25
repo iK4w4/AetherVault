@@ -385,7 +385,7 @@ impl VaultEntry {
     }
 
     pub fn has_totp(&self) -> bool {
-        !self.totp().trim().is_empty()
+        !self.totp().is_empty() && !crate::logic::validate::has_no_visible_characters(self.totp())
     }
 }
 
@@ -439,6 +439,17 @@ impl Drop for VaultEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn has_totp_is_false_for_a_secret_of_only_invisible_characters() {
+        let mut e = VaultEntry::new(Category::Login, 0);
+        e.totp_secret = Some("\u{200c}\u{200b}".to_string());
+        assert!(!e.has_totp());
+        e.totp_secret = Some("   ".to_string());
+        assert!(!e.has_totp());
+        e.totp_secret = Some("JBSWY3DPEHPK3PXP".to_string());
+        assert!(e.has_totp());
+    }
 
     #[test]
     fn known_and_unknown_fields_round_trip() {

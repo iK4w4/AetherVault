@@ -14,12 +14,34 @@ vault.throttle.json
 aethervault.log
 aethervault.log.old
 aethervault.prefs.json
+AetherVault.exe.old
+AetherVault.exe.old.marker
+AetherVault.exe.update-pending
+AetherVault.exe.failed*
+AetherVault-update/
 
 # Plaintext exports the app writes: the recovery key and the
 # CSV export of every entry. Never commit either.
 aethervault-recovery-key.txt
 aethervault-export-*.csv
 
+
+# Secrets and credentials: environment files, private keys,
+# and anything named like a token/credential dump. Never
+# commit any of these, public or private. Rust source that
+# merely mentions tokens/credentials stays trackable via the
+# negations below (a future src/token.rs must not vanish
+# silently), as do the usual placeholder env examples.
+.env*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*token*
+*credential*
+!*token*/
+!*credential*/
+!*.rs
 
 # Rust build output
 /target/

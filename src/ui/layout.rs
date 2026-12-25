@@ -49,6 +49,11 @@ pub const BTN_H: f32 = 40.0;
 pub const BTN_H_S: f32 = 36.0;
 /// Small inline button height (copy buttons, chips actions).
 pub const BTN_H_XS: f32 = 32.0;
+/// Minimum interactive target size (WCAG 2.2 AA, 24x24 CSS px):
+/// no clickable control may be smaller than this in either
+/// dimension. Glyphs inside may be smaller; the hit rect is
+/// what counts.
+pub const TARGET_MIN: f32 = 24.0;
 /// Square icon-button size in credit/footer rows.
 pub const ICON_BTN: f32 = 28.0;
 /// Square icon-button size in toolbars/rows.
@@ -100,3 +105,35 @@ pub const RADIUS_CARD: f32 = 20.0;
 pub const RADIUS_CTRL: f32 = 14.0;
 /// Corner radius: small buttons/chips.
 pub const RADIUS_S: f32 = 10.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_sizes_meet_minimum_target() {
+        // WCAG 2.2 AA: every clickable control is at least
+        // TARGET_MIN in both dimensions, so a small glyph never
+        // means a small hit target (the tag remove "x" was 18).
+        for (name, size) in [
+            ("BTN_H", BTN_H),
+            ("BTN_H_S", BTN_H_S),
+            ("BTN_H_XS", BTN_H_XS),
+            ("ICON_BTN", ICON_BTN),
+            ("ICON_BTN_M", ICON_BTN_M),
+            ("ICON_BTN_L", ICON_BTN_L),
+            ("FIELD_H", FIELD_H),
+            ("SELECT_H", SELECT_H),
+            ("NAV_PITCH_MIN", NAV_PITCH_MIN),
+            ("NAV_CHIP", NAV_CHIP),
+            ("MENU_ROW_H", MENU_ROW_H),
+            ("LIST_ROW_H", LIST_ROW_H),
+        ] {
+            assert!(
+                size >= TARGET_MIN,
+                "{name} is {size}, below TARGET_MIN {TARGET_MIN}"
+            );
+        }
+        assert_eq!(TARGET_MIN, 24.0);
+    }
+}

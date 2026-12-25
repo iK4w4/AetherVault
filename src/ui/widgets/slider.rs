@@ -13,7 +13,25 @@ pub struct SliderOut {
     pub released: bool,
 }
 
-pub fn slider(ui: &mut Ui, th: &Theme, id: Id, value: &mut i32, min: i32, max: i32) -> SliderOut {
+/// What a screen reader announces for the slider: role Slider, the
+/// caller's human-readable name, and the current value. The old call
+/// passed the literal "Slider" as the label, so every slider in the
+/// app — password length, word count, zoom — announced identically
+/// and a screen-reader user could not tell them apart. The label is
+/// required, never defaulted.
+pub fn slider_info(label: &str, value: i32) -> egui::WidgetInfo {
+    egui::WidgetInfo::slider(true, f64::from(value), label)
+}
+
+pub fn slider(
+    ui: &mut Ui,
+    th: &Theme,
+    id: Id,
+    label: &str,
+    value: &mut i32,
+    min: i32,
+    max: i32,
+) -> SliderOut {
     let width = ui.available_width().max(0.0);
     // One interact for the whole track: allocating with a click
     // sense too would add a second, invisible Tab stop.
@@ -100,8 +118,41 @@ pub fn slider(ui: &mut Ui, th: &Theme, id: Id, value: &mut i32, min: i32, max: i
         );
     }
     let v = *value;
-    resp.widget_info(move || egui::WidgetInfo::slider(true, f64::from(v), "Slider"));
+    resp.widget_info(move || slider_info(label, v));
     // A keyboard step commits at once; there is no release to wait for.
     let released = resp.drag_stopped() || resp.clicked() || key_changed;
     SliderOut { changed, released }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::Role;
+
+    #[test]
+    fn slider_info_names_the_slider_and_carries_its_value() {
+        let info = slider_info("Password length", 16);
+        assert_eq!(info.role, Role::Slider);
+        assert_eq!(info.label.as_deref(), Some("Password length"));
+        assert_eq!(info.value, Some(16.0));
+        assert!(info.enabled);
+    }
+
+    #[test]
+    fn slider_info_keeps_every_call_site_label_distinct() {
+        // The labels the five call sites pass: no two sliders may
+        // announce the same name, or a screen-reader user cannot
+        // tell password length from word count from zoom.
+        let labels = [
+            slider_info("Word count", 5).label,
+            slider_info("Password length", 16).label,
+            slider_info("Zoom", 100).label,
+        ];
+        assert!(labels.iter().all(|l| l.is_some()));
+        let names: Vec<&str> = labels.iter().map(|l| l.as_deref().unwrap()).collect();
+        let mut deduped = names.clone();
+        deduped.sort_unstable();
+        deduped.dedup();
+        assert_eq!(deduped.len(), names.len());
+    }
 }

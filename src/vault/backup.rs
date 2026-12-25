@@ -103,6 +103,21 @@ pub fn export_backup(payload_json: &str, password: &str) -> Result<String> {
             "Backup password must be at least 8 characters.".into(),
         ));
     }
+    // No zxcvbn gate guards this path (unlike the master
+    // password in the UI), so an all-whitespace password —
+    // almost always pasted spaces by accident — must be
+    // refused here, not left protecting an offline-attackable
+    // backup file. Same for invisible paste marks: none is
+    // whitespace, so `trim` misses them and eight zero-width
+    // spaces would have protected the backup with a password
+    // the user can see nothing of. Real content with
+    // surrounding spaces still passes.
+    if crate::logic::validate::has_no_visible_characters(password) {
+        return Err(VaultError::Validation(
+            "Backup password can't be only spaces or invisible characters — type a password with letters or numbers."
+                .into(),
+        ));
+    }
     // Same floor as the master password (length, checked
     // above, + the common-password list). Strength judgment is
     // the interface zxcvbn gate's alone — see
@@ -252,6 +267,30 @@ pub(crate) fn import_backup_classified(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_whitespace_backup_password_rejected() {
+        // 8+ chars of nothing but spaces/tabs clears the
+        // length floor but must not protect a backup: the
+        // export has no zxcvbn gate, so the backend is the
+        // only judge here.
+        assert!(export_backup(r#"{"entries":[]}"#, "        ").is_err());
+        assert!(export_backup(r#"{"entries":[]}"#, "\t \t \t \t").is_err());
+        // Invisible paste marks are not whitespace, so `trim`
+        // missed them: eight zero-width spaces would have
+        // protected the backup with a password the user can
+        // see nothing of.
+        assert!(export_backup(
+            r#"{"entries":[]}"#,
+            "\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}"
+        )
+        .is_err());
+        assert!(
+            export_backup(r#"{"entries":[]}"#, " \u{feff} \u{200b} \u{200c} \u{200b}").is_err()
+        );
+        // Real content with surrounding spaces still exports.
+        assert!(export_backup(r#"{"entries":[]}"#, "  export passphrase 42!  ").is_ok());
+    }
 
     #[test]
     fn iso8601_known_dates() {

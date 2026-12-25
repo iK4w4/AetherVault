@@ -10,6 +10,7 @@ use super::lock::{LockOutcome, LockScreen};
 use super::notices::Notices;
 use super::prefs::Prefs;
 use super::style::Theme;
+use super::update_ui::{UpdateEvent, UpdateUi};
 use super::vault::{Vault, VaultEvent};
 use crate::platform::tray::{Tray, TrayEvents};
 use crate::service::Service;
@@ -51,6 +52,10 @@ pub struct AetherApp {
     last_activity: Instant,
     started: Instant,
     first_frame_logged: bool,
+    update: UpdateUi,
+    /// The update is installed and the new copy is reopening:
+    /// closing now is the plan, not a quit to second-guess.
+    update_quitting: bool,
 }
 
 impl AetherApp {
@@ -74,6 +79,13 @@ impl AetherApp {
         let tray = Tray::new(events, move || wake_ctx.request_repaint());
         let wake_ctx = ctx.clone();
         crate::autolock::spawn_watchdog(svc.clone(), move || wake_ctx.request_repaint());
+        // Check-only on startup, and only if the user left it
+        // on: a newer release shows as a banner, installing
+        // always needs a click in the notes dialog.
+        let mut update = UpdateUi::default();
+        if prefs.update_check {
+            update.start_check(&ctx, false);
+        }
         Self {
             screen: Screen::Lock(Box::new(LockScreen::new(&ctx, &svc))),
             theme_key: (prefs.palette.clone(), prefs.dark),
@@ -87,6 +99,8 @@ impl AetherApp {
             last_activity: Instant::now(),
             started,
             first_frame_logged: false,
+            update,
+            update_quitting: false,
         }
     }
 
@@ -141,10 +155,70 @@ impl AetherApp {
             );
             return;
         }
+        if self.update.installing() {
+            self.restore(ctx);
+            self.notices.toast(if self.update.swapping() {
+                "An update is being installed. Wait for it to finish."
+            } else {
+                "An update is being installed. Wait for it to finish, or cancel it first."
+            });
+            return;
+        }
         self.svc.lock();
         crate::log::line("app quitting");
         self.tray.hide();
         ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Why installing must wait right now, or None when safe.
+    fn update_block_reason(&self) -> Option<&'static str> {
+        let (locked, unsaved) = match &self.screen {
+            Screen::Lock(_) => (true, false),
+            Screen::Vault(v) => (false, v.has_unsaved_work()),
+        };
+        crate::update::install_block_reason(locked, unsaved, crate::autolock::recovery_key_held())
+    }
+
+    fn handle_update_event(&mut self, ctx: &Context, event: UpdateEvent) {
+        match event {
+            UpdateEvent::Dismissed(version) => {
+                self.prefs.update_dismissed = version;
+                self.prefs.save();
+            }
+            UpdateEvent::InstallRequested => {
+                if let Some(reason) = self.update_block_reason() {
+                    self.notices.toast(reason);
+                    return;
+                }
+                // Lock before downloading: the vault stays locked
+                // through the swap and the reopen, and nothing
+                // unlocked is in memory while files move.
+                if matches!(self.screen, Screen::Vault(_)) {
+                    self.lock(ctx);
+                }
+                self.update.start_install(ctx);
+            }
+            UpdateEvent::Installed(exe) => {
+                crate::log::line("update installed; reopening");
+                self.svc.lock();
+                crate::vault::clipboard::clear_tracked_secret_final();
+                self.tray.hide();
+                match crate::update::relaunch_updated(&exe) {
+                    Ok(()) => {
+                        self.update_quitting = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                    Err(e) => {
+                        // Installed but not reopened: leave the
+                        // busy states so quitting works again,
+                        // and say plainly what to do.
+                        crate::log::line(&format!("update reopen failed: {e}"));
+                        self.update_quitting = false;
+                        self.update.relaunch_failed();
+                    }
+                }
+            }
+        }
     }
 
     fn apply_look(&mut self, ctx: &Context) {
@@ -240,7 +314,19 @@ impl eframe::App for AetherApp {
             self.tray.hide();
         }
         if ctx.input(|i| i.viewport().close_requested()) {
-            if crate::autolock::recovery_key_held() {
+            if self.update_quitting {
+                self.svc.lock();
+            } else if self.update.installing() {
+                // Same refusal as quit(): the swap must not be
+                // interrupted halfway.
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.restore(ctx);
+                self.notices.toast(if self.update.swapping() {
+                    "An update is being installed. Wait for it to finish."
+                } else {
+                    "An update is being installed. Wait for it to finish, or cancel it first."
+                });
+            } else if crate::autolock::recovery_key_held() {
                 // Same refusal as quit(): the held key is the
                 // only copy and lives only in memory.
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -251,6 +337,9 @@ impl eframe::App for AetherApp {
             } else {
                 self.svc.lock();
             }
+        }
+        if let Some(event) = self.update.poll() {
+            self.handle_update_event(ctx, event);
         }
         let active = ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO);
         if active && self.last_activity.elapsed().as_secs() >= 5 {
@@ -300,6 +389,13 @@ impl eframe::App for AetherApp {
                     .inner;
                 match outcome {
                     LockOutcome::Unlocked(unlocked, via_recovery) => {
+                        // The vault opened under this version: if
+                        // it was just installed by an update, that
+                        // confirms it and the previous exe kept
+                        // for rollback can go. Never on first
+                        // frame — rendering proves nothing about
+                        // opening the vault.
+                        crate::update::confirm_update_started();
                         // The typed master password / recovery key
                         // must not survive in field undo history.
                         super::widgets::field::clear_all_undoers(&ctx);
@@ -333,6 +429,7 @@ impl eframe::App for AetherApp {
                             &mut self.notices,
                             &mut self.prefs,
                             toast_action,
+                            self.update.status(),
                         )
                     })
                     .inner
@@ -349,6 +446,19 @@ impl eframe::App for AetherApp {
                         self.notices
                             .toast("Your vault on this computer was erased.");
                     }
+                    Some(VaultEvent::CheckUpdates) => {
+                        self.update.start_check(&ctx, true);
+                    }
+                    Some(VaultEvent::OpenUpdate) => {
+                        self.update.open_dialog();
+                    }
+                    Some(VaultEvent::ToggleUpdateCheck(on)) => {
+                        self.prefs.update_check = on;
+                        self.prefs.save();
+                        if on {
+                            self.update.start_check(&ctx, false);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -356,6 +466,15 @@ impl eframe::App for AetherApp {
         super::menu::show(&ctx, &th);
         super::titlebar::resize_edges(ui);
         self.route_copies(&ctx);
+        let dismissed = self.prefs.update_dismissed.clone();
+        let checks_enabled = self.prefs.update_check;
+        if let Some(event) = self.update.banner(&ctx, &th, &dismissed, checks_enabled) {
+            self.handle_update_event(&ctx, event);
+        }
+        let block_reason = self.update_block_reason();
+        if let Some(event) = self.update.dialog(&ctx, &th, block_reason) {
+            self.handle_update_event(&ctx, event);
+        }
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             crate::log::line(&format!(
@@ -378,9 +497,61 @@ pub fn run(started: Instant) {
         env!("CARGO_PKG_VERSION"),
         ")"
     ));
-    if !crate::platform::instance::acquire(super::WINDOW_TITLE) {
+    // The copy an update just installed spawns while the old
+    // copy is still closing: wait for the single-instance claim
+    // to free instead of poking a dying window. Bounded, then
+    // the normal already-running path.
+    let updated_launch = std::env::args_os()
+        .skip(1)
+        .any(|a| a.to_string_lossy() == crate::update::UPDATED_ARG);
+    let mut claimed = false;
+    if updated_launch {
+        for _ in 0..50 {
+            if crate::platform::instance::try_acquire() {
+                claimed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    if !claimed && !crate::platform::instance::acquire(super::WINDOW_TITLE) {
         crate::log::line("second instance: focused the running window and exited");
         return;
+    }
+    // A crash mid-swap can leave no exe, only the marked .old
+    // copy. If that copy is what got launched, restore it to the
+    // exe name and reopen from there.
+    if let Ok(running) = std::env::current_exe() {
+        let name = running
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        if let Some(exe_name) = name.as_deref().and_then(|n| n.strip_suffix(".old")) {
+            let exe = running.with_file_name(exe_name);
+            if crate::update::recover_interrupted_swap(&exe) {
+                crate::log::line("update swap was interrupted; restored the previous version");
+                if crate::update::relaunch_updated(&exe).is_ok() {
+                    return;
+                }
+            }
+        }
+    }
+    // With the claim held, count this start against a pending
+    // update: a new exe that never unlocks the vault rolls back
+    // to the previous one after a few tries. A second launch
+    // beside a running copy never reaches here, so it can never
+    // trigger a rollback under it.
+    if let Ok(exe) = std::env::current_exe() {
+        if crate::update::update_launch_attempt(&exe) {
+            crate::log::line("update did not start; rolled back to the previous version");
+            match crate::update::relaunch_updated(&exe) {
+                Ok(()) => return,
+                Err(e) => {
+                    crate::log::line(&format!(
+                        "rollback reopen failed ({e}); starting this copy instead"
+                    ));
+                }
+            }
+        }
     }
     // With the single-instance guard held for this folder, no
     // write can be in flight, so any stranded write_atomic temp

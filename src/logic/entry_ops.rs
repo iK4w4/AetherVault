@@ -7,9 +7,19 @@
 use std::collections::{HashMap, HashSet};
 
 use super::ids::new_id;
+use super::validate::has_no_visible_characters;
 use crate::model::{Category, HistoryItem, VaultEntry};
 
 pub const MAX_HISTORY: usize = 15;
+
+/// A slot is blank when it is empty or holds only whitespace /
+/// invisible paste marks — `is_empty` misses the marks (none of
+/// them is whitespace), so a secondary's invisible-only username
+/// used to fill a primary's empty slot with a value nobody can
+/// see or retype.
+fn is_blank(s: &str) -> bool {
+    has_no_visible_characters(s)
+}
 
 /// Insert or replace `saved`. When `previous_password` is given and
 /// differs, the audit mute is cleared (the muted finding was about
@@ -52,7 +62,7 @@ pub fn apply_password_change(
         .unwrap_or_default();
     let modified = original.is_none() || original_pw != draft.password();
     let changed_from_existing =
-        original.is_some() && !original_pw.is_empty() && original_pw != draft.password();
+        original.is_some() && !is_blank(&original_pw) && original_pw != draft.password();
     // Any password change on an existing entry — including adding
     // the first password to a passwordless (muted) entry, or
     // removing it — clears the audit mute: the muted finding was
@@ -102,7 +112,7 @@ pub fn restore_password(
     let mut seen = HashSet::new();
     e.password_history
         .retain(|h| h.password != target && seen.insert(h.password.clone()));
-    if !e.password().is_empty() && !seen.contains(e.password()) {
+    if !is_blank(e.password()) && !seen.contains(e.password()) {
         e.password_history.insert(
             0,
             HistoryItem {
@@ -188,12 +198,12 @@ pub fn merge_duplicates(
         .tags
         .iter()
         .chain(secondaries.iter().flat_map(|s| s.tags.iter()))
-        .filter(|t| seen.insert((*t).clone()))
+        .filter(|t| !has_no_visible_characters(t) && seen.insert((*t).clone()))
         .cloned()
         .collect();
     let extra_notes: Vec<String> = secondaries
         .iter()
-        .filter(|s| !s.notes.is_empty())
+        .filter(|s| !is_blank(&s.notes))
         .map(|s| format!("[Merged from {}]\n{}", s.title, s.notes))
         .collect();
     let extra_notes = extra_notes.join("\n\n");
@@ -206,62 +216,72 @@ pub fn merge_duplicates(
         .custom_fields
         .iter()
         .chain(secondaries.iter().flat_map(|s| s.custom_fields.iter()))
+        .filter(|f| {
+            !(!f.label.is_empty() && has_no_visible_characters(&f.label))
+                && !(!f.value.is_empty() && has_no_visible_characters(&f.value))
+        })
         .cloned()
         .collect();
     // Favorite and URL are carried, not dropped with the trash.
     merged.favorite = primary.favorite || secondaries.iter().any(|s| s.favorite);
-    if merged.url.is_empty() {
-        if let Some(s) = secondaries.iter().find(|s| !s.url.is_empty()) {
+    if is_blank(&merged.url) {
+        if let Some(s) = secondaries.iter().find(|s| !is_blank(&s.url)) {
             merged.url = s.url.clone();
         }
     }
-    if primary.username.is_empty() {
-        if let Some(s) = secondaries.iter().find(|s| !s.username.is_empty()) {
+    if is_blank(&primary.username) {
+        if let Some(s) = secondaries.iter().find(|s| !is_blank(&s.username)) {
             merged.username = s.username.clone();
         }
     }
     // Fill any other empty slot from the secondaries (card /
     // identity fields included) instead of trashing the only copy.
     for s in &secondaries {
-        if merged.cardholder_name.is_empty() {
+        if is_blank(&merged.cardholder_name) && !is_blank(&s.cardholder_name) {
             merged.cardholder_name = s.cardholder_name.clone();
         }
-        if merged.card_number.is_empty() {
+        if is_blank(&merged.card_number) && !is_blank(&s.card_number) {
             merged.card_number = s.card_number.clone();
         }
-        if merged.card_expiry.as_deref().unwrap_or("").is_empty() {
+        if is_blank(merged.card_expiry.as_deref().unwrap_or(""))
+            && !is_blank(s.card_expiry.as_deref().unwrap_or(""))
+        {
             merged.card_expiry = s.card_expiry.clone();
         }
-        if merged.card_cvv.as_deref().unwrap_or("").is_empty() {
+        if is_blank(merged.card_cvv.as_deref().unwrap_or(""))
+            && !is_blank(s.card_cvv.as_deref().unwrap_or(""))
+        {
             merged.card_cvv = s.card_cvv.clone();
         }
-        if merged.card_pin.as_deref().unwrap_or("").is_empty() {
+        if is_blank(merged.card_pin.as_deref().unwrap_or(""))
+            && !is_blank(s.card_pin.as_deref().unwrap_or(""))
+        {
             merged.card_pin = s.card_pin.clone();
         }
-        if merged.full_name.is_empty() {
+        if is_blank(&merged.full_name) && !is_blank(&s.full_name) {
             merged.full_name = s.full_name.clone();
         }
-        if merged.email.is_empty() {
+        if is_blank(&merged.email) && !is_blank(&s.email) {
             merged.email = s.email.clone();
         }
-        if merged.phone.is_empty() {
+        if is_blank(&merged.phone) && !is_blank(&s.phone) {
             merged.phone = s.phone.clone();
         }
-        if merged.address.is_empty() {
+        if is_blank(&merged.address) && !is_blank(&s.address) {
             merged.address = s.address.clone();
         }
-        if merged.id_number.is_empty() {
+        if is_blank(&merged.id_number) && !is_blank(&s.id_number) {
             merged.id_number = s.id_number.clone();
         }
     }
     // Password slot: an empty primary takes the first secondary
     // password as its current password (not just history).
     let mut carried_password_from: Option<usize> = None;
-    if primary.password().is_empty() {
+    if is_blank(primary.password()) {
         if let Some((i, s)) = secondaries
             .iter()
             .enumerate()
-            .find(|(_, s)| !s.password().is_empty())
+            .find(|(_, s)| !is_blank(s.password()))
         {
             merged.password = Some(s.password().to_string());
             merged.password_updated_at = s.password_updated_at.or(Some(now));
@@ -274,10 +294,10 @@ pub fn merge_duplicates(
     let mut totp_slot = primary.totp().to_string();
     for s in &secondaries {
         let secret = s.totp();
-        if secret.is_empty() || secret == totp_slot {
+        if is_blank(secret) || secret == totp_slot {
             continue;
         }
-        if totp_slot.is_empty() {
+        if is_blank(&totp_slot) {
             totp_slot = secret.to_string();
         } else if !merged
             .custom_fields
@@ -309,7 +329,7 @@ pub fn merge_duplicates(
             continue;
         }
         let pw = s.password();
-        if !pw.is_empty() && seen_pw.insert(pw.to_string()) {
+        if !is_blank(pw) && seen_pw.insert(pw.to_string()) {
             history.push(HistoryItem {
                 password: pw.to_string(),
                 changed_at: s.password_updated_at.unwrap_or(s.updated_at).max(1),
@@ -321,7 +341,7 @@ pub fn merge_duplicates(
         .password_history
         .iter()
         .chain(secondaries.iter().flat_map(|s| s.password_history.iter()))
-        .filter(|h| !h.password.is_empty() && seen_pw.insert(h.password.clone()))
+        .filter(|h| !is_blank(&h.password) && seen_pw.insert(h.password.clone()))
         .cloned()
         .collect();
     rest.sort_by_key(|h| std::cmp::Reverse(h.changed_at));
@@ -584,6 +604,28 @@ mod tests {
     }
 
     #[test]
+    fn invisible_only_password_is_not_kept_in_history() {
+        // Explicit \u escapes — no invisible chars in source.
+        // An entry from before the editor check (run 31) can still
+        // carry an invisible-only password; changing it, or
+        // restoring over it, must not preserve that un-retypable
+        // credential in password history.
+        let invisible = "\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}\u{200b}";
+        let original = login("a", invisible);
+        let mut draft = original.clone();
+        draft.password = Some("new".into());
+        let prev = apply_password_change(&mut draft, Some(&original), 99);
+        assert_eq!(prev.as_deref(), Some(invisible));
+        assert!(draft.password_history.is_empty());
+        assert_eq!(draft.audit_muted, Some(false));
+
+        let mut e = login("b", invisible);
+        restore_password(std::slice::from_mut(&mut e), "b", "old", 9);
+        assert_eq!(e.password(), "old");
+        assert!(e.password_history.is_empty());
+    }
+
+    #[test]
     fn unrelated_edit_keeps_the_mute() {
         let mut original = login("a", "same");
         original.audit_muted = Some(true);
@@ -635,6 +677,44 @@ mod tests {
         assert!(entries[0].notes.contains("[Merged from b]"));
         assert_eq!(entries[0].password_history[0].password, "pb");
         assert_eq!(entries[1].trashed_at, Some(7));
+    }
+
+    #[test]
+    fn merge_skips_invisible_only_values_from_secondaries() {
+        // A secondary's invisible-only values must not fill the
+        // primary's empty slots, land as tags/notes/custom fields,
+        // or reach password history — the editor and import paths
+        // already refuse them, so a merge must not reintroduce
+        // them (explicit \u escapes, no invisible chars in source).
+        let mut a = login("a", "pa");
+        a.username.clear();
+        a.url.clear();
+        a.tags = vec!["real".into()];
+        let mut b = login("b", "pb");
+        b.password = Some("\u{200b}".into());
+        b.username = "\u{200b}".into();
+        b.url = "\u{feff}".into();
+        b.tags = vec!["\u{200c}".into(), "kept".into()];
+        b.notes = "\u{200b}".into();
+        b.custom_fields = vec![crate::model::CustomField {
+            id: "f1".into(),
+            label: "\u{200b}".into(),
+            value: "v".into(),
+            hidden: false,
+            rest: Default::default(),
+        }];
+        let mut entries = vec![a, b];
+        assert_eq!(
+            merge_duplicates(&mut entries, "a", &["b".into()], 7),
+            Some(2)
+        );
+        let m = &entries[0];
+        assert_eq!(m.username, "");
+        assert_eq!(m.url, "");
+        assert_eq!(m.tags, vec!["real".to_string(), "kept".to_string()]);
+        assert!(!m.notes.contains("[Merged from b]"), "{}", m.notes);
+        assert!(m.custom_fields.is_empty());
+        assert!(m.password_history.is_empty());
     }
 
     #[test]

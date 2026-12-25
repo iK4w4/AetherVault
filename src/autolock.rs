@@ -18,7 +18,7 @@ use crate::service::Service;
 use crate::vault::clipboard;
 
 static MINUTES: AtomicU32 = AtomicU32::new(0);
-static LAST_ACTIVITY_MS: AtomicI64 = AtomicI64::new(0);
+static LAST_ACTIVITY_MS: AtomicI64 = AtomicI64::new(-1);
 
 /// The only copy of a freshly rotated recovery key, held from
 /// the moment rotation commits until the user confirms they
@@ -82,9 +82,14 @@ pub fn note_activity() {
 
 /// Whether the idle deadline has passed. Pure over the stored
 /// values so the decision is testable without the thread.
+/// `last_activity` is -1 until the first activity is noted;
+/// 0 is a real timestamp (activity in the first millisecond
+/// after start, when `monotonic_ms()` still reads 0), so it
+/// must count — the old `> 0` guard silently disabled
+/// auto-lock until the next activity note in that case.
 fn due(now: i64, minutes: u32, last_activity: i64) -> bool {
     minutes > 0
-        && last_activity > 0
+        && last_activity >= 0
         && now.saturating_sub(last_activity) >= i64::from(minutes) * 60_000
 }
 
@@ -135,10 +140,14 @@ mod tests {
     #[test]
     fn due_only_after_the_full_timeout_with_a_session_clock() {
         assert!(!due(1_000_000, 0, 1)); // never-lock setting
-        assert!(!due(1_000_000, 5, 0)); // no activity recorded yet
+        assert!(!due(1_000_000, 5, -1)); // no activity recorded yet
         assert!(!due(1_000_000 + 4 * 60_000, 5, 1_000_000));
         assert!(due(1_000_000 + 5 * 60_000, 5, 1_000_000));
         assert!(due(1_000_000 + 6 * 60_000, 5, 1_000_000));
+        // Activity in the first millisecond after start reads 0
+        // and must still count: the old `> 0` guard never fired.
+        assert!(!due(4 * 60_000, 5, 0));
+        assert!(due(5 * 60_000, 5, 0));
     }
 
     #[test]

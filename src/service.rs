@@ -251,9 +251,12 @@ impl Service {
                 Err(_) => "Your vault was created, but setup didn't finish and it couldn't be removed. Unlock it with the master password you just chose, then make a new recovery key in Settings.".to_string(),
             });
         }
-        // A fresh vault supersedes any held key from a previous one.
-        crate::autolock::clear_recovery_hold();
-        Ok(Zeroizing::new(recovery_key))
+        // Hold the new key like a rotated one: quit is refused
+        // and it is re-presented after a lock until the user
+        // confirms it is saved. This supersedes any held key
+        // from a previous vault.
+        crate::autolock::hold_recovery_key(&recovery_key);
+        Ok(recovery_key)
     }
 
     fn payload_of(session: &Session) -> Outcome<Value> {
@@ -409,7 +412,7 @@ impl Service {
         // re-presented on every unlock until acknowledged.
         crate::autolock::hold_recovery_key(&key);
         crate::log::line("recovery key rotated");
-        Ok(Zeroizing::new(key))
+        Ok(key)
     }
 
     /// Encrypted backup of the payload as last saved. Refused after a
@@ -538,6 +541,7 @@ impl Service {
     /// Copy one field of one saved entry straight from the session's
     /// copy to the clipboard (allow-listed field specs only).
     pub fn copy_entry_field(&self, entry_id: &str, field: &str, ttl_secs: u64) -> Outcome<()> {
+        let epoch_at_start = self.epoch.load(Ordering::SeqCst);
         let value = {
             let guard = self.guard();
             let Some(session) = guard.as_ref() else {
@@ -547,18 +551,47 @@ impl Service {
                 .entry_field(entry_id, field)
                 .ok_or_else(|| "That field is empty, so there is nothing to copy.".to_string())?
         };
-        clipboard::copy_secret(&value, Duration::from_secs(clamp_ttl(ttl_secs)))
-            .map_err(|e| plain_error(&e))
+        let result = clipboard::copy_secret(&value, Duration::from_secs(clamp_ttl(ttl_secs)))
+            .map_err(|e| plain_error(&e));
+        self.finish_copy(epoch_at_start, &value, result)
     }
 
     /// Auto-clearing copy of arbitrary text (selection, generated
     /// password, TOTP code). Session-gated.
     pub fn copy_secret(&self, text: &str, ttl_secs: u64) -> Outcome<()> {
+        let epoch_at_start = self.epoch.load(Ordering::SeqCst);
         if !self.is_unlocked() {
             return Err("Vault is locked.".to_string());
         }
-        clipboard::copy_secret(text, Duration::from_secs(clamp_ttl(ttl_secs)))
-            .map_err(|e| plain_error(&e))
+        let result = clipboard::copy_secret(text, Duration::from_secs(clamp_ttl(ttl_secs)))
+            .map_err(|e| plain_error(&e));
+        self.finish_copy(epoch_at_start, text, result)
+    }
+
+    /// Copy-after-lock guard. The session guard is deliberately
+    /// NOT held across the clipboard write (clipboard I/O can
+    /// stall for seconds behind another app, and a lock must
+    /// not stall with it), so a lock/erase can land between
+    /// the unlocked check / field extraction and the write
+    /// landing — its tracked-secret sweep then runs before
+    /// this copy is tracked and misses it, leaving the secret
+    /// on the clipboard of a locked vault until the TTL.
+    /// Recheck after the write: if the epoch moved (lock or
+    /// erase, even followed by a fresh unlock) or the session
+    /// is gone, sweep exactly this copy back off immediately
+    /// and report locked instead of copied. A lock landing
+    /// after this recheck is safe the other way: the copy is
+    /// already tracked, so that lock's sweep clears it.
+    fn finish_copy(&self, epoch_at_start: u64, text: &str, result: Outcome<()>) -> Outcome<()> {
+        if self.epoch.load(Ordering::SeqCst) != epoch_at_start || !self.is_unlocked() {
+            clipboard::clear_tracked_secret_if(text);
+            crate::log::line("copy swept: vault locked while the copy was landing");
+            return match result {
+                Ok(()) => Err("Vault is locked.".to_string()),
+                Err(e) => Err(e),
+            };
+        }
+        result
     }
 
     /// Persistent copy: recovery keys ONLY, enforced here.
@@ -606,7 +639,8 @@ pub fn clamp_ttl(ttl_secs: u64) -> u64 {
 }
 
 fn is_steam(secret: &str) -> bool {
-    let lower = secret.trim().to_lowercase();
+    // A full copy of a TOTP secret: wipe it on drop.
+    let lower = Zeroizing::new(secret.trim().to_lowercase());
     lower.starts_with("steam://") || lower.starts_with("otpauth://steam")
 }
 
@@ -658,6 +692,50 @@ mod tests {
         svc.lock(); // lands while the "unlock" is in flight
         assert!(svc.install(session, epoch).is_err());
         assert!(!svc.is_unlocked());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copy_landing_after_lock_is_swept_and_reported_locked() {
+        // Copy-after-lock race: the write lands after the
+        // lock's tracked-secret sweep already ran. The
+        // post-write recheck must sweep exactly that copy
+        // back off and report locked, never "copied".
+        let _g = clipboard::lock_tests();
+        let (svc, dir) = temp_service("copy-after-lock");
+        svc.create("Tr7!mango#Quiz9", &empty_payload()).unwrap();
+        // Locked copies refuse before writing anything.
+        svc.lock();
+        assert_eq!(
+            svc.copy_secret("locked-placeholder", 20).unwrap_err(),
+            "Vault is locked."
+        );
+        assert_eq!(
+            svc.copy_entry_field("1", "password", 20).unwrap_err(),
+            "Vault is locked."
+        );
+        // Simulate the race deterministically: epoch captured
+        // while unlocked, lock lands, then the copy write
+        // lands (straight through the clipboard module, as
+        // the racing write would), then the recheck runs.
+        svc.unlock_password("Tr7!mango#Quiz9").unwrap();
+        let epoch_at_start = svc.epoch.load(Ordering::SeqCst);
+        svc.lock();
+        clipboard::copy_secret("raced-placeholder", Duration::from_secs(60)).unwrap();
+        let err = svc
+            .finish_copy(epoch_at_start, "raced-placeholder", Ok(()))
+            .unwrap_err();
+        assert_eq!(err, "Vault is locked.");
+        assert!(
+            clipboard::read_clipboard_text().is_err(),
+            "raced copy swept off the clipboard"
+        );
+        // A copy that lands with no lock in between passes
+        // the recheck; the following lock sweeps it as usual.
+        svc.unlock_password("Tr7!mango#Quiz9").unwrap();
+        assert!(svc.copy_secret("normal-placeholder", 20).is_ok());
+        svc.lock();
+        assert!(clipboard::read_clipboard_text().is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -54,6 +54,11 @@ fn issue_icon(k: IssueKind) -> Icon {
         IssueKind::Reused => Icon::CopyCheck,
         IssueKind::InsecureUrl => Icon::Globe,
         IssueKind::NoTwoFactor => Icon::ShieldOff,
+        IssueKind::InvalidTotp => Icon::ShieldAlert,
+        IssueKind::ExpiredCard => Icon::CreditCard,
+        IssueKind::ExpiringSoonCard => Icon::CreditCard,
+        IssueKind::InvalidCardExpiry => Icon::CreditCard,
+        IssueKind::InvalidCardNumber => Icon::CreditCard,
     }
 }
 
@@ -148,10 +153,18 @@ pub fn show(
                         .id_salt(("audit-list", st.tab))
                         .auto_shrink([false, false])
                         .max_height((rest.height() - 2.0 * CARD_PAD).max(220.0))
-                        .show_viewport(ui, |ui, viewport| match st.tab {
-                            0 => findings(ui, th, st, report, &mut action, viewport),
-                            1 => duplicates(ui, th, st, report, viewport),
-                            _ => muted(ui, th, report, &mut action, viewport),
+                        .show_viewport(ui, |ui, viewport| {
+                            // egui's viewport is content-relative
+                            // (min = scroll offset); rows compare
+                            // against the absolute cursor, so
+                            // translate it into screen space or
+                            // visible rows read as off-screen.
+                            let viewport = viewport.translate(ui.cursor().min.to_vec2());
+                            match st.tab {
+                                0 => findings(ui, th, st, report, &mut action, viewport),
+                                1 => duplicates(ui, th, st, report, viewport),
+                                _ => muted(ui, th, report, &mut action, viewport),
+                            }
                         });
                 });
             });
@@ -346,7 +359,12 @@ fn header(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport) {
         (IssueKind::Weak, "Weak", th.warning),
         (IssueKind::Reused, "Reused", th.warning),
         (IssueKind::NoTwoFactor, "No 2FA", th.muted),
+        (IssueKind::InvalidTotp, "Invalid 2FA", th.warning),
         (IssueKind::InsecureUrl, "Unsafe Site", th.muted),
+        (IssueKind::ExpiredCard, "Expired", th.warning),
+        (IssueKind::ExpiringSoonCard, "Expiring Soon", th.warning),
+        (IssueKind::InvalidCardExpiry, "Invalid Expiry", th.warning),
+        (IssueKind::InvalidCardNumber, "Invalid Number", th.warning),
     ];
     let mut card = |ui: &mut Ui, kind: IssueKind, label: &str, tone: egui::Color32, w: f32| {
         let count = report.count(kind);
@@ -463,15 +481,22 @@ fn header(ui: &mut Ui, th: &Theme, st: &mut AuditState, report: &HealthReport) {
                 ui.set_width(avail - 128.0 - space::XXL);
                 title_block(ui, true);
                 ui.add_space(space::M);
-                ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 3.0 * space::S) / 4.0;
-                    for (i, (kind, label, tone)) in cards.into_iter().enumerate() {
-                        if i > 0 {
-                            ui.add_space(space::S);
+                // Nine cards wrap 5 + 4: one row of nine (or a
+                // four-wide row holding all nine) overflows the
+                // window and clips the last cards off-screen.
+                for row in cards.chunks(5) {
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 4.0 * space::S) / 5.0;
+                        for (i, (kind, label, tone)) in row.iter().enumerate() {
+                            if i > 0 {
+                                ui.add_space(space::S);
+                            }
+                            card(ui, *kind, label, *tone, w);
                         }
-                        card(ui, kind, label, tone, w);
-                    }
-                });
+                    });
+                    ui.add_space(space::S);
+                }
+                ui.add_space(-space::S);
             });
         });
     } else {

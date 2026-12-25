@@ -5,7 +5,7 @@
 <h1 align="center">AetherVault</h1>
 
 <p align="center">
-  A local-first, offline password manager for Windows — one portable exe, no installer.<br>
+  A local-first password manager for Windows — one portable exe, no installer.<br>
   No account, no cloud, no telemetry. Your vault never leaves your machine.
 </p>
 
@@ -13,7 +13,7 @@
   <a href="https://github.com/iK4w4/AetherVault/releases/latest"><img src="https://img.shields.io/github/v/release/iK4w4/AetherVault" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~11.7_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~12.0_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -62,6 +62,7 @@ be able to open it.
 | **Backups** | Encrypted backup export and import (`.aevbackup`), plus a recovery key |
 | **Appearance** | 17 color palettes (Classic plus 16), each in light and dark, plus interface zoom (80–150%) |
 | **System tray** | Hide to tray, lock, and quit from the tray menu |
+| **Updates** | GitHub update check on startup, on by default (turn it off in Settings, Security); release notes first, install only on your click, download checked against the SHA-256 published with the GitHub release, previous version kept for automatic rollback until the new version unlocks your vault, vault file never touched |
 | **Portable** | One exe — atomic saves with a backup copy protect against interrupted writes, and if the main vault file is lost, the app can open the backup copy instead |
 
 The interface is neumorphic and fully custom: no browser chrome,
@@ -84,12 +85,22 @@ custom right-click menu, switches, sliders, and dropdowns.
   cached copy of the decrypted vault has its strings overwritten
   at the same time. Copies made while the vault is open (what
   is on screen, short-lived buffers) are not guaranteed wiped.
-- The app makes zero network requests. Fonts are bundled,
-  nothing is sent anywhere.
+- The only network request is the update check, which is on
+  by default: at startup it asks GitHub for the latest
+  release, and downloads it only after you click Install
+  update. The requests identify the app and its version
+  (`User-Agent: AetherVault/<version>`); nothing about your
+  vault is ever sent. Turn the startup check off in Settings,
+  Security and the app makes no network requests at all.
+- The in-app updater checks the download's SHA-256 against
+  the digest GitHub publishes with the release. That proves
+  the download matches the release metadata; the trust root
+  is the GitHub account and repository, so a compromised
+  account could publish a release whose checksum matches a
+  bad download. There is no separate signing key.
 - One native program: no browser engine, no WebView, no scripts.
-  The program contains no networking code at all. Only run builds
-  from this repository, and check the download against the
-  fingerprint in [SECURITY.md](SECURITY.md).
+  Only run builds from this repository, and check the download
+  against the fingerprint in [SECURITY.md](SECURITY.md).
 
 See [SECURITY.md](SECURITY.md) for reporting a vulnerability and
 verifying a download.

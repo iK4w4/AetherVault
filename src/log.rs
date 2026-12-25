@@ -12,6 +12,15 @@ use std::sync::Mutex;
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
+/// One log line is capped: the rotation check in
+/// `append_line` only runs BEFORE the write, so a single
+/// multi-megabyte message (an error string carrying outside
+/// text, a panic payload) would otherwise blow past the
+/// 1 MiB bound in one write and stay oversized until the
+/// next append. Legit lines are short events; 4 KiB is
+/// generous headroom.
+const MAX_LINE_CHARS: usize = 4096;
+
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn log_path() -> std::path::PathBuf {
@@ -38,16 +47,30 @@ fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// characters in a message (an error string carrying a path or
 /// other outside text) must not forge extra log lines.
 fn sanitize(message: &str) -> String {
-    message
+    let mut out: String = message
         .chars()
         .map(|c| {
-            if c == '\n' || c == '\r' || (c.is_control() && c != '\t') {
+            // U+2028/U+2029 are line/paragraph separators, not
+            // control chars, but log viewers split on them —
+            // without this an error string carrying one forges
+            // an extra log line just like a newline would.
+            if c == '\n'
+                || c == '\r'
+                || c == '\u{2028}'
+                || c == '\u{2029}'
+                || (c.is_control() && c != '\t')
+            {
                 ' '
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if out.chars().count() > MAX_LINE_CHARS {
+        out = out.chars().take(MAX_LINE_CHARS).collect();
+        out.push_str(" …[truncated]");
+    }
+    out
 }
 
 /// Append one sanitized line to `path`, rotating at
@@ -121,6 +144,22 @@ mod tests {
     #[test]
     fn sanitize_flattens_newlines_and_controls() {
         assert_eq!(sanitize("a\nb\rc\u{7}d"), "a b c d");
+        assert_eq!(sanitize("plain message"), "plain message");
+        // U+2028/U+2029 split lines in log viewers too.
+        assert_eq!(sanitize("a\u{2028}b\u{2029}c"), "a b c");
+    }
+
+    #[test]
+    fn sanitize_caps_an_oversized_line() {
+        // A single huge message must not blow past the 1 MiB
+        // rotation bound in one write: the rotation check only
+        // runs before the write, so the cap lives here.
+        let huge = "x".repeat(MAX_LINE_CHARS * 3);
+        let capped = sanitize(&huge);
+        assert!(capped.chars().count() <= MAX_LINE_CHARS + " …[truncated]".chars().count());
+        assert!(capped.ends_with(" …[truncated]"), "{capped}");
+        assert!(capped.starts_with(&"x".repeat(MAX_LINE_CHARS)));
+        // A normal short line is untouched, marker included.
         assert_eq!(sanitize("plain message"), "plain message");
     }
 
