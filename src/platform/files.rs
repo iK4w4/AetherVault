@@ -56,8 +56,55 @@ pub(crate) fn rename_write_through(src: &Path, dst: &Path) -> std::io::Result<()
     }
 }
 
+/// Windows extended-length form of an absolute path
+/// (`\\?\C:\...`): the only
+/// spelling that opens paths past MAX_PATH (260) without
+/// depending on the machine's LongPathsEnabled policy. The
+/// manifest opts in to long paths, but the policy can still
+/// be off, and a save dialog happily returns a destination
+/// the plain spelling cannot open. Non-Windows and already
+/// extended paths pass through unchanged.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extended_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if text.starts_with(r"\\?\") {
+            return path.to_path_buf();
+        }
+        if let Some(rest) = text.strip_prefix(r"\\") {
+            return PathBuf::from(format!(r"\\?\UNC\{rest}"));
+        }
+        let bytes = text.as_bytes();
+        if bytes.len() > 2 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+            return PathBuf::from(format!(r"\\?\{}", text.replace('/', r"\")));
+        }
+        path.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Absolute, extended-length spelling for opening `path` on
+/// Windows; the path itself elsewhere.
+fn openable_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        match std::path::absolute(path) {
+            Ok(abs) => extended_path(&abs),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 pub fn read_text(path: &Path) -> Result<String, String> {
-    let file = std::fs::File::open(path)
+    let file = std::fs::File::open(openable_path(path))
         .map_err(|_| "Couldn't read that file. Try picking it again.".to_string())?;
     // Cap WHILE reading, not from metadata alone: the file can
     // grow (or be a pipe/device whose metadata lies) between a
@@ -315,6 +362,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
+    // Open everything through the extended-length spelling
+    // on Windows: a near-limit file name in a deep folder
+    // passes MAX_PATH even though each part is legal, and
+    // the plain spelling fails the rename with NotFound.
+    let dir = openable_path(&dir);
+    let dest = openable_path(path);
     // A crashed earlier write to this same destination may have
     // stranded its temp here (plaintext, for an export): sweep
     // old temps before writing again.
@@ -359,13 +412,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         drop(temp);
         // Antivirus and indexers can hold the temp or destination
         // briefly on Windows; retry like the vault writer does.
-        let mut rename_result = rename_write_through(&temp_path, path);
+        let mut rename_result = rename_write_through(&temp_path, &dest);
         for _ in 0..10 {
             if rename_result.is_ok() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
-            rename_result = rename_write_through(&temp_path, path);
+            rename_result = rename_write_through(&temp_path, &dest);
         }
         rename_result?;
         // Make the rename itself durable (Unix; Windows rename
@@ -393,6 +446,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// backup is left behind looking valid.
 pub fn write_atomic_verified(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic(path, bytes)?;
+    let path = &openable_path(path);
     // Antivirus/indexers can hold the file briefly after the
     // rename on Windows; retry the read-back like the rename
     // retry above instead of failing a good write.
@@ -742,6 +796,34 @@ mod tests {
         assert_eq!(names.len(), 1, "no temp leftovers: {names:?}");
         assert!(marked_temp_name(&"b".repeat(300)).len() < 80);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extended_path_spells_long_windows_paths() {
+        // Pure string logic, exercised on every platform so
+        // the Windows spelling cannot rot untested.
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                extended_path(Path::new(r"C:\deep\file.csv")),
+                PathBuf::from(r"\\?\C:\deep\file.csv")
+            );
+            assert_eq!(
+                extended_path(Path::new(r"\\server\share\file.csv")),
+                PathBuf::from(r"\\?\UNC\server\share\file.csv")
+            );
+            assert_eq!(
+                extended_path(Path::new(r"\\?\C:\deep\file.csv")),
+                PathBuf::from(r"\\?\C:\deep\file.csv")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                extended_path(Path::new("/tmp/file.csv")),
+                PathBuf::from("/tmp/file.csv")
+            );
+        }
     }
 
     #[test]

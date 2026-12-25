@@ -36,8 +36,8 @@ automatically if the new version never unlocks the vault.
 
 Release 2.3.0:
 
-- Size: 12,243,968 bytes
-- SHA-256: `11f230bcbd7831c7e204813b453068eaf8ae20da0b69c0d21b7f6deb852c9ff2`
+- Size: 12,249,600 bytes
+- SHA-256: `90651d6dff744a89247a835a0793f378be375cd3fd64289dd209f8f53624f462`
 
 Release 2.2.0:
 
