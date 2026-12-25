@@ -12,8 +12,8 @@ pub mod toggle;
 pub mod tooltip;
 
 use eframe::egui::{
-    self, Align, Color32, FontId, Galley, Pos2, Rect, Response, RichText, Role, Sense, Stroke,
-    StrokeKind, Ui, WidgetInfo,
+    self, Align, Color32, FontId, Galley, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind,
+    Ui, WidgetInfo,
 };
 use std::sync::Arc;
 
@@ -211,16 +211,26 @@ pub fn truncated(ui: &mut Ui, text: &str, font: FontId, color: Color32) -> egui:
     inline_text(ui, text, font, color)
 }
 
-/// A wrapping paragraph.
+/// A wrapping paragraph. One type scale everywhere: body text
+/// breathes at 1.45 line height, so multi-line prose in dialogs
+/// and notices never reads as a dense block.
 pub fn para(ui: &mut Ui, text: &str, size: f32, color: Color32) -> egui::Response {
-    ui.add(
-        egui::Label::new(
-            RichText::new(text)
-                .font(sans(size, Weight::Regular))
-                .color(color),
-        )
-        .wrap(),
-    )
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = ui.available_width().max(1.0);
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: sans(size, Weight::Regular),
+            color,
+            line_height: Some(size * 1.45),
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, color);
+    resp
 }
 
 /// One line of text, safe inline in a horizontal row: it takes
@@ -273,6 +283,7 @@ fn wrap_galley_impl(
         text,
         0.0,
         egui::TextFormat {
+            line_height: Some(font.size * 1.45),
             font_id: font,
             color,
             ..Default::default()

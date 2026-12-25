@@ -570,9 +570,30 @@ impl UpdateUi {
         self.last_dialog_frame = Some(ctx.cumulative_frame_nr());
         let status = self.status.clone();
         let last_release = self.last_release.clone();
-        let (event, close) = dialogs::modal(ctx, th, Id::unique("update-dialog"), 560.0, |ui| {
-            dialog_body(ui, th, &status, last_release.as_ref(), block_reason)
-        });
+        // Sticky header and footer: the version title and the
+        // buttons never scroll away, however long the notes are.
+        // The footer reserve covers status, trust lines and the
+        // button row for the tallest state (Available).
+        let footer_reserve = match &status {
+            UpdateStatus::Available(_) => 196.0,
+            UpdateStatus::Downloading { .. } => 140.0,
+            _ => 92.0,
+        };
+        let mut event = None;
+        let close = dialogs::modal_parts(
+            ctx,
+            th,
+            Id::unique("update-dialog"),
+            620.0,
+            footer_reserve,
+            |ui, part| {
+                if let Some(action) =
+                    dialog_part(ui, th, part, &status, last_release.as_ref(), block_reason)
+                {
+                    event = Some(action);
+                }
+            },
+        );
         if close && !self.status.busy() {
             self.dialog_open = false;
             return None;
@@ -625,44 +646,68 @@ fn dialog_title(status: &UpdateStatus) -> &'static str {
     }
 }
 
-fn dialog_body(
+fn dialog_part(
     ui: &mut Ui,
     th: &Theme,
+    part: dialogs::DialogPart,
     status: &UpdateStatus,
     last_release: Option<&Release>,
     block_reason: Option<&str>,
 ) -> Option<DialogAction> {
-    let mut event = None;
-    dialogs::title_row(ui, th, Icon::Download, dialog_title(status), false);
     let release = status.release().or(last_release);
+    match part {
+        dialogs::DialogPart::Header => {
+            dialogs::title_row(ui, th, Icon::Download, dialog_title(status), false);
+            if let Some(release) = status.release() {
+                // Meta line: from → to, plus the download size.
+                let size = release
+                    .asset
+                    .as_ref()
+                    .map(|a| format!(" · {}", update::format_mb(a.size)))
+                    .unwrap_or_default();
+                super::widgets::para(
+                    ui,
+                    &format!(
+                        "AetherVault {} → {}{size}",
+                        update::CURRENT_VERSION,
+                        release.version
+                    ),
+                    13.0,
+                    th.muted,
+                );
+                // Breathing room before the notes: without it the
+                // first section heading sat right under this line.
+                ui.add_space(space::M);
+            }
+            None
+        }
+        dialogs::DialogPart::Body => dialog_body(ui, th, status),
+        dialogs::DialogPart::Footer => dialog_footer(ui, th, status, release, block_reason),
+    }
+}
+
+fn dialog_body(ui: &mut Ui, th: &Theme, status: &UpdateStatus) -> Option<DialogAction> {
     if let Some(release) = status.release() {
-        // Meta line: from → to, plus the download size.
-        let size = release
-            .asset
-            .as_ref()
-            .map(|a| format!(" · {}", update::format_mb(a.size)))
-            .unwrap_or_default();
-        super::widgets::para(
-            ui,
-            &format!(
-                "AetherVault {} → {}{size}",
-                update::CURRENT_VERSION,
-                release.version
-            ),
-            13.0,
-            th.muted,
-        );
-        ui.add_space(space::M);
-        // Notes in their own capped scroll area, so the footer
-        // below (status, progress, buttons) stays in place.
-        ScrollArea::vertical()
-            .id_salt("update-notes")
-            .max_height(240.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.set_width((ui.available_width() - space::XS).max(80.0));
-                notes(ui, th, &release.notes);
-            });
+        // Notes in their own capped scroll area with a reserved
+        // scrollbar gutter, so a long changelog reads in a calm
+        // column instead of filling the whole window. The thumb
+        // stays visible at rest (the app-wide floating bar is
+        // invisible until hover): long notes must read as
+        // scrollable, not as if they ended mid-section.
+        ui.scope(|ui| {
+            let scroll = &mut ui.style_mut().spacing.scroll;
+            scroll.dormant_handle_opacity = 0.35;
+            scroll.floating_width = 5.0;
+            ScrollArea::vertical()
+                .id_salt("update-notes")
+                .max_height(330.0)
+                .auto_shrink([false, true])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - space::S).max(80.0));
+                    notes(ui, th, &release.notes);
+                });
+        });
     } else {
         match status {
             UpdateStatus::UpToDate => {
@@ -691,8 +736,22 @@ fn dialog_body(
             }
         };
     }
-    // Sticky footer: status, progress, short trust/install
-    // lines, then the buttons. Always below the notes scroll.
+    None
+}
+
+fn dialog_footer(
+    ui: &mut Ui,
+    th: &Theme,
+    status: &UpdateStatus,
+    release: Option<&Release>,
+    block_reason: Option<&str>,
+) -> Option<DialogAction> {
+    let mut event = None;
+    // Sticky footer: divider, status, progress, short
+    // trust/install lines, then the buttons.
+    ui.add_space(space::M);
+    let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(line, 0.0, th.divider);
     ui.add_space(space::M);
     if let UpdateStatus::Downloading { done, total, .. } = status {
         progress_bar(ui, th, *done, *total);
@@ -735,7 +794,7 @@ fn dialog_body(
             th.muted,
         );
     }
-    ui.add_space(space::L);
+    ui.add_space(space::M);
     let view_url = release
         .map(|r| r.html_url.clone())
         .unwrap_or_else(|| update::RELEASES_PAGE.to_string());
@@ -844,46 +903,56 @@ fn progress_bar(ui: &mut Ui, th: &Theme, done: u64, total: u64) {
 }
 
 /// Release notes as styled blocks; markup never shows raw.
+/// Standard reading layout: section headings with a hairline,
+/// hanging-indent bullets (wrapped lines align under the text,
+/// not under the dot), bold leads, 1.5 line height and real
+/// space between items — a changelog, not a wall of text.
 fn notes(ui: &mut Ui, th: &Theme, text: &str) {
     let blocks = update::parse_notes(text);
     if blocks.is_empty() {
         super::widgets::para(ui, "No release notes were published.", 13.0, th.muted);
         return;
     }
+    let mut first = true;
     for block in &blocks {
         match block {
             NoteBlock::Heading(t) => {
-                ui.add_space(space::S);
+                // The dialog header already says the version;
+                // the "What's different since" heading would
+                // only repeat it.
+                if t.starts_with("What's different") {
+                    continue;
+                }
+                if !first {
+                    ui.add_space(space::L);
+                }
                 super::widgets::text(ui, t, sans(15.0, Weight::Bold), th.text);
                 ui.add_space(space::XS);
             }
             NoteBlock::Section(t) => {
+                if !first {
+                    ui.add_space(space::L);
+                    let (line, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(line, 0.0, th.divider);
+                    ui.add_space(space::M);
+                }
+                super::widgets::text(ui, &t.to_uppercase(), sans(12.0, Weight::Bold), th.accent);
                 ui.add_space(space::S);
-                super::widgets::text(ui, t, sans(13.0, Weight::SemiBold), th.accent);
-                ui.add_space(space::XXS);
             }
             NoteBlock::Bullet(spans) | NoteBlock::Para(spans) => {
                 let bullet = matches!(block, NoteBlock::Bullet(_));
+                let indent = if bullet { 20.0 } else { 0.0 };
+                let text_w = (ui.available_width() - indent).max(80.0);
                 let mut job = egui::text::LayoutJob::default();
-                job.wrap.max_width = ui.available_width().max(80.0);
-                if bullet {
-                    job.append(
-                        "•  ",
-                        0.0,
-                        egui::TextFormat {
-                            font_id: sans(13.0, Weight::Regular),
-                            color: th.accent,
-                            ..Default::default()
-                        },
-                    );
-                }
+                job.wrap.max_width = text_w;
                 for span in spans {
                     let font = if span.code {
-                        mono(12.0, Weight::Regular)
+                        mono(12.5, Weight::Regular)
                     } else if span.bold {
-                        sans(13.0, Weight::SemiBold)
+                        sans(13.5, Weight::SemiBold)
                     } else {
-                        sans(13.0, Weight::Regular)
+                        sans(13.5, Weight::Regular)
                     };
                     job.append(
                         &span.text,
@@ -891,16 +960,30 @@ fn notes(ui: &mut Ui, th: &Theme, text: &str) {
                         egui::TextFormat {
                             font_id: font,
                             color: th.text,
+                            line_height: Some(20.0),
                             ..Default::default()
                         },
                     );
                 }
                 let galley = ui.painter().layout_job(job);
-                let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-                ui.painter().galley(rect.min, galley, th.text);
-                ui.add_space(space::XXS);
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), galley.size().y),
+                    Sense::hover(),
+                );
+                if bullet {
+                    let dot = super::widgets::galley(ui, "•", sans(13.5, Weight::Bold), th.accent);
+                    ui.painter().galley(
+                        Pos2::new(rect.left() + 2.0, rect.top() + 1.0),
+                        dot,
+                        th.accent,
+                    );
+                }
+                ui.painter()
+                    .galley(Pos2::new(rect.left() + indent, rect.top()), galley, th.text);
+                ui.add_space(space::S);
             }
         }
+        first = false;
     }
 }
 

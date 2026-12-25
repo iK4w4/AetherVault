@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.3.1
+
+## What's different since 2.3.0
+
+### Changed
+
+- **Update dialog layout.** The title now says which phase you are in, the version line shows where you are updating from and to with the download size, and the title and buttons stay in place while the release notes scroll in their own area, so a long changelog reads in a calm column instead of filling the window.
+- **Release notes typography.** Section headings, bold leads, hanging-indent bullets, and steadier line spacing make long notes easier to scan in both light and dark mode.
+
+### Fixed
+
+- **Notes scroll is visible.** The notes scrollbar now shows at rest instead of only on hover, the first heading no longer sits tight under the version line, and the dialog keeps its buttons reachable at 100%, 125%, and 150% zoom and in a small window.
+
 ## 2.3.0
 
 ## What's different since 2.2.0
