@@ -2,7 +2,7 @@
   <img src="assets/icon.png" width="120" alt="AetherVault icon">
 </p>
 
-<h1 align="center">AetherVault</h1>
+<h1 align="center">AetherVault — Offline Password Manager for Windows</h1>
 
 <p align="center">
   A local-first password manager for Windows — one portable exe, no installer.<br>
