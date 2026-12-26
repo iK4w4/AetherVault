@@ -64,6 +64,33 @@ pub fn import(raw: &str) -> Imported {
     import_csv(raw)
 }
 
+/// A 1Password item carries an `overview` and/or `details`
+/// object, or a recognizable category (`categoryUuid` /
+/// `templateUuid` / `category`) with a title or URL. Anything
+/// else is another app's export picked by mistake: importing
+/// it would create blank logins and report success.
+fn recognizable_item(item: &Value) -> bool {
+    let non_empty_object =
+        |v: Option<&Value>| v.and_then(Value::as_object).is_some_and(|o| !o.is_empty());
+    if non_empty_object(item.get("overview")) || non_empty_object(item.get("details")) {
+        return true;
+    }
+    let category = text_or(
+        item.get("categoryUuid"),
+        &text_or(item.get("templateUuid"), &text_or(item.get("category"), "")),
+    )
+    .to_uppercase();
+    let known_category = matches!(
+        category.as_str(),
+        "001" | "002" | "003" | "004" | "005" | "006"
+    ) || ["LOGIN", "NOTE", "IDENTITY", "DOCUMENT", "PASSWORD", "CARD"]
+        .iter()
+        .any(|k| category.contains(k));
+    known_category
+        && (!has_no_visible_characters(&text_or(item.get("title"), ""))
+            || !has_no_visible_characters(&text_or(item.get("url"), "")))
+}
+
 fn import_json(data: &Value) -> Imported {
     let now = now_ms();
     let mut raw_items: Vec<Value> = Vec::new();
@@ -103,6 +130,13 @@ fn import_json(data: &Value) -> Imported {
     for item in &raw_items {
         if !item.is_object() {
             skipped.push("Skipped one item that couldn't be read.".to_string());
+            continue;
+        }
+        if !recognizable_item(item) {
+            skipped.push(
+                "Skipped one item that doesn't look like a 1Password item. Check the format you picked matches the file."
+                    .to_string(),
+            );
             continue;
         }
         let overview = item
@@ -1087,6 +1121,53 @@ mod tests {
     fn empty_json_is_an_error() {
         assert!(import("{}").is_err());
         assert!(import("[]").is_err());
+    }
+
+    #[test]
+    fn wrong_source_json_is_skipped_not_blank_logins() {
+        // Bitwarden- and Proton-shaped items (and a bare
+        // name/username/password list) picked as 1Password
+        // must be skipped and reported, never imported as
+        // blank logins. An empty overview/details pair with
+        // no title is blank too.
+        for data in [
+            json!({"items": [{"type": 1, "name": "Site",
+                "login": {"username": "u", "password": "p"}}]}),
+            json!({"items": [{"data": {"type": "login",
+                "metadata": {"name": "Site"},
+                "content": {"itemUsername": "u", "password": "p"}}}]}),
+            json!([{"name": "Site", "username": "u", "password": "p"}]),
+            json!({"items": [{"categoryUuid": "001", "overview": {}, "details": {}}]}),
+        ] {
+            let r = import(&data.to_string()).unwrap();
+            assert!(r.entries.is_empty(), "{data}");
+            assert_eq!(r.skipped.len(), 1, "{data}");
+            assert!(
+                r.skipped[0].contains("doesn't look like a 1Password item"),
+                "{}",
+                r.skipped[0]
+            );
+        }
+        // Mixed file: the real item imports, the foreign one
+        // is skipped.
+        let data = json!({"items": [
+            {"categoryUuid": "001", "overview": {"title": "Real"},
+             "details": {"loginFields": [{"designation": "username", "value": "u"}]}},
+            {"type": 1, "name": "Foreign", "login": {"username": "x"}}
+        ]});
+        let r = import(&data.to_string()).unwrap();
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].title, "Real");
+        assert_eq!(r.skipped.len(), 1);
+        // A recognizable category with a title/URL (no
+        // overview/details) still imports.
+        let data = json!({"items": [{"category": "login", "title": "Titled",
+            "url": "https://x.example.com"}]});
+        let r = import(&data.to_string()).unwrap();
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].title, "Titled");
+        assert_eq!(r.entries[0].url, "https://x.example.com");
+        assert!(r.skipped.is_empty());
     }
 
     #[test]

@@ -277,7 +277,7 @@ pub fn show(
                                 ),
                                 Pos2::new(r.right() - space::S, r.top() + space::XS + TEXT_ROW_H),
                             ),
-                            &m.title,
+                            super::list::display_title(&m.title),
                             sans(13.0, Weight::SemiBold),
                             th.text,
                         );
@@ -315,7 +315,7 @@ pub fn show(
                                 ui,
                                 th,
                                 &resp,
-                                &format!("{} — {}", m.title, meta),
+                                &format!("{} — {}", super::list::display_title(&m.title), meta),
                                 false,
                             );
                         }
@@ -327,7 +327,7 @@ pub fn show(
                             egui::Role::RadioButton,
                             true,
                             selected,
-                            &m.title,
+                            super::list::display_title(&m.title),
                         );
                         if resp.clicked() {
                             *primary = m.id.clone();
@@ -765,12 +765,18 @@ fn issue_row(
             Pos2::new(x, r.top() + space::S),
             Pos2::new((line_right - sev_w).max(x), r.top() + space::S + TEXT_ROW_H),
         ),
-        &issue.entry_title,
+        super::list::display_title(&issue.entry_title),
         sans(14.0, Weight::SemiBold),
         th.text,
     );
     if title_elided {
-        crate::ui::widgets::tooltip::show(ui, th, &row_resp, &issue.entry_title, false);
+        crate::ui::widgets::tooltip::show(
+            ui,
+            th,
+            &row_resp,
+            super::list::display_title(&issue.entry_title),
+            false,
+        );
     }
     ui.painter()
         .with_clip_rect(Rect::from_min_max(

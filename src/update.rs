@@ -722,6 +722,22 @@ pub fn old_exe_path(exe: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Size + SHA-256 of an exe-sized file, for the swap journal
+/// and copy verification. None when unreadable or larger than
+/// any plausible AetherVault.exe (never read a planted huge
+/// file whole just to fingerprint it).
+fn exe_fingerprint(path: &Path) -> Option<(u64, String)> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if size > MAX_EXE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 != size {
+        return None;
+    }
+    Some((size, sha256_hex(&bytes)))
+}
+
 /// Just the file name, for messages: full paths and raw OS
 /// errors never reach the update dialog.
 fn file_name_of(path: &Path) -> String {
@@ -764,11 +780,25 @@ pub fn replace_exe(exe: &Path, new_exe: &Path) -> Result<(), String> {
             "the current version could not be moved aside, so the update was not installed".into(),
         );
     }
-    match std::fs::rename(new_exe, exe).or_else(|_| {
-        std::fs::copy(new_exe, exe)
-            .map(|_| ())
-            .and_then(|_| std::fs::remove_file(new_exe).or(Ok(())))
-    }) {
+    // Rename is atomic; the copy fallback is not, so a copied
+    // exe only counts as installed when its size and hash match
+    // the staged file exactly. A partial copy (disk full, crash
+    // mid-copy) takes the restore path below instead of being
+    // left as a broken exe the journal would call installed.
+    let placed = std::fs::rename(new_exe, exe).or_else(|_| {
+        std::fs::copy(new_exe, exe)?;
+        match (exe_fingerprint(new_exe), exe_fingerprint(exe)) {
+            (Some(staged), Some(copied)) if staged == copied => {
+                let _ = std::fs::remove_file(new_exe);
+                Ok(())
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "copied exe does not match the staged exe",
+            )),
+        }
+    });
+    match placed {
         Ok(()) => Ok(()),
         Err(_) => {
             // Restore, and say plainly if the restore itself failed
@@ -825,16 +855,23 @@ fn cleanup_old_exe_at(exe: &Path) {
 // recognisable), swaps exe (old -> .old, new -> exe), spawns
 // the new exe with UPDATED_ARG, then closes cleanly. The new
 // copy waits for the single-instance claim and starts; only a
-// successful unlock confirms the update and deletes .old.
-// Reaching the UI marks the journal "started": from then on
-// the exe demonstrably runs, so opening it locked and closing
-// it never rolls back. Only launches that die before the UI
-// count as failed starts; after MAX_UPDATE_ATTEMPTS of those,
-// the next launch rolls back to .old, spawns it, and leaves a
-// plain notice for it to show. A watcher copy covers the
-// parent dying between the two renames; a power cut kills the
-// watcher too, and then the marked .old beside the missing
-// exe is the recovery path (launching it restores it).
+// successful unlock under the pending version confirms the
+// update and deletes .old — an old copy still running (or
+// reopened) must never confirm a version it is not.
+// Reaching the UI marks the journal "started-running" and a
+// clean exit marks it "started": opening the new copy locked
+// and closing it cleanly never rolls back, but a launch that
+// dies without a clean exit (crash before the UI, or on
+// unlock) still counts as a failed start. After
+// MAX_UPDATE_ATTEMPTS failed starts, the next launch rolls
+// back to .old, spawns it, and leaves a plain notice for it
+// to show. The journal also records the size and hash of the
+// new and previous exes, so a partial copy-fallback swap is
+// recognised and the marked .old restored instead of leaving
+// a broken exe in place. A watcher copy covers the parent
+// dying mid-swap; a power cut kills the watcher too, and then
+// the marked .old beside the missing or partial exe is the
+// recovery path (launching it restores it).
 
 pub const MAX_UPDATE_ATTEMPTS: u32 = 3;
 
@@ -845,27 +882,83 @@ fn pending_marker_path(exe: &Path) -> PathBuf {
 }
 
 /// Marker content: our prefix, target version, failed-start
-/// attempts, and an optional state line. "started" means a
-/// launch reached the UI (the exe demonstrably runs, so a user
-/// who opens it locked and closes it again is never rolled
-/// back for that choice); "confirmed" means it unlocked the
-/// vault. Only launches that die before the UI count as failed
-/// starts. Anything else at that path is not ours.
-pub fn write_pending_marker(exe: &Path, version: &str) -> Result<(), String> {
-    write_marker(
-        &pending_marker_path(exe),
-        &format!("aethervault update pending\n{version}\n0\n"),
-    )
-}
-
-#[derive(Clone, Copy, PartialEq)]
+/// attempts, an optional state line, and the size + SHA-256
+/// of the new and previous exes when known. "started-running"
+/// means a launch reached the UI and has not exited cleanly
+/// yet; "started" means it reached the UI and exited cleanly
+/// (opened locked and closed is never rolled back);
+/// "confirmed" means it unlocked the vault. A launch found
+/// still "started-running" at the next start died without a
+/// clean exit and counts as a failed start, so a version that
+/// reaches the UI but crashes on unlock still rolls back
+/// instead of wedging. Anything else at that path is not ours.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum PendingState {
     Fresh,
     Started,
+    StartedRunning,
     Confirmed,
 }
 
-fn read_pending_marker(exe: &Path) -> Option<(String, u32, PendingState)> {
+#[derive(Clone, Debug, PartialEq)]
+struct Pending {
+    version: String,
+    attempts: u32,
+    state: PendingState,
+    /// Fingerprint of the exe being installed, when recorded.
+    new_exe: Option<(u64, String)>,
+    /// Fingerprint of the exe it replaces, when recorded: an
+    /// exe matching this is the intact pre-swap copy, never a
+    /// partial swap product.
+    prev_exe: Option<(u64, String)>,
+}
+
+pub fn write_pending_marker(
+    exe: &Path,
+    version: &str,
+    new_exe: Option<(u64, String)>,
+    prev_exe: Option<(u64, String)>,
+) -> Result<(), String> {
+    write_pending(
+        exe,
+        &Pending {
+            version: version.to_string(),
+            attempts: 0,
+            state: PendingState::Fresh,
+            new_exe,
+            prev_exe,
+        },
+    )
+}
+
+fn write_pending(exe: &Path, pending: &Pending) -> Result<(), String> {
+    let mut text = format!(
+        "aethervault update pending\n{}\n{}\n",
+        pending.version, pending.attempts
+    );
+    match pending.state {
+        PendingState::Fresh => {}
+        PendingState::Started => text.push_str("started\n"),
+        PendingState::StartedRunning => text.push_str("started-running\n"),
+        PendingState::Confirmed => text.push_str("confirmed\n"),
+    }
+    if let Some((size, hash)) = &pending.new_exe {
+        text.push_str(&format!("new:{size}:{hash}\n"));
+    }
+    if let Some((size, hash)) = &pending.prev_exe {
+        text.push_str(&format!("prev:{size}:{hash}\n"));
+    }
+    write_marker(&pending_marker_path(exe), &text)
+}
+
+fn parse_fingerprint_line(line: &str) -> Option<(u64, String)> {
+    let (size, hash) = line.split_once(':')?;
+    let size = size.parse::<u64>().ok()?;
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| (size, hash.to_ascii_lowercase()))
+}
+
+fn read_pending_marker(exe: &Path) -> Option<Pending> {
     let text = read_small_text(&pending_marker_path(exe), 1024)?;
     let mut lines = text.lines();
     if lines.next()?.trim() != "aethervault update pending" {
@@ -880,33 +973,78 @@ fn read_pending_marker(exe: &Path) -> Option<(String, u32, PendingState)> {
         .parse::<u64>()
         .ok()?
         .min(u64::from(u32::MAX)) as u32;
-    let state = match lines.next().map(str::trim) {
-        Some("confirmed") => PendingState::Confirmed,
-        Some("started") => PendingState::Started,
-        _ => PendingState::Fresh,
+    let mut pending = Pending {
+        version,
+        attempts,
+        state: PendingState::Fresh,
+        new_exe: None,
+        prev_exe: None,
     };
-    Some((version, attempts, state))
+    for line in lines {
+        let line = line.trim();
+        match line {
+            "confirmed" => pending.state = PendingState::Confirmed,
+            "started" => pending.state = PendingState::Started,
+            "started-running" => pending.state = PendingState::StartedRunning,
+            _ => {
+                if let Some(rest) = line.strip_prefix("new:") {
+                    pending.new_exe = parse_fingerprint_line(rest);
+                } else if let Some(rest) = line.strip_prefix("prev:") {
+                    pending.prev_exe = parse_fingerprint_line(rest);
+                }
+            }
+        }
+    }
+    Some(pending)
 }
 
-fn write_pending_state(exe: &Path, version: &str, attempts: u32, state: PendingState) {
-    let line = match state {
-        PendingState::Fresh => "",
-        PendingState::Started => "started\n",
-        PendingState::Confirmed => "confirmed\n",
-    };
-    let _ = write_marker(
-        &pending_marker_path(exe),
-        &format!("aethervault update pending\n{version}\n{attempts}\n{line}"),
-    );
+/// Whether this copy is the version the journal is waiting on.
+/// Only that copy may mark, clean-exit, or confirm the journal:
+/// an old copy still running after the swap (or reopened) must
+/// never confirm the new version or delete its rollback copy.
+fn pending_is_running(pending: &Pending, running_version: &str) -> bool {
+    version_cmp(&pending.version, running_version) == Some(Ordering::Equal)
 }
 
-/// This launch reached the UI under the new version: it starts,
-/// so it must never be rolled back for being opened locked and
-/// closed. The previous exe stays until an unlock confirms.
+/// This launch reached the UI under the new version. The
+/// journal stays "started-running" until a clean exit, so a
+/// crash from here (for example on unlock) still counts as a
+/// failed start. The previous exe stays until an unlock
+/// confirms.
 pub fn mark_update_started() {
     if let Ok(exe) = std::env::current_exe() {
-        if let Some((version, attempts, PendingState::Fresh)) = read_pending_marker(&exe) {
-            write_pending_state(&exe, &version, attempts, PendingState::Started);
+        mark_update_started_at(&exe, CURRENT_VERSION);
+    }
+}
+
+fn mark_update_started_at(exe: &Path, running_version: &str) {
+    if let Some(mut pending) = read_pending_marker(exe) {
+        if pending_is_running(&pending, running_version)
+            && matches!(pending.state, PendingState::Fresh | PendingState::Started)
+        {
+            pending.state = PendingState::StartedRunning;
+            let _ = write_pending(exe, &pending);
+        }
+    }
+}
+
+/// This launch is exiting cleanly after reaching the UI:
+/// opening the new copy locked and closing it is a choice,
+/// never a failed start, so the journal returns to "started"
+/// with its failed-start count unchanged.
+pub fn mark_update_clean_exit() {
+    if let Ok(exe) = std::env::current_exe() {
+        mark_update_clean_exit_at(&exe, CURRENT_VERSION);
+    }
+}
+
+fn mark_update_clean_exit_at(exe: &Path, running_version: &str) {
+    if let Some(mut pending) = read_pending_marker(exe) {
+        if pending_is_running(&pending, running_version)
+            && pending.state == PendingState::StartedRunning
+        {
+            pending.state = PendingState::Started;
+            let _ = write_pending(exe, &pending);
         }
     }
 }
@@ -953,73 +1091,168 @@ fn take_update_notice_at(exe: &Path) -> Option<String> {
     Some(message.to_string())
 }
 
-/// A crash between the two swap renames leaves no exe at all,
-/// with the previous version kept as a marked .old beside where
-/// it was. Put it back. Only a marked .old is ever restored —
-/// an unmarked file is the user's own copy. Returns true when
-/// the exe was restored (caller spawns it and exits).
+fn marked_old_exe(exe: &Path) -> bool {
+    old_exe_path(exe).exists()
+        && read_small_text(&old_marker_path(exe), 1024)
+            .is_some_and(|text| text.trim() == "aethervault update")
+}
+
+/// Whether the swap was interrupted and the marked .old must
+/// be restored: the exe is missing (crash between the two
+/// renames), or it is a partial copy-fallback product. A
+/// partial exe matches neither the journal's new fingerprint
+/// nor its previous one, while the marked .old still matches
+/// the previous fingerprint — an intact pre-swap exe matches
+/// the previous fingerprint and is never touched, and an
+/// intact new exe matches the new one. A journal without
+/// fingerprints (written before they were recorded) can only
+/// prove the severe cases: an exe that is not a plausible
+/// Windows program at all. Only a marked .old is ever
+/// restored — an unmarked file is the user's own copy.
+fn interrupted_swap_recovery_needed(exe: &Path) -> bool {
+    if !marked_old_exe(exe) {
+        return false;
+    }
+    if !exe.exists() {
+        return true;
+    }
+    let Some(pending) = read_pending_marker(exe) else {
+        return false;
+    };
+    if pending.state == PendingState::Confirmed {
+        // Already unlocked under the new version; the journal
+        // is only stuck undeleted. Whatever the exe is now, it
+        // is not an interrupted swap product.
+        return false;
+    }
+    let Ok(size) = std::fs::metadata(exe).map(|m| m.len()) else {
+        return false;
+    };
+    // Never read a planted huge file whole to validate it; an
+    // oversized exe matches no recorded fingerprint anyway.
+    let (fingerprint, plausible_pe) = if size > MAX_EXE_BYTES {
+        ((size, String::new()), false)
+    } else {
+        let Ok(bytes) = std::fs::read(exe) else {
+            return false;
+        };
+        (
+            (bytes.len() as u64, sha256_hex(&bytes)),
+            asset_size_plausible(bytes.len() as u64) && is_pe_exe(&bytes),
+        )
+    };
+    if pending.new_exe.as_ref() == Some(&fingerprint)
+        || pending.prev_exe.as_ref() == Some(&fingerprint)
+    {
+        return false;
+    }
+    if let Some(prev) = &pending.prev_exe {
+        if exe_fingerprint(&old_exe_path(exe)).as_ref() == Some(prev) {
+            // The .old is provably the previous exe and the exe
+            // is neither version: a partial or corrupted swap
+            // product, whatever its header claims.
+            return true;
+        }
+    }
+    !plausible_pe
+}
+
+/// Restore the marked .old after an interrupted swap (missing
+/// or partial exe). Returns true when the exe was restored
+/// (caller spawns it and exits).
 pub fn recover_interrupted_swap(exe: &Path) -> bool {
-    if exe.exists() {
+    if !interrupted_swap_recovery_needed(exe) {
         return false;
     }
     let old = old_exe_path(exe);
-    let ours = read_small_text(&old_marker_path(exe), 1024)
-        .is_some_and(|text| text.trim() == "aethervault update");
-    if !ours || !old.exists() {
-        return false;
+    if !exe.exists() {
+        if std::fs::rename(&old, exe).is_err() {
+            return false;
+        }
+        let _ = std::fs::remove_file(old_marker_path(exe));
+        let _ = std::fs::remove_file(pending_marker_path(exe));
+        write_update_notice(exe, "swap-recovered");
+        return true;
     }
-    if std::fs::rename(&old, exe).is_err() {
-        return false;
-    }
-    let _ = std::fs::remove_file(old_marker_path(exe));
-    let _ = std::fs::remove_file(pending_marker_path(exe));
-    write_update_notice(exe, "swap-recovered");
-    true
+    // Partial exe: keep it aside as .failed, like a rollback.
+    rollback_to_old_with_notice(exe, "swap-recovered")
 }
 
 /// Called once per launch before the UI starts. Returns true when
 /// this launch rolled back to the previous exe (caller spawns the
 /// restored exe with UPDATED_ARG and exits without opening a window).
-/// Only failed starts count: a launch that reached the UI marked
-/// the journal "started", and later launches never bump or roll
-/// back over a user opening the app locked and closing it.
+/// Only failed starts count: a launch that never reached the UI,
+/// or one found still "started-running" (it died without a clean
+/// exit, for example crashing on unlock). Opening the new copy
+/// locked and closing it cleanly returns the journal to
+/// "started" and never counts, however often it happens.
 pub fn update_launch_attempt(exe: &Path) -> bool {
+    update_launch_attempt_at(exe, CURRENT_VERSION)
+}
+
+fn update_launch_attempt_at(exe: &Path, running_version: &str) -> bool {
     if recover_interrupted_swap(exe) {
         return true;
     }
-    let Some((version, attempts, state)) = read_pending_marker(exe) else {
+    let Some(mut pending) = read_pending_marker(exe) else {
         return false;
     };
-    match state {
-        PendingState::Confirmed => {
-            // A previous launch unlocked the vault but could not
-            // delete the marker: the update works, never roll back.
-            let _ = std::fs::remove_file(pending_marker_path(exe));
-            return false;
-        }
-        PendingState::Started => return false,
-        PendingState::Fresh => {}
-    }
-    let attempts = attempts.saturating_add(1);
-    let rollback_possible = old_exe_path(exe).exists()
-        && read_small_text(&old_marker_path(exe), 1024)
-            .is_some_and(|text| text.trim() == "aethervault update");
-    if attempts > MAX_UPDATE_ATTEMPTS && !rollback_possible {
-        // Nothing left to roll back to: clear the stale marker
-        // instead of bumping it forever.
+    if pending.state == PendingState::Confirmed {
+        // A previous launch unlocked the vault but could not
+        // delete the marker: the update works, never roll back.
         let _ = std::fs::remove_file(pending_marker_path(exe));
         return false;
     }
-    if attempts <= MAX_UPDATE_ATTEMPTS {
-        write_pending_state(exe, &version, attempts, PendingState::Fresh);
+    if !pending_is_running(&pending, running_version) {
+        // The exe at this path is not the pending version: the
+        // swap never landed here (interrupted install) or was
+        // reverted by hand. This copy can never confirm that
+        // journal, so clear it instead of counting this copy's
+        // launches against another version, rolling back over
+        // an intact exe, or blocking a retry forever. The .old
+        // copy itself is left alone.
+        let _ = std::fs::remove_file(pending_marker_path(exe));
         return false;
     }
-    rollback_to_old(exe)
+    match pending.state {
+        PendingState::Started => {
+            // Demonstrably starts and exited cleanly last time.
+            // Mark this launch in progress; a clean exit marks
+            // it "started" again, a death leaves it
+            // "started-running" for the next launch to count.
+            pending.state = PendingState::StartedRunning;
+            let _ = write_pending(exe, &pending);
+            false
+        }
+        PendingState::Fresh | PendingState::StartedRunning => {
+            // Fresh: this launch is counted now, before the UI.
+            // StartedRunning: the previous launch died without a
+            // clean exit. Either way it is a failed start unless
+            // this launch reaches the UI and exits cleanly.
+            pending.attempts = pending.attempts.saturating_add(1);
+            if pending.attempts > MAX_UPDATE_ATTEMPTS && !marked_old_exe(exe) {
+                // Nothing left to roll back to: clear the stale
+                // marker instead of bumping it forever.
+                let _ = std::fs::remove_file(pending_marker_path(exe));
+                return false;
+            }
+            if pending.attempts <= MAX_UPDATE_ATTEMPTS {
+                let _ = write_pending(exe, &pending);
+                return false;
+            }
+            rollback_to_old(exe)
+        }
+        PendingState::Confirmed => false,
+    }
 }
 
 /// Restore .old as the exe. The failed new exe is kept beside it as
 /// .failed (never deleted blind), the marker is cleared.
 pub fn rollback_to_old(exe: &Path) -> bool {
+    rollback_to_old_with_notice(exe, "rolled-back")
+}
+
+fn rollback_to_old_with_notice(exe: &Path, notice_code: &str) -> bool {
     let old = old_exe_path(exe);
     // Ownership first: an unmarked .old is the user's own file and
     // is never moved over the exe, whatever a pending marker says.
@@ -1054,29 +1287,45 @@ pub fn rollback_to_old(exe: &Path) -> bool {
     }
     let _ = std::fs::remove_file(pending_marker_path(exe));
     let _ = std::fs::remove_file(old_marker_path(exe));
-    write_update_notice(exe, "rolled-back");
+    write_update_notice(exe, notice_code);
     true
 }
 
 /// The vault unlocked under the new version: the update works
 /// where it matters, so the pending marker and the previous exe
 /// kept for rollback can go. Called on unlock, never on first
-/// frame.
+/// frame. Only the pending version itself may confirm: an old
+/// copy still running after the swap unlocking its vault proves
+/// nothing about the new version, and must not delete the
+/// journal or the rollback copy.
 pub fn confirm_update_started() {
     if let Ok(exe) = std::env::current_exe() {
-        confirm_update_started_at(&exe);
+        confirm_update_started_at(&exe, CURRENT_VERSION);
     }
-    cleanup_old_exe();
 }
 
-fn confirm_update_started_at(exe: &Path) {
-    let marker = pending_marker_path(exe);
-    if std::fs::remove_file(&marker).is_err() {
-        // Marker stuck (locked file): record confirmation inside
-        // it, so later launches never roll back a working update
-        // just because the marker could not be deleted.
-        if let Some((version, attempts, _)) = read_pending_marker(exe) {
-            write_pending_state(exe, &version, attempts, PendingState::Confirmed);
+fn confirm_update_started_at(exe: &Path, running_version: &str) {
+    match read_pending_marker(exe) {
+        Some(mut pending) if pending_is_running(&pending, running_version) => {
+            if std::fs::remove_file(pending_marker_path(exe)).is_err() {
+                // Marker stuck (locked file): record confirmation
+                // inside it, so later launches never roll back a
+                // working update just because the marker could
+                // not be deleted.
+                pending.state = PendingState::Confirmed;
+                let _ = write_pending(exe, &pending);
+            }
+            cleanup_old_exe_at(exe);
+        }
+        Some(_) => {
+            // Another version's journal: leave it and the
+            // rollback copy exactly as they are.
+        }
+        None => {
+            // No journal: a marked .old is a leftover from an
+            // already-confirmed update whose cleanup failed;
+            // retry deleting it.
+            cleanup_old_exe_at(exe);
         }
     }
 }
@@ -1127,12 +1376,39 @@ pub fn install_guard(release: &Release, current: &str) -> Result<(), String> {
 }
 
 /// An update is already swapped in and not yet confirmed by an
-/// unlock: installing anything now would overwrite the previous
-/// exe kept for rollback. Blocks every version, not only the
-/// pending one.
+/// unlock.
 pub fn pending_unconfirmed(exe: &Path) -> Option<String> {
     read_pending_marker(exe)
-        .and_then(|(version, _, state)| (state != PendingState::Confirmed).then_some(version))
+        .and_then(|pending| (pending.state != PendingState::Confirmed).then_some(pending.version))
+}
+
+/// The pending version blocking an install of `release_version`,
+/// if any. A pending update that has not started yet blocks
+/// every install: overwriting it would destroy the previous
+/// exe kept for rollback before the new version has run. But a
+/// pending version that demonstrably starts (reached the UI)
+/// yet never unlocks must not wedge the app forever: installing
+/// a strictly newer fixed version over it is allowed, and the
+/// started copy becomes the rollback copy for that install.
+/// Only the pending copy itself may do this — an old copy
+/// installing over a pending journal would still destroy the
+/// rollback copy of a version that has not confirmed.
+fn pending_blocks_install(exe: &Path, release_version: &str) -> Option<String> {
+    let pending = read_pending_marker(exe)?;
+    if pending.state == PendingState::Confirmed {
+        return None;
+    }
+    let started = matches!(
+        pending.state,
+        PendingState::Started | PendingState::StartedRunning
+    );
+    if started
+        && pending_is_running(&pending, CURRENT_VERSION)
+        && is_newer(release_version, &pending.version)
+    {
+        return None;
+    }
+    Some(pending.version)
 }
 
 /// Everything that can be known before the vault locks or a
@@ -1169,7 +1445,7 @@ pub fn install_preflight_reason(release: &Release, exe: &Path) -> Option<String>
                 .into(),
         );
     }
-    if let Some(pending) = pending_unconfirmed(exe) {
+    if let Some(pending) = pending_blocks_install(exe, &release.version) {
         return Some(format!(
             "Version {pending} is already installed and waiting to be confirmed. Close and open AetherVault and unlock your vault first."
         ));
@@ -1431,9 +1707,12 @@ fn install_staged(
     if !progress(UpdateProgress::Installing) {
         return Err("cancelled".into());
     }
-    write_pending_marker(exe, version).map_err(|_| {
-        "the update could not be prepared next to the app, so it was not installed".to_string()
-    })?;
+    // Record what the exe must look like after the swap and
+    // what it looks like now, so recovery can tell a partial
+    // copy-fallback exe from the intact previous or new exe.
+    write_pending_marker(exe, version, exe_fingerprint(staged), exe_fingerprint(exe)).map_err(
+        |_| "the update could not be prepared next to the app, so it was not installed".to_string(),
+    )?;
     // A short-lived watcher copy of this exe: if this process
     // dies between the two renames (power cut, crash), the
     // watcher restores the marked .old and reopens it, so the
@@ -1467,20 +1746,24 @@ enum WatchAction {
     Wait,
     /// Swap landed (or never started) and the parent is gone.
     Done,
-    /// Parent died with no exe in place: restore the marked .old.
+    /// Parent died with the exe missing or partial: restore
+    /// the marked .old.
     Recover,
     /// Bounded lifetime over; give up quietly.
     GiveUp,
 }
 
-fn watch_action(exe_exists: bool, parent_alive: bool, waited_secs: u64) -> WatchAction {
+/// `exe_ok` means an intact exe is in place (the previous or
+/// the new one, validated against the journal) — a partial
+/// copy-fallback exe is not ok just because the path exists.
+fn watch_action(exe_ok: bool, parent_alive: bool, waited_secs: u64) -> WatchAction {
     if waited_secs > 300 {
         return WatchAction::GiveUp;
     }
     if parent_alive {
         return WatchAction::Wait;
     }
-    if exe_exists {
+    if exe_ok {
         WatchAction::Done
     } else {
         WatchAction::Recover
@@ -1495,7 +1778,7 @@ fn process_alive(pid: u32) -> bool {
     };
     // SAFETY: plain handle open/query/close; a failed open means
     // the process is gone (or not ours to query, treated as gone
-    // only after the exe-missing grace in run_swap_watcher).
+    // only after the recovery grace in run_swap_watcher).
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -1515,19 +1798,23 @@ fn process_alive(_pid: u32) -> bool {
 
 /// The watcher body, run before any UI or instance claim. It
 /// only ever acts when the parent is dead AND the exe is
-/// missing AND the .old copy carries our marker
-/// (`recover_interrupted_swap` checks the marker), after a
-/// grace period so a slow rename is never raced.
+/// missing or partial against the journal AND the .old copy
+/// carries our marker (`recover_interrupted_swap` checks all
+/// of it), after a grace period so a slow rename or copy is
+/// never raced. While the parent lives the exe is not
+/// validated at all: mid-copy it is partial by definition.
 pub fn run_swap_watcher(parent_pid: u32, exe: &Path) {
     let start = std::time::Instant::now();
-    let mut missing_since: Option<std::time::Instant> = None;
+    let mut recover_since: Option<std::time::Instant> = None;
     loop {
         let waited = start.elapsed().as_secs();
-        match watch_action(exe.exists(), process_alive(parent_pid), waited) {
-            WatchAction::Wait => missing_since = None,
+        let parent_alive = process_alive(parent_pid);
+        let exe_ok = parent_alive || !interrupted_swap_recovery_needed(exe);
+        match watch_action(exe_ok, parent_alive, waited) {
+            WatchAction::Wait => recover_since = None,
             WatchAction::Done | WatchAction::GiveUp => return,
             WatchAction::Recover => {
-                let since = *missing_since.get_or_insert_with(std::time::Instant::now);
+                let since = *recover_since.get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= std::time::Duration::from_secs(3) {
                     if recover_interrupted_swap(exe) {
                         let _ = relaunch_updated(exe);
@@ -2106,20 +2393,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("AetherVault.exe");
-        std::fs::write(&exe, b"MZ-new").unwrap();
-        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        let old_bytes = pe_fixture();
+        let mut new_bytes = pe_fixture();
+        new_bytes[1000] ^= 0xff;
+        std::fs::write(&exe, &new_bytes).unwrap();
+        std::fs::write(old_exe_path(&exe), &old_bytes).unwrap();
         std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
-        write_pending_marker(&exe, "0.3.1").unwrap();
-        // Launches that never confirm: first MAX attempts pass.
+        // The pending version is this copy: its launches count.
+        write_pending_marker(&exe, CURRENT_VERSION, None, None).unwrap();
+        // Launches that die before the UI: first MAX attempts pass.
         for _ in 0..MAX_UPDATE_ATTEMPTS {
             assert!(!update_launch_attempt(&exe));
         }
         // Next launch rolls back: old exe restored, new kept aside.
         assert!(update_launch_attempt(&exe));
-        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        assert_eq!(std::fs::read(&exe).unwrap(), old_bytes);
         assert_eq!(
             std::fs::read(dir.join("AetherVault.exe.failed")).unwrap(),
-            b"MZ-new"
+            new_bytes
         );
         assert!(!pending_marker_path(&exe).exists());
         // The rollback left a plain notice for the restored copy.
@@ -2518,7 +2809,7 @@ mod tests {
         // Crash mid-swap: no exe, marked .old, pending journal.
         std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
         std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
-        write_pending_marker(&exe, "2.2.0").unwrap();
+        write_pending_marker(&exe, "2.2.0", None, None).unwrap();
         assert!(recover_interrupted_swap(&exe));
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
         assert!(!pending_marker_path(&exe).exists());
@@ -2566,7 +2857,11 @@ mod tests {
         );
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), b"MZ-old");
-        assert!(read_pending_marker(&exe).is_some());
+        // The journal records both fingerprints, so a partial
+        // swap product can be told from either intact exe.
+        let pending = read_pending_marker(&exe).unwrap();
+        assert_eq!(pending.new_exe, Some((6, sha256_hex(b"MZ-new"))));
+        assert_eq!(pending.prev_exe, Some((6, sha256_hex(b"MZ-old"))));
         // Failed swap (staged file gone): journal removed again.
         let err =
             install_staged(&exe, &dir.join("missing.exe"), "2.2.1", &mut |_| true).unwrap_err();
@@ -2590,26 +2885,210 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("AetherVault.exe");
-        std::fs::write(&exe, b"MZ-new").unwrap();
-        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        let old_bytes = pe_fixture();
+        let mut new_bytes = pe_fixture();
+        new_bytes[1000] ^= 0xff;
+        std::fs::write(&exe, &new_bytes).unwrap();
+        std::fs::write(old_exe_path(&exe), &old_bytes).unwrap();
         std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
-        write_pending_marker(&exe, "2.2.0").unwrap();
-        // Any unconfirmed pending update blocks installing another.
-        assert_eq!(pending_unconfirmed(&exe).as_deref(), Some("2.2.0"));
-        // First launch reaches the UI, then the user opens and
-        // closes it locked many times: never a rollback.
-        write_pending_state(&exe, "2.2.0", 1, PendingState::Started);
+        write_pending_marker(&exe, CURRENT_VERSION, None, None).unwrap();
+        assert_eq!(pending_unconfirmed(&exe).as_deref(), Some(CURRENT_VERSION));
+        // Not started yet: installing another version is blocked,
+        // the rollback copy must survive until this one runs.
+        assert_eq!(
+            pending_blocks_install(&exe, "99.0.0").as_deref(),
+            Some(CURRENT_VERSION)
+        );
+        // First launch reaches the UI and exits cleanly, then the
+        // user opens and closes it locked many times: the failed
+        // count never moves and there is never a rollback.
+        assert!(!update_launch_attempt(&exe));
+        mark_update_started_at(&exe, CURRENT_VERSION);
+        mark_update_clean_exit_at(&exe, CURRENT_VERSION);
         for _ in 0..10 {
             assert!(!update_launch_attempt(&exe));
+            mark_update_started_at(&exe, CURRENT_VERSION);
+            mark_update_clean_exit_at(&exe, CURRENT_VERSION);
         }
-        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        assert_eq!(std::fs::read(&exe).unwrap(), new_bytes);
+        let pending = read_pending_marker(&exe).unwrap();
+        assert_eq!(pending.state, PendingState::Started);
+        assert_eq!(pending.attempts, 1);
+        // Started but never unlocked must not wedge future
+        // updates: a strictly newer fixed version may install
+        // over it (this copy becomes its rollback copy).
+        assert_eq!(pending_blocks_install(&exe, "99.0.0"), None);
         // A planted huge attempt count saturates, never overflows.
         std::fs::write(
             pending_marker_path(&exe),
-            "aethervault update pending\n2.2.0\n18446744073709551615\n",
+            format!("aethervault update pending\n{CURRENT_VERSION}\n18446744073709551615\n"),
         )
         .unwrap();
         assert!(update_launch_attempt(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), old_bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn started_launch_that_dies_unclean_counts_and_rolls_back() {
+        let dir =
+            std::env::temp_dir().join(format!("aethervault-started-dies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherVault.exe");
+        let old_bytes = pe_fixture();
+        let mut new_bytes = pe_fixture();
+        new_bytes[1000] ^= 0xff;
+        std::fs::write(&exe, &new_bytes).unwrap();
+        std::fs::write(old_exe_path(&exe), &old_bytes).unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
+        write_pending_marker(&exe, CURRENT_VERSION, None, None).unwrap();
+        // Each launch reaches the UI but dies without a clean
+        // exit (crash on unlock): failed starts keep counting
+        // even though the journal is "started", until rollback.
+        let mut rolled_back = false;
+        for _ in 0..10 {
+            if update_launch_attempt(&exe) {
+                rolled_back = true;
+                break;
+            }
+            mark_update_started_at(&exe, CURRENT_VERSION);
+            // No clean exit: the process died.
+        }
+        assert!(rolled_back);
+        assert_eq!(std::fs::read(&exe).unwrap(), old_bytes);
+        assert_eq!(
+            std::fs::read(dir.join("AetherVault.exe.failed")).unwrap(),
+            new_bytes
+        );
+        assert!(!pending_marker_path(&exe).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_copy_never_confirms_or_marks_the_new_versions_journal() {
+        let dir = std::env::temp_dir().join(format!("aethervault-old-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("AetherVault.exe");
+        let old_bytes = pe_fixture();
+        let mut new_bytes = pe_fixture();
+        new_bytes[1000] ^= 0xff;
+        std::fs::write(&exe, &new_bytes).unwrap();
+        std::fs::write(old_exe_path(&exe), &old_bytes).unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
+        write_pending_marker(&exe, CURRENT_VERSION, None, None).unwrap();
+        // The old copy is still running after the swap and the
+        // user unlocks in it: that proves nothing about the new
+        // version, so the journal and rollback copy stay.
+        confirm_update_started_at(&exe, "0.0.1");
+        mark_update_started_at(&exe, "0.0.1");
+        mark_update_clean_exit_at(&exe, "0.0.1");
+        assert!(pending_marker_path(&exe).exists());
+        assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), old_bytes);
+        assert_eq!(
+            read_pending_marker(&exe).unwrap().state,
+            PendingState::Fresh
+        );
+        // The pending version itself unlocking confirms: journal
+        // and rollback copy go.
+        confirm_update_started_at(&exe, CURRENT_VERSION);
+        assert!(!pending_marker_path(&exe).exists());
+        assert!(!old_exe_path(&exe).exists());
+        // A journal for another version at this exe path (swap
+        // never landed) is cleared on launch instead of counting
+        // this copy's launches or blocking a retry forever; the
+        // exe and .old are left alone.
+        std::fs::write(old_exe_path(&exe), &old_bytes).unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
+        write_pending_marker(&exe, "99.0.0", None, None).unwrap();
+        assert!(!update_launch_attempt_at(&exe, CURRENT_VERSION));
+        assert!(!pending_marker_path(&exe).exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), new_bytes);
+        assert_eq!(std::fs::read(old_exe_path(&exe)).unwrap(), old_bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_swap_exe_is_recognised_and_old_restored() {
+        let dir = std::env::temp_dir().join(format!("aethervault-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let setup = |name: &str| {
+            let dir = dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("AetherVault.exe");
+            let prev = pe_fixture();
+            let mut new = pe_fixture();
+            new[1000] ^= 0xff;
+            std::fs::write(old_exe_path(&exe), &prev).unwrap();
+            std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
+            write_pending_marker(
+                &exe,
+                CURRENT_VERSION,
+                Some((new.len() as u64, sha256_hex(&new))),
+                Some((prev.len() as u64, sha256_hex(&prev))),
+            )
+            .unwrap();
+            (exe, prev, new)
+        };
+        // Copy-fallback died mid-copy: exe is a prefix of the new
+        // exe, header intact, size short of the journal.
+        let (exe, prev, new) = setup("truncated");
+        std::fs::write(&exe, &new[..150_000]).unwrap();
+        assert!(interrupted_swap_recovery_needed(&exe));
+        assert!(recover_interrupted_swap(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), prev);
+        assert_eq!(
+            std::fs::read(exe.with_file_name("AetherVault.exe.failed")).unwrap(),
+            &new[..150_000]
+        );
+        assert!(!pending_marker_path(&exe).exists());
+        let notice = take_update_notice_at(&exe).unwrap();
+        assert!(notice.contains("interrupted"), "{notice}");
+        // Same size, corrupted bytes: hash against the journal
+        // catches what size and PE header cannot.
+        let (exe, prev, new) = setup("corrupt");
+        let mut corrupt = new.clone();
+        corrupt[2000] ^= 0xff;
+        std::fs::write(&exe, &corrupt).unwrap();
+        assert!(recover_interrupted_swap(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), prev);
+        // Intact new exe: swap landed, never touched.
+        let (exe, _prev, new) = setup("landed");
+        std::fs::write(&exe, &new).unwrap();
+        assert!(!interrupted_swap_recovery_needed(&exe));
+        assert!(!recover_interrupted_swap(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), new);
+        // Intact previous exe: swap never started, never touched
+        // even though it does not match the new fingerprint.
+        let (exe, prev, _new) = setup("not-started");
+        std::fs::write(&exe, &prev).unwrap();
+        assert!(!interrupted_swap_recovery_needed(&exe));
+        assert!(!recover_interrupted_swap(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), prev);
+        // Confirmed journal: the update already unlocked, so a
+        // mismatching exe is never treated as a partial swap.
+        let (exe, _prev, new) = setup("confirmed");
+        let mut pending = read_pending_marker(&exe).unwrap();
+        pending.state = PendingState::Confirmed;
+        write_pending(&exe, &pending).unwrap();
+        let mut corrupt = new.clone();
+        corrupt[2000] ^= 0xff;
+        std::fs::write(&exe, &corrupt).unwrap();
+        assert!(!recover_interrupted_swap(&exe));
+        assert_eq!(std::fs::read(&exe).unwrap(), corrupt);
+        // Legacy journal without fingerprints: a plausible PE exe
+        // is left alone, an implausible partial is restored.
+        let legacy = dir.join("legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let exe = legacy.join("AetherVault.exe");
+        std::fs::write(&exe, pe_fixture()).unwrap();
+        std::fs::write(old_exe_path(&exe), b"MZ-old").unwrap();
+        std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
+        write_pending_marker(&exe, CURRENT_VERSION, None, None).unwrap();
+        assert!(!recover_interrupted_swap(&exe));
+        std::fs::write(&exe, b"MZ-part").unwrap();
+        assert!(recover_interrupted_swap(&exe));
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2659,15 +3138,25 @@ mod tests {
             .contains("AetherVault.exe.old"));
         std::fs::remove_file(old_exe_path(&exe)).unwrap();
         // Pending unconfirmed update blocks a different version too.
-        write_pending_marker(&exe, "98.0.0").unwrap();
+        write_pending_marker(&exe, "98.0.0", None, None).unwrap();
         assert!(install_preflight_reason(&r, &exe)
             .unwrap()
             .contains("98.0.0"));
+        // But this copy started and never unlocked: a newer fixed
+        // version is not blocked forever by its own journal.
+        std::fs::write(
+            pending_marker_path(&exe),
+            format!("aethervault update pending\n{CURRENT_VERSION}\n1\nstarted\n"),
+        )
+        .unwrap();
+        assert_eq!(install_preflight_reason(&r, &exe), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn watcher_only_recovers_when_parent_dead_and_exe_missing() {
+    fn watcher_only_recovers_when_parent_dead_and_exe_not_ok() {
+        // exe_ok is journal-validated intactness, not mere
+        // existence: a partial exe recovers like a missing one.
         assert_eq!(watch_action(true, true, 0), WatchAction::Wait);
         assert_eq!(watch_action(false, true, 0), WatchAction::Wait);
         assert_eq!(watch_action(true, false, 0), WatchAction::Done);

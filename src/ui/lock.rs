@@ -61,12 +61,18 @@ enum Stage {
 }
 
 impl Stage {
-    /// The recovery card holds the only copy of a new vault's
-    /// key, unacknowledged — same state as a rotated key on
-    /// screen: auto-lock must not take it away, and the hold
-    /// (parked when the card was reached) refuses quitting.
-    fn holds_unacknowledged_recovery_key(&self) -> bool {
-        matches!(self, Stage::RecoveryCard { .. })
+    /// The recovery card is showing but its session is gone
+    /// (auto-lock fired while it sat unacknowledged): the
+    /// card and its plaintext payload must come down and the
+    /// unlock prompt take their place. The key itself is not
+    /// lost — it is parked in the hold, quitting stays
+    /// refused, and the vault screen re-presents it after the
+    /// next unlock. Suppressing auto-lock while the card was
+    /// up (the old per-frame activity note) instead left an
+    /// unlocked session and the only key copy on screen
+    /// indefinitely.
+    fn locked_out(&self, session_unlocked: bool) -> bool {
+        matches!(self, Stage::RecoveryCard { .. }) && !session_unlocked
     }
 }
 
@@ -88,9 +94,10 @@ type CreateResult = Result<(Zeroizing<String>, Value), (String, u8)>;
 
 /// Park a freshly created vault's recovery key in the hold,
 /// exactly like a rotated key: it is the only copy, so quitting
-/// is refused while held (see `ui::app`) and an auto-lock/tray
-/// lock re-presents it on the next unlock. Cleared only by the
-/// user's saved-it confirmation on the recovery card.
+/// is refused while held (see `ui::app`) and an auto-lock
+/// re-presents it on the next unlock (the card comes down,
+/// the hold does not). Cleared only by the user's saved-it
+/// confirmation, on the card or on the re-presented modal.
 fn park_created_recovery_key(key: &str) {
     crate::autolock::hold_recovery_key(key);
 }
@@ -340,6 +347,30 @@ impl LockScreen {
         notices: &mut Notices,
     ) -> LockOutcome {
         let ctx = ui.ctx().clone();
+        // Auto-lock may have fired while the recovery card
+        // sat unacknowledged (it no longer suppresses the
+        // idle clock): the session is gone, so neither the
+        // card nor a queued open may hand the plaintext
+        // payload to the vault screen. Drop both, wiped, and
+        // fall back to the unlock prompt — the held key
+        // re-presents after unlock, so nothing is lost.
+        let session_unlocked = svc.is_unlocked();
+        if !session_unlocked {
+            if let Some(mut payload) = self.pending_open.take() {
+                crate::model::json::wipe_value(&mut payload);
+            }
+            if self.stage.locked_out(session_unlocked) {
+                if let Stage::RecoveryCard { payload, .. } =
+                    std::mem::replace(&mut self.stage, Stage::Unlock)
+                {
+                    let mut payload = payload;
+                    crate::model::json::wipe_value(&mut payload);
+                }
+                self.saved_confirmed = false;
+                self.copied_at = None;
+                self.wipe_inputs();
+            }
+        }
         if let Some(payload) = self.pending_open.take() {
             return LockOutcome::Unlocked(
                 Unlocked {
@@ -352,13 +383,6 @@ impl LockScreen {
         let polled = self.poll(svc);
         if !matches!(polled, LockOutcome::None) {
             return polled;
-        }
-        if self.stage.holds_unacknowledged_recovery_key() {
-            // The only copy of the new key is on screen: keep
-            // auto-lock from taking it away before it is saved,
-            // the same guard the rotated-key modal uses.
-            crate::autolock::note_activity();
-            ui.ctx().request_repaint_after(Duration::from_secs(20));
         }
         let mut outcome = LockOutcome::None;
         let area = ui.max_rect();
@@ -1113,7 +1137,7 @@ impl LockScreen {
         dialogs::title_row(ui, th, Icon::KeyRound, "Save Your Recovery Key", false);
         super::widgets::para(
             ui,
-            "This is the only time you'll see it · It opens your vault if you forget your master password",
+            "Save it now · It opens your vault if you forget your master password",
             12.0,
             th.muted,
         );
@@ -1287,20 +1311,27 @@ mod tests {
     fn recovery_card_stage_holds_the_unacknowledged_key() {
         // The create-flow card gets the rotated key's treatment:
         // parked in the hold (quit refused, re-presented after a
-        // lock) and auto-lock kept away while it is on screen.
-        // The hold itself is a process global other tests use,
-        // so this pins the stage predicate + wiring, not the
-        // global's contents.
+        // lock). It no longer suppresses auto-lock: if the idle
+        // clock fires while the card is up, the card is locked
+        // out (payload wiped, unlock prompt instead) and the
+        // hold carries the key to the next unlock. The hold
+        // itself is a process global other tests use, so this
+        // pins the stage predicate + wiring, not the global's
+        // contents.
         let card = Stage::RecoveryCard {
             key: Zeroizing::new("AEV-TEST".to_string()),
             payload: serde_json::json!({}),
         };
-        assert!(card.holds_unacknowledged_recovery_key());
-        assert!(!Stage::Unlock.holds_unacknowledged_recovery_key());
-        assert!(!Stage::Setup.holds_unacknowledged_recovery_key());
+        assert!(!card.locked_out(true), "live session: card stays");
+        assert!(card.locked_out(false), "auto-locked: card comes down");
+        assert!(!Stage::Unlock.locked_out(false));
+        assert!(!Stage::Setup.locked_out(false));
         let src = include_str!("lock.rs");
         assert!(src.contains("park_created_recovery_key(&key)"));
         assert!(src.contains("acknowledge_created_recovery_key()"));
+        // No per-frame activity note may creep back: that was
+        // the indefinite auto-lock suppression.
+        assert!(!src.contains(concat!("autolock::note", "_activity")));
     }
 
     #[test]

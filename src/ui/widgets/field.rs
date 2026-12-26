@@ -413,15 +413,14 @@ impl<'a> Field<'a> {
                 crate::ui::wipe(self.buf);
             }
         }
+        // Full-strength ring: accent/danger are contrast-ensured
+        // (>= 4.5:1 on bg) in every palette, while a 55% accent /
+        // 48% danger wash measured only ~2.1:1 — under the 3:1
+        // non-text benchmark, so keyboard focus was easy to lose.
         let ring = if self.error {
-            Some(Color32::from_rgba_unmultiplied(
-                th.danger.r(),
-                th.danger.g(),
-                th.danger.b(),
-                122,
-            ))
+            Some(th.danger)
         } else if response.has_focus() {
-            Some(th.accent.gamma_multiply(0.55))
+            Some(th.accent)
         } else {
             None
         };

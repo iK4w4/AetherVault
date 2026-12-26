@@ -108,7 +108,7 @@ impl VaultSettings {
                 .filter(|v| !v.is_null())
                 .map(|v| js_num(Some(v))),
             rest: take_rest(
-                obj.clone(),
+                obj,
                 &[
                     "theme",
                     "palette",

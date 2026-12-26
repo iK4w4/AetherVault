@@ -277,16 +277,37 @@ pub fn import(raw: &str) -> Imported {
         }
         match d.get("type").and_then(Value::as_str) {
             Some("login") => {
-                let urls: Vec<String> = c
-                    .get("urls")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
+                // `urls` is normally a list, but a scalar is
+                // one URL, not a drop: accept it. A shape that
+                // cannot be read is reported, never silent.
+                let urls: Vec<String> = match c.get("urls") {
+                    Some(Value::Array(list)) => {
+                        if list.iter().any(|u| u.is_object() || u.is_array()) {
+                            warnings.push(format!(
+                                "\"{title}\" was imported, but one of its URLs couldn't come with it — it isn't plain text AetherVault can store."
+                            ));
+                        }
+                        list.iter()
                             .map(|u| s(Some(u)))
                             .filter(|u| !has_no_visible_characters(u))
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    }
+                    Some(v @ (Value::String(_) | Value::Number(_) | Value::Bool(_))) => {
+                        let url = s(Some(v));
+                        if has_no_visible_characters(&url) {
+                            Vec::new()
+                        } else {
+                            vec![url]
+                        }
+                    }
+                    Some(Value::Object(_)) => {
+                        warnings.push(format!(
+                            "\"{title}\" was imported, but its \"urls\" field couldn't come with it — it isn't plain text AetherVault can store."
+                        ));
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                };
                 let mut fields = extra_url_fields(urls.get(1..).unwrap_or(&[]));
                 fields.extend(extra);
                 // Username and email are separate Proton fields:
@@ -622,6 +643,47 @@ mod tests {
             .custom_fields
             .iter()
             .any(|f| f.label == "pin" && f.hidden));
+    }
+
+    #[test]
+    fn scalar_urls_is_accepted_and_unreadable_urls_warn() {
+        let data = json!({"items": [
+            {"data": {"type": "login", "metadata": {"name": "Scalar", "note": ""},
+              "content": {"itemUsername": "u", "password": "p",
+                          "urls": "https://scalar.example.com"}}},
+            {"data": {"type": "login", "metadata": {"name": "Object", "note": ""},
+              "content": {"itemUsername": "u", "password": "p",
+                          "urls": {"href": "https://object.example.com"}}}},
+            {"data": {"type": "login", "metadata": {"name": "Mixed list", "note": ""},
+              "content": {"itemUsername": "u", "password": "p",
+                          "urls": ["https://list.example.com",
+                                   {"href": "https://nested.example.com"}]}}}
+        ]});
+        let r = import(&data.to_string()).unwrap();
+        assert_eq!(r.entries.len(), 3);
+        // The scalar is the entry URL, with no warning.
+        assert_eq!(r.entries[0].url, "https://scalar.example.com");
+        assert!(
+            !r.warnings.iter().any(|w| w.contains("Scalar")),
+            "{:?}",
+            r.warnings
+        );
+        // Unreadable shapes import the item but say what was
+        // left behind.
+        assert!(r.entries[1].url.is_empty());
+        assert_eq!(r.entries[2].url, "https://list.example.com");
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("Object") && w.contains("urls")),
+            "{:?}",
+            r.warnings
+        );
+        assert!(
+            r.warnings.iter().any(|w| w.contains("Mixed list")),
+            "{:?}",
+            r.warnings
+        );
     }
 
     #[test]

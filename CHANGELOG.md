@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.3.2
+
+## What's different since 2.3.1
+
+### Changed
+
+- **Faster on large vaults.** The health check, duplicate detection on import, title sorting, search, opening, and saving all do far less repeated work, so a vault with thousands of entries stays responsive; the encryption itself is unchanged.
+- **Security words, plainly.** The README and security policy now state exactly what changing your master password or recovery key does and does not protect, when the update check goes online, and which copies clear themselves from the clipboard and which one does not.
+- **Everyday screens.** Focus and error rings and the favorite star read clearly in every palette, long chips and labels shorten instead of painting over neighbours, zoom ticks are easier to hit, and screen readers get the full text of paragraphs.
+
+### Fixed
+
+- **Auto-lock always armed.** Recovery screens no longer hold auto-lock off, and a freshly created or restored vault now locks on the idle timeout from the start instead of waiting until the vault screen has opened once.
+- **Clipboard clearing never gives up.** A copied secret whose clear keeps failing is retried until it comes off the clipboard instead of being left there after a fixed number of tries, and a copy that cannot start its auto-clear now says so and takes the secret back instead of reporting success.
+- **Generator history wiped.** Locking now wipes every copy of generated passwords and passphrases from memory, not just the visible list.
+- **Backup export asks again.** Saving an encrypted backup now asks for your master password again, or your recovery key if that is how you unlocked, the same as a plain CSV export already did.
+- **Restore keeps your newer entries.** A backup entry with a missing or far-future timestamp can no longer overwrite a newer local entry during restore.
+- **Imports say what happened.** A 1Password file chosen under the wrong import source no longer reports a successful import of blank logins, and Proton entries whose web addresses arrive in a simpler shape keep those addresses instead of dropping them.
+- **Update confirmation stays with its version.** An older running copy can no longer confirm a newer update or delete its rollback journal, an update left waiting for confirmation no longer wedges the next check, and a half-copied replacement program is recognized and recovered instead of ignored.
+- **Odd command lines.** Starting AetherVault with arguments that are not valid text no longer crashes it.
+- **Lists and titles.** Arrow keys and Tab move through entry lists the standard way, an entry with a blank title reads as Untitled everywhere instead of leaving empty rows and headings, and small count badges no longer clip their numbers.
+
 ## 2.3.1
 
 ## What's different since 2.3.0
@@ -44,11 +66,11 @@
 
 ### Added
 
-- **Updates.** AetherVault can check GitHub for a newer release when it starts (on by default, turn it off in Settings, Security), shows the release notes before anything is downloaded, and installs only when you click Install update: the download must come from this project's own release page and match its published SHA-256 checksum, your vault locks first and reopens locked, the previous version is kept until the new one has opened your vault and is restored automatically if it cannot, and your vault file is never changed by an update.
+- **Updates.** AetherVault can check GitHub for a newer release when it starts (on by default, turn it off in Settings, Security), shows the release notes before anything is downloaded, and installs only when you click Install update: the download must come from this project's own release page and match its published SHA-256 checksum, your vault locks first and reopens locked, the previous version is kept until the new one has opened your vault and is restored automatically after repeated failed starts, and your vault file is never changed by an update.
 
 ### Changed
 
-- **Network, honestly.** The update check is the only network request AetherVault makes: it asks GitHub for the latest release, tells GitHub the app version, and, only after you click Install update, downloads that release. The checksum proves the download matches what GitHub published for this project, so the safety of an update rests on this project's GitHub account. Nothing about your vault is ever sent, and turning the startup check off makes AetherVault fully offline again.
+- **Network, honestly.** The update check is the only network request AetherVault makes: it asks GitHub for the latest release, tells GitHub the app version, and, only after you click Install update, downloads that release. The checksum proves the download matches what GitHub published for this project, so the safety of an update rests on this project's GitHub account. Nothing about your vault is ever sent, and turning automatic checks off stops the app going online on its own; a manual check still goes online when you click it.
 - **Recovery key safety.** The recovery key made when you first create your vault now gets the same protection as a later one: AetherVault will not quit until you confirm you saved it, and it is shown again after locking until then.
 
 ### Fixed

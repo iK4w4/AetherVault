@@ -96,13 +96,17 @@ pub fn opt_str(v: Option<&Value>) -> Option<String> {
     }
 }
 
-/// Remove every listed key from `map` and return what is left:
-/// the unknown fields that must survive a save untouched.
-pub fn take_rest(mut map: Map<String, Value>, known: &[&str]) -> Map<String, Value> {
-    for k in known {
-        map.remove(*k);
-    }
-    map
+/// The unknown fields of `map` (every key not in `known`),
+/// cloned: what must survive a save untouched. Only the
+/// unknown keys are cloned — the old form cloned the whole
+/// object and removed the known keys, so reading a payload
+/// deep-cloned every entry (and, at the top level, the entire
+/// entries array) just to keep the usually-empty remainder.
+pub fn take_rest(map: &Map<String, Value>, known: &[&str]) -> Map<String, Value> {
+    map.iter()
+        .filter(|(k, _)| !known.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Overwrite every string inside a JSON value (unknown fields can

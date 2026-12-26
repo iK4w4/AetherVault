@@ -187,12 +187,14 @@ impl<'a> Button<'a> {
     }
 
     pub fn show(self, ui: &mut Ui, th: &Theme) -> Response {
-        // +XXS slack (2 a side): glyph ink runs a couple of points
-        // past the measured advance, and a zero-pad link button
-        // clipped the last letter ("@AskKawaBo", "Recen").
+        // +2*XXS slack (XXS a side): glyph ink runs a couple of
+        // points past the measured advance. Paint reserves XXS a
+        // side too, so adding only XXS total left zero-pad link
+        // buttons 4pt short and their labels elided ("Use
+        // Recovery Key inste…", "Reset local va…").
         let w = self
             .width
-            .unwrap_or_else(|| self.content_width(ui) + 2.0 * self.pad_x + space::XXS);
+            .unwrap_or_else(|| self.content_width(ui) + 2.0 * self.pad_x + 2.0 * space::XXS);
         let (rect, resp) = ui.allocate_exact_size(
             Vec2::new(w, self.height),
             if self.enabled {
@@ -395,5 +397,44 @@ impl<'a> Button<'a> {
             super::focus_ring(ui, th, rect, self.radius);
         }
         elided
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_pad_button_is_wide_enough_for_its_label() {
+        // Regression: auto width added XXS of slack while paint
+        // reserved XXS a side, so zero-pad link/ghost buttons
+        // elided their own labels by 4pt.
+        let ctx = eframe::egui::Context::default();
+        crate::ui::fonts::install(&ctx);
+        let th = Theme::new("classic", false);
+        let label = "Use Recovery Key instead";
+        let font = sans(12.0, Weight::SemiBold);
+        let mut widths = None;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 200.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let label_w = super::super::galley(ui, label, font.clone(), Color32::WHITE)
+                .size()
+                .x;
+            let resp = Button::new(label)
+                .icon(Icon::KeyRound)
+                .kind(Kind::Link)
+                .size(32.0, 0.0, RADIUS_CTRL)
+                .font(font.clone())
+                .show(ui, &th);
+            widths = Some((resp.rect.width(), label_w));
+        });
+        out.textures_delta.clear();
+        let (rect_w, label_w) = widths.expect("frame ran");
+        // Label + icon column + gap + XXS slack a side.
+        let need = label_w + ICON_BTN_GLYPH + space::XS + 2.0 * space::XXS;
+        assert!(rect_w >= need, "rect {rect_w} < needed {need}");
     }
 }

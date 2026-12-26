@@ -640,7 +640,7 @@ fn parse_envelope_v3(bytes: &[u8], verify_header_hash: bool) -> Result<Envelope>
 /// order, no spaces), so the on-disk format is unchanged. The
 /// returned buffer is `Zeroizing` — it is the full plaintext.
 fn wrap_payload(payload: &Value) -> Result<Zeroizing<Vec<u8>>> {
-    let mut out = Zeroizing::new(Vec::new());
+    let mut out = Zeroizing::new(Vec::with_capacity(64));
     out.extend_from_slice(b"{\"canary\":\"");
     out.extend_from_slice(CANARY.as_bytes());
     out.extend_from_slice(b"\",\"payload\":");
@@ -648,6 +648,20 @@ fn wrap_payload(payload: &Value) -> Result<Zeroizing<Vec<u8>>> {
         .map_err(|e| VaultError::Serialization(e.to_string()))?;
     out.push(b'}');
     Ok(out)
+}
+
+/// `wrap_payload` for a payload the caller already serialized
+/// (the save path serializes once for its size gate and the
+/// session cache): byte-identical output, no second
+/// serialization pass over the whole payload.
+fn wrap_payload_serialized(payload_str: &str) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(payload_str.len() + 64));
+    out.extend_from_slice(b"{\"canary\":\"");
+    out.extend_from_slice(CANARY.as_bytes());
+    out.extend_from_slice(b"\",\"payload\":");
+    out.extend_from_slice(payload_str.as_bytes());
+    out.push(b'}');
+    out
 }
 
 /// Decrypt + unwrap a payload. Returns the payload JSON and its
@@ -661,6 +675,19 @@ fn wrap_payload(payload: &Value) -> Result<Zeroizing<Vec<u8>>> {
 /// only verify must use `decrypt_payload_verify`, which also
 /// wipes the payload itself instead of dropping it un-wiped.
 fn decrypt_payload(env: &Envelope, mk: &MasterKey) -> Result<(Value, Zeroizing<String>)> {
+    let (payload, payload_str) = decrypt_payload_inner(env, mk, true)?;
+    Ok((payload, payload_str.expect("canonical string requested")))
+}
+
+/// With `canonical` false the payload is not re-serialized:
+/// the verify-only path discarded that string, and building it
+/// was a full extra serialization of the plaintext on every
+/// landed-write check.
+fn decrypt_payload_inner(
+    env: &Envelope,
+    mk: &MasterKey,
+    canonical: bool,
+) -> Result<(Value, Option<Zeroizing<String>>)> {
     let aad = payload_aad(env);
     // `crypto::decrypt` already returns a `Zeroizing` buffer —
     // no second wrap needed.
@@ -685,7 +712,7 @@ fn decrypt_payload(env: &Envelope, mk: &MasterKey) -> Result<(Value, Zeroizing<S
     // Every exit below wipes `wrapped` first. The payload is
     // taken out of it (leaving Null behind), so the wipe never
     // touches the value being returned.
-    let result = (|| -> Result<(Value, Zeroizing<String>)> {
+    let result = (|| -> Result<(Value, Option<Zeroizing<String>>)> {
         if wrapped.get("canary").and_then(|c| c.as_str()) != Some(CANARY) {
             return Err(VaultError::CorruptVault(
                 "payload canary mismatch — the vault file may be corrupt or tampered; restore from backup"
@@ -696,8 +723,11 @@ fn decrypt_payload(env: &Envelope, mk: &MasterKey) -> Result<(Value, Zeroizing<S
             .get_mut("payload")
             .map(Value::take)
             .ok_or_else(|| VaultError::CorruptVault("payload wrapper has no payload".into()))?;
+        if !canonical {
+            return Ok((payload, None));
+        }
         match serde_json::to_string(&payload) {
-            Ok(payload_str) => Ok((payload, Zeroizing::new(payload_str))),
+            Ok(payload_str) => Ok((payload, Some(Zeroizing::new(payload_str)))),
             Err(e) => {
                 wipe_json_value(&mut payload);
                 Err(VaultError::Serialization(e.to_string()))
@@ -713,7 +743,7 @@ fn decrypt_payload(env: &Envelope, mk: &MasterKey) -> Result<(Value, Zeroizing<S
 /// the plaintext value and string instead of dropping a full
 /// payload copy un-wiped several times per save.
 fn decrypt_payload_verify(env: &Envelope, mk: &MasterKey) -> Result<()> {
-    let (mut payload, _payload_str) = decrypt_payload(env, mk)?;
+    let (mut payload, _payload_str) = decrypt_payload_inner(env, mk, false)?;
     wipe_json_value(&mut payload);
     Ok(())
 }
@@ -1776,15 +1806,7 @@ impl VaultStore {
     /// Encrypt a payload under the session MK with a fresh nonce
     /// and persist it with the session's slots.
     fn persist_payload(&self, session: &mut Session, payload: &Value) -> Result<BackupOutcome> {
-        self.persist_payload_inner(session, payload, BackupMode::Rotate)
-    }
-
-    fn persist_payload_keep_backup(
-        &self,
-        session: &mut Session,
-        payload: &Value,
-    ) -> Result<BackupOutcome> {
-        self.persist_payload_inner(session, payload, BackupMode::Keep)
+        self.persist_payload_inner(session, &wrap_payload(payload)?, BackupMode::Rotate)
     }
 
     /// Post-unlock upgrade persist: sync the backup to the
@@ -1795,13 +1817,17 @@ impl VaultStore {
         session: &mut Session,
         payload: &Value,
     ) -> Result<BackupOutcome> {
-        self.persist_payload_inner(session, payload, BackupMode::SyncAfter)
+        self.persist_payload_inner(session, &wrap_payload(payload)?, BackupMode::SyncAfter)
     }
 
+    /// `wrapped` is the canary-wrapped payload JSON, already
+    /// serialized by the caller (see `wrap_payload` /
+    /// `wrap_payload_serialized`) so the save path serializes
+    /// the payload once, not once per consumer.
     fn persist_payload_inner(
         &self,
         session: &mut Session,
-        payload: &Value,
+        wrapped: &[u8],
         mode: BackupMode,
     ) -> Result<BackupOutcome> {
         // v3 rotates the generation id on every payload write:
@@ -1824,10 +1850,9 @@ impl VaultStore {
             header_hash: None,
             header_mac: None,
         };
-        let json = wrap_payload(payload)?;
         let aad = payload_aad(&env);
         let (payload_nonce, ciphertext) =
-            crypto::encrypt(session.master_key.expose(), &json, &aad)?;
+            crypto::encrypt(session.master_key.expose(), wrapped, &aad)?;
         env.payload_nonce = payload_nonce;
         env.ciphertext = ciphertext;
         let outcome = self.persist_envelope_inner(&env, &session.master_key, mode)?;
@@ -2323,14 +2348,6 @@ impl VaultStore {
     /// `export_backup` refuses to hand out the stale on-disk
     /// payload as if it were current.
     pub fn save(&self, session: &mut Session, payload: &Value) -> Result<()> {
-        // Serialize against unlock/verify attempts: the store's
-        // mutation invariant (no interleaved envelope rebuilds)
-        // is enforced here, not left to callers.
-        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // First save after a backup-fallback unlock: write
-        // WITHOUT rotating — the primary on disk is the corrupt
-        // one, and rotating it would overwrite the good `.bak`
-        // this session came from.
         // Serialize BEFORE the write: serializing after it
         // landed could report failure for a save that is
         // already on disk (and leave `save_failed` unset).
@@ -2341,10 +2358,35 @@ impl VaultStore {
                 return Err(VaultError::Serialization(e.to_string()));
             }
         };
+        self.save_serialized(session, payload, payload_str)
+    }
+
+    /// `save` for a caller that already serialized the payload
+    /// (the service, for its size gate): the same string feeds
+    /// the wrap, the session cache and the gate, instead of the
+    /// payload being serialized once per consumer. The caller
+    /// must pass the serialization OF `payload`.
+    pub(crate) fn save_serialized(
+        &self,
+        session: &mut Session,
+        payload: &Value,
+        payload_str: Zeroizing<String>,
+    ) -> Result<()> {
+        // Serialize against unlock/verify attempts: the store's
+        // mutation invariant (no interleaved envelope rebuilds)
+        // is enforced here, not left to callers.
+        let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // First save after a backup-fallback unlock: write
+        // WITHOUT rotating — the primary on disk is the corrupt
+        // one, and rotating it would overwrite the good `.bak`
+        // this session came from.
+        let wrapped = wrap_payload_serialized(&payload_str);
         let result = match self.check_disk_unchanged_for_save(session) {
             Err(e) => Err(e),
-            Ok(()) if session.from_backup => self.persist_payload_keep_backup(session, payload),
-            Ok(()) => self.persist_payload(session, payload),
+            Ok(()) if session.from_backup => {
+                self.persist_payload_inner(session, &wrapped, BackupMode::Keep)
+            }
+            Ok(()) => self.persist_payload_inner(session, &wrapped, BackupMode::Rotate),
         };
         let outcome = match result {
             Ok(outcome) => outcome,
@@ -2356,16 +2398,17 @@ impl VaultStore {
         session.from_backup = false;
         session.save_failed = false;
         Self::note_backup_outcome(session, outcome);
-        // The parsed cache is rebuilt from the serialized
-        // string instead of cloning the caller's Value: one
-        // engine-side copy, wiped when replaced (below) and
-        // on session drop, never a second clone dropped
-        // un-wiped.
-        let parsed = serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+        // The parsed cache is a clone of the caller's Value:
+        // one engine-side copy, wiped when replaced (below)
+        // and on session drop. It used to be re-parsed from
+        // the serialized string, which cost a full JSON parse
+        // of the plaintext per save and could only ever
+        // reproduce this same value (the clone is measurably
+        // cheaper than the parse, and exact by construction).
         session.last_payload = payload_str;
         // Wipe the replaced cache instead of just freeing it.
         wipe_json_value(&mut session.parsed_payload);
-        session.parsed_payload = parsed;
+        session.parsed_payload = payload.clone();
         Ok(())
     }
 

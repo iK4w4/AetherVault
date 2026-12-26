@@ -30,7 +30,7 @@ impl VaultPayload {
             .unwrap_or_default();
         let rest = v
             .as_object()
-            .map(|obj| take_rest(obj.clone(), &["entries", "settings"]))
+            .map(|obj| take_rest(obj, &["entries", "settings"]))
             .unwrap_or_default();
         Self {
             entries,

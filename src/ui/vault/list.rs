@@ -43,16 +43,18 @@ pub struct ListView<'a> {
     pub scroll_to_selected: bool,
 }
 
-/// What the list row shows for the title: an old-vault entry
-/// whose title has no visible characters (only whitespace or
-/// invisible paste marks) renders as "Untitled Entry" — the same
-/// fallback the model uses for an empty title — instead of a
-/// blank row nobody can read or find by name.
-fn display_title(e: &VaultEntry) -> &str {
-    if has_no_visible_characters(&e.title) {
+/// What a surface shows for a title: an old-vault entry whose
+/// title has no visible characters (only whitespace or invisible
+/// paste marks) renders as "Untitled Entry" — the same fallback
+/// the model uses for an empty title — instead of a blank heading
+/// nobody can read or find by name. Shared by the list row, the
+/// detail header and the health audit, which each used to paint
+/// the raw title (blank outside the list).
+pub(crate) fn display_title(title: &str) -> &str {
+    if has_no_visible_characters(title) {
         "Untitled Entry"
     } else {
-        &e.title
+        title
     }
 }
 
@@ -182,7 +184,7 @@ fn subtitle(e: &VaultEntry) -> String {
 /// "GitHub" and never learned the entry's 2FA never produces a
 /// code or its card is expired.
 fn row_accessible_name(e: &VaultEntry) -> String {
-    format!("{}, {}", display_title(e), subtitle(e))
+    format!("{}, {}", display_title(&e.title), subtitle(e))
 }
 
 pub fn section_title(s: Section) -> &'static str {
@@ -642,9 +644,19 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                 .allocate_exact_size(Vec2::new(ui.available_width(), row_h + gap), Sense::hover());
             let r = Rect::from_min_size(rect.min, Vec2::new(rect.width(), row_h));
             // One interact over the full row-plus-gap rect (the old
-            // allocate+interact union was two Tab stops per row).
+            // allocate+interact union was two Tab stops per row),
+            // and one Tab stop for the whole list: the selected
+            // row (or the first, when nothing visible is selected)
+            // is focusable, arrows move from there. Every row used
+            // to be a Tab stop, so keyboard users tabbed through
+            // the entire vault to get past the list.
+            let tab_stop = i == sel_index.unwrap_or(0);
             let resp = ui
-                .interact(rect, Id::unique(("row", &e.id)), Sense::click())
+                .interact(
+                    rect,
+                    Id::unique(("row", &e.id)),
+                    crate::ui::widgets::group_sense(tab_stop),
+                )
                 .on_hover_cursor(CursorIcon::PointingHand);
             let selected = view.selected == Some(e.id.as_str());
             if selected {
@@ -716,7 +728,7 @@ pub fn show(ui: &mut Ui, th: &Theme, view: &ListView, search: &mut String) -> Op
                     Pos2::new(text_left, text_top),
                     Pos2::new(text_right, text_top + title_h),
                 ),
-                display_title(e),
+                display_title(&e.title),
                 sans(14.0, Weight::SemiBold),
                 if selected { th.accent } else { th.text },
             );
@@ -785,11 +797,11 @@ mod tests {
     fn display_title_falls_back_for_invisible_only_titles() {
         let mut e = VaultEntry::new(Category::Login, 0);
         e.title = "\u{200c}".to_string();
-        assert_eq!(display_title(&e), "Untitled Entry");
+        assert_eq!(display_title(&e.title), "Untitled Entry");
         e.title = String::new();
-        assert_eq!(display_title(&e), "Untitled Entry");
+        assert_eq!(display_title(&e.title), "Untitled Entry");
         e.title = "Bank\u{200c}".to_string();
-        assert_eq!(display_title(&e), "Bank\u{200c}");
+        assert_eq!(display_title(&e.title), "Bank\u{200c}");
     }
 
     #[test]

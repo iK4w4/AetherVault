@@ -31,8 +31,16 @@ more. The trust root is the GitHub account and this
 repository; a compromised account could publish a release
 whose published checksum matches a bad download, and the
 check would pass. There is no separate signing key. The
-previous version is kept beside the app and restored
-automatically if the new version never unlocks the vault.
+previous version is kept beside the app until the new
+version unlocks your vault, and is restored automatically
+after repeated failed starts of the new version. Opening
+the new version and closing it without unlocking does not
+roll it back.
+
+Release 2.3.2:
+
+- Size: 12,294,656 bytes
+- SHA-256: `0c2abf4f2b569a77b26f20e1b113492fa4c51cb1495f4f397ac3e694811178c1`
 
 Release 2.3.1:
 
@@ -117,20 +125,37 @@ Get-FileHash .\AetherVault.exe -Algorithm SHA256
 
 ## Scope notes
 
-AetherVault collects no telemetry. Its only network request is
-the update check, which is on by default (Settings, Security):
-at startup, a GET of the latest-release data from GitHub, plus
-the release download after you click Install update, checked
-against the SHA-256 GitHub publishes with the release before
-anything is replaced (see the trust note above). The requests
-carry a `User-Agent: AetherVault/<version>` header, so GitHub
-sees the app name, its version, and your IP address, as with
-any download. Turn the startup check off and it makes no
-network connections at all. Your vault file
-(`vault.dat`) never leaves your device, and an update never
-reads or changes it. Anyone with your master password (or your recovery
-key) and a copy of `vault.dat` can open your vault — protect both.
-Changing your password or recovery key protects the current files;
-an older vault copy kept elsewhere can still be opened with the
-credential that was current when that copy was made, so delete old
-copies you no longer need.
+AetherVault collects no telemetry. Its only automatic network
+request is the update check, which is on by default
+(Settings, Security): at startup, and once a day while the
+app stays open (retrying after an hour if a check fails), a
+GET of the latest-release data from GitHub, plus the release
+download after you click Install update, checked against the
+SHA-256 GitHub publishes with the release before anything is
+replaced (see the trust note above). The requests carry a
+`User-Agent: AetherVault/<version>` header, so GitHub sees
+the app name, its version, and your IP address, as with any
+download. Turn automatic checks off and the app makes no
+network connections on its own; a manual update check, an
+install, or a link you click still goes online when you ask
+for it. Your vault file (`vault.dat`) never leaves your
+device, and an update never reads or changes it.
+
+Anyone with your master password (or your recovery key) and a
+copy of `vault.dat` can open your vault — protect both.
+Changing your master password or recovery key does not
+change the master key that encrypts your entries: the same
+key is only re-locked under the new credential, and the
+entries are not re-encrypted under a new key. The old
+credential stops opening the current files, including the
+backup copy beside the app. But anyone holding an older copy
+of `vault.dat` plus the credential that was current when
+that copy was made can still get the master key from it, and
+that key decrypts your current and future vault files too.
+Deleting old copies you control is still worth doing, but if
+an old copy and its credential may already be in someone
+else's hands, a credential change does not cut off their
+access — only a fresh vault, with a new master key, does.
+Backup files (`.aevbackup`) are separate: each is locked with
+the backup password chosen when it was saved, and changing
+your master password does not change old backups.

@@ -228,7 +228,18 @@ pub fn para(ui: &mut Ui, text: &str, size: f32, color: Color32) -> egui::Respons
         },
     );
     let galley = ui.painter().layout_job(job);
-    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    // Named like inline_text: dialog descriptions and notice
+    // bodies are painted text, so without this a screen reader
+    // hears the dialog title and buttons but never the prose
+    // between them. Focusable only when a screen reader is on,
+    // so the normal tab order is unchanged.
+    let sense = if ui.memory(|mem| mem.options.screen_reader) {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), sense);
+    name_widget(&resp, Role::Label, ui.is_enabled(), text);
     ui.painter().galley(rect.min, galley, color);
     resp
 }

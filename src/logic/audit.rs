@@ -198,6 +198,26 @@ fn strip_invisible_marks(s: &str) -> String {
     s.chars().filter(|c| !is_invisible_format(*c)).collect()
 }
 
+/// Duplicate-grouping key form: invisible marks stripped,
+/// trimmed, lowercased — one allocation in the common case
+/// (nothing to strip, already trimmed and lowercase) instead
+/// of a strip pass plus a lowercase pass.
+fn comparison_key(s: &str) -> String {
+    let stripped;
+    let base = if s.chars().any(is_invisible_format) {
+        stripped = strip_invisible_marks(s);
+        &stripped
+    } else {
+        s
+    };
+    let trimmed = base.trim();
+    if trimmed.chars().any(char::is_uppercase) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn normalize_domain(raw_url: &str) -> Option<String> {
     let raw: String = raw_url
         .chars()
@@ -327,6 +347,22 @@ pub fn normalize_domain(raw_url: &str) -> Option<String> {
 
 /// True when `domain` or any parent domain supports TOTP.
 pub fn domain_supports_totp(domain: &str) -> bool {
+    // Fast path, no allocation: a domain from normalize_domain
+    // is already lowercase with no trailing dot, so the suffix
+    // walk can binary-search slices of the input. Anything else
+    // (uppercase, trailing dots) takes the allocating fold.
+    if !domain.ends_with('.') && !domain.chars().any(char::is_uppercase) {
+        let mut d = domain;
+        loop {
+            if TWOFA_DOMAINS.binary_search(&d).is_ok() {
+                return true;
+            }
+            match d.find('.') {
+                Some(dot) => d = &d[dot + 1..],
+                None => return false,
+            }
+        }
+    }
     let mut d = domain.to_lowercase().trim_end_matches('.').to_string();
     loop {
         if TWOFA_DOMAINS.binary_search(&d.as_str()).is_ok() {
@@ -415,6 +451,13 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
         .iter()
         .filter(|e| e.audit_muted != Some(true))
         .count();
+    // Per-entry facts the loops below each used to recompute:
+    // normalize_domain ran twice per login (site checks, then
+    // duplicate grouping) and TOTP validity up to three times
+    // (invalid-key check, duplicate member, protected count).
+    // Computed once, aligned with `active`.
+    let domains: Vec<Option<String>> = active.iter().map(|e| normalize_domain(&e.url)).collect();
+    let valid_totp: Vec<bool> = active.iter().map(|e| has_valid_totp(e)).collect();
     let mut c = Collector {
         issues: Vec::new(),
         muted: Vec::new(),
@@ -438,23 +481,22 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
             continue;
         }
         for (i, e) in group.iter().enumerate() {
-            let others: Vec<&str> = group
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, g)| g.title.as_str())
-                .collect();
-            let mut desc = format!(
-                "Same password as {}",
-                others
-                    .iter()
-                    .take(2)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            if others.len() > 2 {
-                desc.push_str(&format!(" +{} more", others.len() - 2));
+            // Only the first two others and the count are shown;
+            // collecting every other title per member made a
+            // large reuse group quadratic.
+            let mut shown: Vec<&str> = Vec::with_capacity(2);
+            for (j, g) in group.iter().enumerate() {
+                if j != i {
+                    shown.push(g.title.as_str());
+                    if shown.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            let others_len = group.len() - 1;
+            let mut desc = format!("Same password as {}", shown.join(", "));
+            if others_len > 2 {
+                desc.push_str(&format!(" +{} more", others_len - 2));
             }
             desc.push_str(". If one site leaks it, the others are at risk, so give each account its own password.");
             c.push(
@@ -483,8 +525,13 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
         }
     }
 
-    for e in &active {
-        if e.url.trim().to_lowercase().starts_with("http://") {
+    for (i, e) in active.iter().enumerate() {
+        // Case-insensitive prefix without lowercasing the URL.
+        let url = e.url.trim();
+        if url
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
             c.push(
                 e,
                 IssueKind::InsecureUrl,
@@ -493,7 +540,7 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
                 "This address starts with http:// instead of https://, so the connection isn't private. If the site offers https://, update the address here.".to_string(),
             );
         }
-        if e.has_totp() && !super::totp_input::is_valid(e.totp()) {
+        if e.has_totp() && !valid_totp[i] {
             // A saved key that cannot decode is not "no 2FA" — the
             // user thinks the entry is protected, and the old
             // NoTwoFactor finding told them they had saved no key
@@ -506,8 +553,8 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
                 "Invalid 2FA Setup Key",
                 "The saved 2FA setup key doesn't decode, so this entry can't produce sign-in codes. Replace it with a fresh setup key from the site.".to_string(),
             );
-        } else if let Some(domain) = normalize_domain(&e.url) {
-            if !has_valid_totp(e) && domain_supports_totp(&domain) {
+        } else if let Some(domain) = &domains[i] {
+            if !valid_totp[i] && domain_supports_totp(domain) {
                 c.push(
                     e,
                     IssueKind::NoTwoFactor,
@@ -587,8 +634,8 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
     // Duplicates, in first-seen order.
     let mut group_order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, DuplicateGroup> = HashMap::new();
-    for e in &active {
-        let domain = normalize_domain(&e.url);
+    for (i, e) in active.iter().enumerate() {
+        let domain = &domains[i];
         // Same strip as the no-URL key below: a title of only
         // invisible paste marks reads as blank, so the entry has
         // no identity to group under (editor/import now refuse
@@ -596,19 +643,20 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
         if domain.is_none() && strip_invisible_marks(&e.title).trim().is_empty() {
             continue;
         }
-        let username_key = strip_invisible_marks(&e.username).trim().to_lowercase();
-        let title_key = strip_invisible_marks(&e.title).trim().to_lowercase();
-        let key = match &domain {
+        let username_key = comparison_key(&e.username);
+        // The title key is only needed for URL-less entries;
+        // computing it for every login was a wasted strip +
+        // lowercase per entry.
+        let key = match domain {
             Some(d) => format!("domain:{d}|{username_key}"),
-            None => format!("account:{title_key}|{username_key}"),
+            None => format!("account:{}|{username_key}", comparison_key(&e.title)),
         };
-        let label = domain.unwrap_or_else(|| format!("{} (no website address)", e.title));
         let member = DuplicateMember {
             id: e.id.clone(),
             title: e.title.clone(),
             username: e.username.clone(),
             updated_at: e.updated_at,
-            has_totp: has_valid_totp(e),
+            has_totp: valid_totp[i],
             password_length: e
                 .password
                 .as_ref()
@@ -621,17 +669,22 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
                 .filter(|p| !super::validate::has_no_visible_characters(p))
                 .map(|p| p.chars().count()),
         };
-        groups
-            .entry(key.clone())
-            .or_insert_with(|| {
-                group_order.push(key.clone());
-                DuplicateGroup {
-                    label,
-                    members: Vec::new(),
-                }
-            })
-            .members
-            .push(member);
+        // The label is built only when a group is first seen,
+        // not cloned/formatted for every member.
+        use std::collections::hash_map::Entry;
+        match groups.entry(key) {
+            Entry::Occupied(mut slot) => slot.get_mut().members.push(member),
+            Entry::Vacant(slot) => {
+                group_order.push(slot.key().clone());
+                slot.insert(DuplicateGroup {
+                    label: match domain {
+                        Some(d) => d.clone(),
+                        None => format!("{} (no website address)", e.title),
+                    },
+                    members: vec![member],
+                });
+            }
+        }
     }
     let mut duplicates: Vec<DuplicateGroup> = group_order
         .iter()
@@ -640,13 +693,19 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
         .collect();
     duplicates.sort_by_key(|g| std::cmp::Reverse(g.members.len()));
 
-    let by_risk = |a: &Issue, b: &Issue| {
-        a.severity
-            .cmp(&b.severity)
-            .then_with(|| compare_titles(&a.entry_title, &b.entry_title))
+    // Same order as severity, then compare_titles — but the
+    // folded title is computed once per issue, not once per
+    // comparison (compare_titles normalizes both sides, so the
+    // comparator form re-folded every title O(log n) times).
+    let risk_key = |i: &Issue| {
+        (
+            i.severity,
+            title_fold(&i.entry_title),
+            i.entry_title.clone(),
+        )
     };
-    c.issues.sort_by(by_risk);
-    c.muted.sort_by(by_risk);
+    c.issues.sort_by_cached_key(risk_key);
+    c.muted.sort_by_cached_key(risk_key);
 
     let count = |k: IssueKind| c.issues.iter().filter(|i| i.kind == k).count();
     // Denominator: each counted entry's maximum possible charge.
@@ -678,7 +737,8 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
         // protected/total pair can never read e.g. 3/2.
         totp_protected: active
             .iter()
-            .filter(|e| e.audit_muted != Some(true) && has_valid_totp(e))
+            .zip(&valid_totp)
+            .filter(|(e, valid)| e.audit_muted != Some(true) && **valid)
             .count(),
         issues: c.issues,
         muted_issues: c.muted,
@@ -688,21 +748,26 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
 
 /// Locale-style title comparison (case-insensitive first, then
 /// exact), close to `localeCompare` for the strings titles hold.
-pub fn compare_titles(a: &str, b: &str) -> std::cmp::Ordering {
+/// The sort key `compare_titles` folds a title to, exposed so
+/// list sorts can compute it once per entry
+/// (`sort_by_cached_key`) instead of re-normalizing both
+/// titles on every comparison.
+pub fn title_fold(s: &str) -> String {
     // A title with no visible characters folds to "" via
     // search::normalize, so it sorted before every real title
     // — while the list row displays it as "Untitled Entry"
     // (ui/vault/list.rs). Sort it where it shows.
-    let fold = |s: &str| {
-        if super::validate::has_no_visible_characters(s) {
-            // Same fallback the list row displays, normalized
-            // like every other title so case folds match.
-            super::search::normalize("Untitled Entry")
-        } else {
-            super::search::normalize(s)
-        }
-    };
-    fold(a).cmp(&fold(b)).then_with(|| a.cmp(b))
+    if super::validate::has_no_visible_characters(s) {
+        // Same fallback the list row displays, normalized
+        // like every other title so case folds match.
+        super::search::normalize("Untitled Entry")
+    } else {
+        super::search::normalize(s)
+    }
+}
+
+pub fn compare_titles(a: &str, b: &str) -> std::cmp::Ordering {
+    title_fold(a).cmp(&title_fold(b)).then_with(|| a.cmp(b))
 }
 
 #[cfg(test)]

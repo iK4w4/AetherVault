@@ -127,6 +127,7 @@ struct Preview {
 #[derive(Clone, Copy, PartialEq)]
 enum Verify {
     Rotate,
+    Backup,
     Csv,
     Erase,
 }
@@ -732,15 +733,20 @@ fn appearance(ui: &mut Ui, th: &Theme, prefs: &mut Prefs) -> Option<SettingsActi
                         mono(11.0, Weight::Regular),
                         th.subtle,
                     );
+                    // Hit rect at least TARGET_MIN in both
+                    // dimensions (the label + 6 measured ~19 tall,
+                    // under the app's own 24pt minimum); the label
+                    // stays centred, so nothing moves visually.
                     let r = Rect::from_center_size(
                         Pos2::new(ui.min_rect().left() + x, ui.min_rect().top() + 12.0),
-                        g.size() + Vec2::splat(6.0),
+                        (g.size() + Vec2::splat(6.0))
+                            .max(Vec2::splat(crate::ui::layout::TARGET_MIN)),
                     );
                     let resp = ui
                         .interact(r, Id::unique(("zoom-tick", t)), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     ui.painter().galley(
-                        r.min + Vec2::splat(3.0),
+                        r.center() - g.size() / 2.0,
                         g,
                         if resp.hovered() { th.accent } else { th.subtle },
                     );
@@ -916,7 +922,10 @@ fn backup(
                 .show(ui, th)
                 .clicked()
             {
-                st.export = Some(PwForm::default());
+                // Same re-auth gate as CSV export: prove the
+                // master password (or recovery key) before the
+                // backup-password form opens.
+                st.verify = Some((Verify::Backup, CredentialState::default()));
             }
         },
     );
@@ -1204,6 +1213,7 @@ fn poll(st: &mut SettingsState, entries: &[VaultEntry], svc: &Service) -> Option
                             return Some(SettingsAction::RecoveryRotated(k));
                         }
                     }
+                    Verify::Backup => st.export = Some(PwForm::default()),
                     Verify::Csv => return Some(SettingsAction::ExportCsv),
                     Verify::Erase => return Some(SettingsAction::Erased),
                 }
@@ -1493,11 +1503,12 @@ fn dialogs_layer(
             st.pw_form = None;
         }
     }
-    // Credential checks: rotate key, CSV export, erase.
+    // Credential checks: rotate key, backup export, CSV export, erase.
     if let Some((which, cred)) = st.verify.as_mut() {
         let which = *which;
         let spec = match which {
             Verify::Rotate => CredentialSpec { id: "verify-rotate", title: "Enter Your Master Password", description: "Enter your master password before making a new recovery key. Your old key will stop working.", action_label: "Generate Key", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
+            Verify::Backup => CredentialSpec { id: "verify-backup", title: "Enter Your Master Password", description: "Enter your master password before saving an encrypted backup of every entry.", action_label: "Continue", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
             Verify::Csv => CredentialSpec { id: "verify-csv", title: "Enter Your Master Password", description: "Enter your master password to export every entry as a plain CSV file that anyone can read.", action_label: "Export CSV", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
             Verify::Erase => CredentialSpec { id: "verify-erase", title: "Erase Local Vault?", description: "This permanently deletes your vault and everything in it from this computer. Save a backup first if you want to keep your data. Enter your master password or recovery key to prove this vault is yours.", action_label: "Erase Everything", allow_recovery: true, prefer_recovery: via_recovery, destructive: true },
         };
@@ -2056,6 +2067,34 @@ mod tests {
         assert!(src.contains("Check now"));
         assert!(src.contains("View changes"));
         assert!(src.contains("Reset to 125%"));
+    }
+
+    #[test]
+    fn backup_export_requires_the_same_reauth_as_csv() {
+        // The Export button must route through the credential
+        // check (master password, recovery in a recovery
+        // session — same spec fields as CSV); the
+        // backup-password form opens only from a passed check,
+        // in exactly one place.
+        let src = include_str!("settings.rs");
+        assert!(src.contains(concat!(
+            "st.verify = Some((Verify::",
+            "Backup, CredentialState::default()));"
+        )));
+        assert!(src.contains(concat!(
+            "Verify::Backup => st.export = Some(PwForm::",
+            "default()),"
+        )));
+        assert_eq!(
+            src.matches(concat!("st.export = Some(PwForm::", "default())"))
+                .count(),
+            1
+        );
+        assert!(src.contains(concat!("id: \"verify-", "backup\"")));
+        assert!(src.contains(concat!(
+            "description: \"Enter your master password before saving an encrypted ",
+            "backup of every entry.\""
+        )));
     }
 
     #[test]

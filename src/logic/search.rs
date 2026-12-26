@@ -10,6 +10,19 @@ use unicode_normalization::UnicodeNormalization;
 use crate::model::VaultEntry;
 
 pub fn normalize(input: &str) -> String {
+    // ASCII fast path (most titles/usernames/hosts): NFKD is the
+    // identity on ASCII, none of the fold arms below match an
+    // ASCII char, and ASCII lowercase is the whole case fold —
+    // only control characters are stripped, exactly as below.
+    if input.is_ascii() {
+        let mut out = String::with_capacity(input.len());
+        for b in input.bytes() {
+            if !b.is_ascii_control() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        return out;
+    }
     let mut out = String::with_capacity(input.len());
     for c in input.nfkd() {
         // Combining marks, Arabic vowel marks, tatweel and the
@@ -112,34 +125,53 @@ impl Indexed {
 
 pub fn index_entry(e: &VaultEntry) -> Indexed {
     let mut fields = Vec::new();
-    let mut add = |text: &str, weight: u32| {
-        if !text.is_empty() {
-            fields.push(Field {
-                text: normalize(text),
-                weight,
-            });
-        }
-    };
+    // Macros, not a closure, so a pre-normalized field (the host,
+    // the phone digits) can push directly without a second
+    // normalize pass or a borrow fight with the closure.
+    macro_rules! add {
+        ($text:expr, $weight:expr) => {
+            if !$text.is_empty() {
+                fields.push(Field {
+                    text: normalize($text),
+                    weight: $weight,
+                });
+            }
+        };
+    }
+    macro_rules! add_normalized {
+        ($text:expr, $weight:expr) => {
+            if !$text.is_empty() {
+                fields.push(Field {
+                    text: $text,
+                    weight: $weight,
+                });
+            }
+        };
+    }
+    // The host, extracted once: the 2FA-available check below and
+    // the host field further down both need it, and
+    // normalize_domain allocates on every call.
+    let host = super::audit::normalize_domain(&e.url);
     // A title with no visible characters is displayed as
     // "Untitled Entry" in the list — index it under
     // that name so searching "untitled" finds it, the same
     // fold compare_titles uses.
     if super::validate::has_no_visible_characters(&e.title) {
-        add("Untitled Entry", 5);
+        add!("Untitled Entry", 5);
     } else {
-        add(&e.title, 5);
+        add!(&e.title, 5);
     }
     // The kind itself ("card", "note", …): the list groups by
     // it, but search could not find an entry by it unless the
     // word happened to appear in a field. Weight 1, lowest —
     // a title match still outranks a category match.
-    add(e.category.as_str(), 1);
+    add!(e.category.as_str(), 1);
     // 2FA presence: the detail view shows a live code for entries
     // with a TOTP secret, but nothing in the index said so, so
     // "2fa"/"totp" found nothing. Weight 1, lowest — the secret
     // itself is never indexed, only its presence.
     if e.has_totp() {
-        add("2fa totp", 1);
+        add!("2fa totp", 1);
     }
     // Invalid TOTP: the audit flags a stored secret that does not
     // validate (a typo'd base32 secret never generates a code, and
@@ -150,7 +182,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // "2fa"/"totp" still match it. Same validity check as the
     // audit's has_valid_totp.
     if e.has_totp() && !super::totp_input::is_valid(e.totp()) {
-        add("invalid totp", 1);
+        add!("invalid totp", 1);
     }
     // 2FA on offer: the audit flags a login whose site offers 2FA
     // but no setup key is saved (NoTwoFactor), and the detail view
@@ -162,10 +194,11 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // not, already indexes under "2fa totp"/"invalid totp".
     if !e.has_totp()
         && e.category.as_str() == "login"
-        && super::audit::normalize_domain(&e.url)
-            .is_some_and(|d| super::audit::domain_supports_totp(&d))
+        && host
+            .as_deref()
+            .is_some_and(super::audit::domain_supports_totp)
     {
-        add("2fa available", 1);
+        add!("2fa available", 1);
     }
     // Favorite: the detail view stars it and the list can filter
     // to favorites, but the index never said so, so "favorite"
@@ -173,9 +206,9 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // pattern as kind and 2FA. Both spellings,
     // since the UI says "Favorite" and the code says "favourite".
     if e.favorite {
-        add("favorite favourite", 1);
+        add!("favorite favourite", 1);
     }
-    add(&e.username, 3);
+    add!(&e.username, 3);
     // Host only: userinfo, path, query and fragment can all
     // carry secrets (reset links put tokens in the path), and
     // this index never holds what the UI keeps masked. The
@@ -183,16 +216,19 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // backslash counts as a path delimiter there too, and an
     // opaque scheme (mailto:, data:, otpauth:, …) has no host,
     // so it indexes nothing instead of its secret body.
-    if let Some(host) = super::audit::normalize_domain(&e.url) {
-        add(&host, 3);
+    if let Some(host) = &host {
+        add!(host, 3);
     }
-    add(&e.email, 3);
+    add!(&e.email, 3);
     for t in &e.tags {
-        add(t, 3);
+        add!(t, 3);
     }
-    add(&e.cardholder_name, 2);
-    add(&e.full_name, 2);
-    add(&e.phone, 2);
+    add!(&e.cardholder_name, 2);
+    add!(&e.full_name, 2);
+    // Normalized once: the digits-only check below compares
+    // against this same form instead of normalizing again.
+    let phone_normalized = normalize(&e.phone);
+    add_normalized!(phone_normalized.clone(), 2);
     // Digits-only form, so typing the number without spaces,
     // dashes or a leading "+" ("15551234567", "5551234567")
     // finds the identity too: the query tokenizes to one token
@@ -201,16 +237,17 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // detail view, so indexing its digits adds no exposure.
     // Skipped when it duplicates the stored form.
     let phone_digits: String = e.phone.chars().filter(char::is_ascii_digit).collect();
-    if phone_digits.len() > 2 && normalize(&e.phone) != phone_digits {
-        add(&phone_digits, 2);
+    if phone_digits.len() > 2 && phone_normalized != phone_digits {
+        // ASCII digits: normalize is the identity on them.
+        add_normalized!(phone_digits, 2);
     }
-    add(&e.address, 1);
-    add(&e.notes, 1);
+    add!(&e.address, 1);
+    add!(&e.notes, 1);
     let digits: String = e.card_number.chars().filter(char::is_ascii_digit).collect();
     // Last 4 only, and only when there is more than that to
     // hide: a 4–5 digit "card number" would be indexed whole.
     if digits.len() >= 6 {
-        add(&digits[digits.len() - 4..], 2);
+        add_normalized!(digits[digits.len() - 4..].to_string(), 2);
     }
     // Expiry is shown in plain text in the detail view, like the
     // cardholder name above — but it was the one card field the
@@ -218,13 +255,13 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // expires ("12/28"). Same weight as the cardholder name; the
     // value is MM/YY, no secret in it.
     if let Some(exp) = &e.card_expiry {
-        add(exp, 2);
+        add!(exp, 2);
         // Digits-only form, so typing the expiry without the
         // slash ("1228", "122029") finds the card too: the query
         // tokenizes to one token and no field contained it.
         let exp_digits: String = exp.chars().filter(char::is_ascii_digit).collect();
         if exp_digits.len() > 2 {
-            add(&exp_digits, 2);
+            add_normalized!(exp_digits, 2);
         }
         // Expired state: the detail view and the list
         // row both flag it, but the index never said
@@ -234,7 +271,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
         // already indexed above, so this adds no exposure.
         let (year, month) = super::card::current_year_month();
         if super::card::expiry_is_expired(exp, year, month) {
-            add("expired", 1);
+            add!("expired", 1);
         } else if super::card::expiry_is_expiring_soon(exp, year, month) {
             // Expiring soon: the editor warns the card
             // expires soon, but the index never said so, so
@@ -242,7 +279,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
             // synthetic-field pattern as "expired" above. An
             // already-expired card is not expiring soon, so the
             // two words never both match one card.
-            add("expiring soon", 1);
+            add!("expiring soon", 1);
         } else if !super::card::expiry_has_valid_format(exp) {
             // Invalid format: the audit flags a card
             // whose expiry cannot be read ("13/29", "28.12"),
@@ -252,7 +289,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
             // Unparseable input reads as not expired and not
             // expiring soon, so the three words never both match
             // one card.
-            add("invalid expiry", 1);
+            add!("invalid expiry", 1);
         }
     }
     // Invalid number: the audit flags a card whose
@@ -263,7 +300,7 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // number and a bad expiry. Same 13-digit floor as the audit:
     // shorter numbers are partial/legacy, not a failed checksum.
     if super::card::number_is_invalid(&e.card_number) {
-        add("invalid number", 1);
+        add!("invalid number", 1);
     }
     // Brand is shown in plain text in the detail view and the
     // editor ("Visa" for a 4111… card), like the expiry above —
@@ -272,19 +309,19 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // a brand match. The "Card" fallback for an unknown brand
     // is the same word the category index already adds.
     if let Some(brand) = super::card::detect_brand(&e.card_number) {
-        add(brand, 1);
+        add!(brand, 1);
     }
     for f in &e.custom_fields {
-        add(&f.label, 2);
+        add!(&f.label, 2);
         if !f.hidden {
             if f.label.starts_with("Additional URL") {
                 // Same rule as the entry URL: host only, never
                 // the path/query a reset link carries.
                 if let Some(host) = super::audit::normalize_domain(&f.value) {
-                    add(&host, 1);
+                    add!(&host, 1);
                 }
             } else {
-                add(&f.value, 1);
+                add!(&f.value, 1);
             }
         }
     }

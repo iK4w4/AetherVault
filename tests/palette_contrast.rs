@@ -24,9 +24,14 @@ fn all_seventeen_palettes_clear_4_5_in_both_modes() {
                 ("text", v.text),
                 ("muted", v.text_muted),
                 ("subtle", v.text_subtle),
-                ("accent", v.accent),
-                ("danger", v.danger),
-                ("warning", v.warning),
+                // Accent/danger double as the full-strength
+                // focus/error rings; warning doubles as the
+                // favourite star. All three were once painted
+                // washed-out (55%/48% blends, fixed amber-500)
+                // at ~2:1 / 1.76:1 — this keeps them honest.
+                ("accent (focus ring)", v.accent),
+                ("danger (error ring)", v.danger),
+                ("warning (favourite star)", v.warning),
                 ("success", v.success),
             ] {
                 pairs.push((label, fg, v.bg));

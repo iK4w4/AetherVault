@@ -187,7 +187,7 @@ fn row(ui: &mut Ui, th: &Theme, st: &mut DetailState, r: Row) -> Option<DetailAc
     let lg = crate::ui::widgets::galley(ui, &r.label, sans(12.0, Weight::Medium), th.muted);
     let h = (lg.size().y + space::XXS + g.size().y + 2.0 * space::S)
         .max(layout::LIST_ROW_H + space::XS);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let (rect, card_resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     neu::surface(
         ui.painter(),
         th,
@@ -198,13 +198,21 @@ fn row(ui: &mut Ui, th: &Theme, st: &mut DetailState, r: Row) -> Option<DetailAc
     );
     let top = rect.center().y - (lg.size().y + space::XXS + g.size().y) / 2.0;
     let lgh = lg.size().y;
-    // A long custom-field label clips before the buttons.
-    ui.painter()
-        .with_clip_rect(Rect::from_min_max(
-            Pos2::new(rect.left() + layout::CARD_PAD, rect.top()),
-            Pos2::new(rect.left() + layout::CARD_PAD + text_w, rect.bottom()),
-        ))
-        .galley(Pos2::new(rect.left() + layout::CARD_PAD, top), lg, th.muted);
+    // A long custom-field label elides before the buttons (it
+    // used to hard-clip mid-glyph); the tooltip carries the rest.
+    let label_elided = crate::ui::widgets::text_in(
+        ui,
+        Rect::from_min_size(
+            Pos2::new(rect.left() + layout::CARD_PAD, top),
+            Vec2::new(text_w, lgh),
+        ),
+        &r.label,
+        sans(12.0, Weight::Medium),
+        th.muted,
+    );
+    if label_elided {
+        crate::ui::widgets::tooltip::show(ui, th, &card_resp, &r.label, false);
+    }
     ui.painter().galley(
         Pos2::new(rect.left() + layout::CARD_PAD, top + lgh + space::XXS),
         g,
@@ -447,7 +455,7 @@ pub fn show(
                     ui.add_space(space::XXS);
                     crate::ui::widgets::truncated(
                         ui,
-                        &e.title,
+                        super::list::display_title(&e.title),
                         sans(22.0, Weight::SemiBold),
                         th.text,
                     );

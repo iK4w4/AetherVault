@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Id, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
+use zeroize::Zeroizing;
 
 use crate::ui::fonts::{mono, sans, Weight};
 use crate::ui::icons::{self, Icon};
@@ -46,7 +47,10 @@ pub struct GeneratorState {
     value: String,
     bits: f64,
     error: String,
-    history: Vec<String>,
+    /// Generated passwords: Zeroizing so every clone (the
+    /// per-frame render copy included) wipes on drop
+    /// instead of leaving the password in freed heap.
+    history: Vec<Zeroizing<String>>,
     /// A drag's final value is recorded once it settles.
     record_at: Option<Instant>,
     copied: Option<(usize, Instant)>,
@@ -61,20 +65,16 @@ const SEPARATORS: [(&str, &str); 4] = [
 ];
 
 pub enum GeneratorAction {
-    Copy(String, &'static str),
-    SaveAsLogin(String),
+    Copy(Zeroizing<String>, &'static str),
+    SaveAsLogin(Zeroizing<String>),
 }
 
-/// Truncate `history` to `keep`, zeroing every dropped value
-/// first — a plain `truncate` would drop generated passwords
-/// with their bytes intact in freed memory.
-fn wipe_dropped(history: &mut Vec<String>, keep: usize) {
-    if history.len() > keep {
-        for dropped in &mut history[keep..] {
-            wipe(dropped);
-        }
-        history.truncate(keep);
-    }
+/// Truncate `history` to `keep`. Dropped values are
+/// Zeroizing, so truncation wipes them; a plain
+/// `Vec<String>` truncate dropped generated passwords with
+/// their bytes intact in freed memory.
+fn wipe_dropped(history: &mut Vec<Zeroizing<String>>, keep: usize) {
+    history.truncate(keep);
 }
 
 impl Default for GeneratorState {
@@ -106,7 +106,7 @@ impl GeneratorState {
     pub fn wipe(&mut self) {
         wipe(&mut self.value);
         wipe(&mut self.error);
-        self.history.iter_mut().for_each(wipe);
+        // Zeroizing entries wipe on drop.
         self.history.clear();
         self.history.shrink_to_fit();
         self.record_at = None;
@@ -153,14 +153,12 @@ impl GeneratorState {
 
     fn record(&mut self) {
         self.record_at = None;
-        let v = self.value.clone();
+        let v = Zeroizing::new(self.value.clone());
         // Values dropped by de-duplication or truncation are
-        // generated passwords: wipe them before they drop, the
-        // same as `wipe` does for the ones still held.
+        // Zeroizing: removing/truncating wipes them.
         let mut i = 0;
         while i < self.history.len() {
-            if self.history[i] == v {
-                wipe(&mut self.history[i]);
+            if *self.history[i] == *v {
                 self.history.remove(i);
             } else {
                 i += 1;
@@ -168,6 +166,14 @@ impl GeneratorState {
         }
         self.history.insert(0, v);
         wipe_dropped(&mut self.history, 6);
+    }
+
+    /// The render copy of the earlier values, cloned per
+    /// frame: Zeroizing clones, so each frame's copy wipes
+    /// on drop (the old `Vec<String>` clone left every
+    /// history password in freed heap, every frame).
+    fn history_snapshot(&self) -> Vec<Zeroizing<String>> {
+        self.history.iter().skip(1).cloned().collect()
     }
 
     /// The copy did not land: drop the "Copied" tick.
@@ -236,8 +242,7 @@ pub fn show(ui: &mut Ui, th: &Theme, st: &mut GeneratorState) -> Option<Generato
                                     th.text,
                                 );
                                 ui.add_space(space::S);
-                                let items: Vec<String> =
-                                    st.history.iter().skip(1).cloned().collect();
+                                let items = st.history_snapshot();
                                 let item_count = items.len();
                                 for (i, item) in items.iter().enumerate() {
                                     let (r, row_resp) = ui.allocate_exact_size(
@@ -451,7 +456,7 @@ fn card_body(
                         st.copied = Some((0, Instant::now()));
                         ui.ctx().request_repaint_after(Duration::from_millis(1650));
                         *action = Some(GeneratorAction::Copy(
-                            st.value.clone(),
+                            Zeroizing::new(st.value.clone()),
                             "Generated Password",
                         ));
                     }
@@ -500,7 +505,9 @@ fn card_body(
                         .show(ui, th)
                         .clicked()
                     {
-                        *action = Some(GeneratorAction::SaveAsLogin(st.value.clone()));
+                        *action = Some(GeneratorAction::SaveAsLogin(Zeroizing::new(
+                            st.value.clone(),
+                        )));
                     }
                 });
             }
@@ -687,15 +694,44 @@ mod tests {
             st.record();
         }
         assert_eq!(st.history.len(), 6);
-        assert_eq!(st.history[0], "password-8");
-        assert_eq!(st.history[5], "password-3");
+        assert_eq!(*st.history[0], "password-8");
+        assert_eq!(*st.history[5], "password-3");
         // Re-recording a held value moves it to the front
         // without duplicating it.
         st.value = "password-5".to_string();
         st.record();
         assert_eq!(st.history.len(), 6);
-        assert_eq!(st.history[0], "password-5");
-        assert_eq!(st.history.iter().filter(|h| *h == "password-5").count(), 1);
+        assert_eq!(*st.history[0], "password-5");
+        assert_eq!(
+            st.history
+                .iter()
+                .filter(|h| h.as_str() == "password-5")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn history_snapshot_clones_are_zeroizing() {
+        // Regression: the per-frame render copy was
+        // Vec<String>, dropped un-wiped every frame. The
+        // snapshot must carry the same values (minus the
+        // current one) as Zeroizing clones.
+        let mut st = GeneratorState::default();
+        for i in 0..3 {
+            st.value = format!("password-{i}");
+            st.record();
+        }
+        let snap: Vec<Zeroizing<String>> = st.history_snapshot();
+        assert_eq!(
+            snap.iter().map(|h| h.as_str()).collect::<Vec<_>>(),
+            vec!["password-1", "password-0"]
+        );
+        // Mutating a snapshot clone cannot reach the held
+        // history (it is a copy, and it wipes on drop).
+        let mut snap = snap;
+        snap[0].push_str("-tampered");
+        assert_eq!(*st.history[1], "password-1");
     }
 
     #[test]
@@ -704,17 +740,18 @@ mod tests {
         // observe the wipe through a value that stays reachable:
         // wipe_dropped with keep == len must not touch anything,
         // and the truncation path is the same loop `wipe` uses.
-        let mut history: Vec<String> = (0..8).map(|i| format!("pw-{i}")).collect();
+        let mut history: Vec<Zeroizing<String>> =
+            (0..8).map(|i| Zeroizing::new(format!("pw-{i}"))).collect();
         wipe_dropped(&mut history, 8);
         assert_eq!(history.len(), 8);
         wipe_dropped(&mut history, 6);
         assert_eq!(
-            history,
+            history.iter().map(|h| h.as_str()).collect::<Vec<_>>(),
             vec!["pw-0", "pw-1", "pw-2", "pw-3", "pw-4", "pw-5"]
         );
         let mut st = GeneratorState {
             value: "current".into(),
-            history: vec!["old".into()],
+            history: vec![Zeroizing::new("old".into())],
             ..Default::default()
         };
         st.wipe();

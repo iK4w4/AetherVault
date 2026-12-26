@@ -109,6 +109,14 @@ static TEST_FAIL_WRITE_AFTER_SET: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 static TEST_FAIL_CLEAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Test seams: reaper thread spawn failure, and a count of
+/// sweep attempts so the unbounded-retry regression can prove
+/// it kept going past the old 30-attempt give-up.
+#[cfg(test)]
+static TEST_FAIL_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_REAP_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Copies/clears currently writing the clipboard. The reaper and
 /// the lock/exit sweep must not judge (or wipe) the clipboard
 /// while a copy is in flight: with a same-value re-copy, the
@@ -242,7 +250,7 @@ fn clip_set_no_cloud(text: &str) -> std::result::Result<(), WriteError> {
 /// exactly `text`, the write partially landed (without its
 /// exclusions) — clear it. Returns true only when the text is
 /// confirmed still there because clearing failed; the caller
-/// then tracks it and arms the bounded retry reaper (the
+/// then tracks it and arms the retry reaper (the
 /// clipboard being held open is exactly the condition that
 /// causes both failures, so one clear attempt is not enough).
 /// A clipboard holding something else is left alone; an
@@ -500,68 +508,158 @@ fn untrack_if_current(expected: &[u8], gen: u64) {
     }
 }
 
-/// One sweep attempt for generation `gen`. On a clear failure
-/// or an unreadable clipboard the tracking is KEPT and the
-/// attempt retries via a fresh reaper thread (bounded), so a
-/// transiently locked clipboard does not strand the secret.
-fn reap(expected: Zeroizing<String>, gen: u64, attempt: u32) {
-    const MAX_ATTEMPTS: u32 = 30;
-    if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
-        return;
+/// Delay before retry `attempt` (0-based) of a failed sweep:
+/// exponential backoff, capped — and never terminal. The old
+/// reaper gave up after 30 attempts, stranding the secret on
+/// a clipboard another app held open for longer than that;
+/// now it retries until the secret is cleared or a newer
+/// copy supersedes it. Test builds scale the delays down so
+/// the regression can run past 30 attempts in milliseconds.
+fn retry_delay(attempt: u32) -> Duration {
+    #[cfg(test)]
+    let (base, cap) = (Duration::from_millis(5), Duration::from_millis(20));
+    #[cfg(not(test))]
+    let (base, cap) = (Duration::from_secs(1), Duration::from_secs(30));
+    base.saturating_mul(1u32.checked_shl(attempt.min(16)).unwrap_or(1))
+        .min(cap)
+}
+
+/// Short retry while a copy is in flight (not a failure, so
+/// no backoff): judging the clipboard mid-write could wipe
+/// the fresh copy.
+fn inflight_delay() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(5)
     }
-    if copy_inflight() {
-        // A copy is landing right now; judging the clipboard
-        // mid-write (same value or not) could wipe the fresh
-        // copy. Retry shortly instead.
-        if attempt < MAX_ATTEMPTS {
-            spawn_reap(expected, gen, attempt + 1, Duration::from_millis(250));
-        }
-        return;
-    }
-    match clipboard_holds_state(expected.as_bytes()) {
-        Holds::Yes => {
-            // Re-check right before clearing: a same-value
-            // re-copy during the holds check restarted the TTL.
-            if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen || copy_inflight() {
-                if attempt < MAX_ATTEMPTS {
-                    spawn_reap(expected, gen, attempt + 1, Duration::from_millis(250));
-                }
-                return;
-            }
-            if clip_clear() {
-                untrack_if_current(expected.as_bytes(), gen);
-            } else {
-                crate::log::line("clipboard clear failed; secret still tracked, retrying");
-                if attempt < MAX_ATTEMPTS {
-                    spawn_reap(expected, gen, attempt + 1, Duration::from_secs(1));
-                }
-            }
-        }
-        Holds::No => untrack_if_current(expected.as_bytes(), gen),
-        Holds::Unknown => {
-            crate::log::line("clipboard unreadable during sweep; secret still tracked, retrying");
-            if attempt < MAX_ATTEMPTS {
-                spawn_reap(expected, gen, attempt + 1, Duration::from_secs(1));
-            }
-        }
+    #[cfg(not(test))]
+    {
+        Duration::from_millis(250)
     }
 }
 
-fn spawn_reap(expected: Zeroizing<String>, gen: u64, attempt: u32, delay: Duration) {
-    let spawned = std::thread::Builder::new()
-        .name("aethervault-clipboard-reaper".to_string())
-        .spawn(move || {
-            std::thread::sleep(delay);
-            reap(expected, gen, attempt);
-        });
-    if let Err(e) = spawned {
-        crate::log::line(&format!("clipboard reaper failed to start: {e}"));
+/// Delay before a failed lock/exit/write sweep hands off to
+/// the retry reaper. Test builds scale it down like
+/// `retry_delay`: the unscaled 1 s plus a fixed-sleep
+/// assertion made the retry tests fail under full-suite
+/// load, when the reaper thread woke late.
+fn sweep_retry_delay() -> Duration {
+    #[cfg(test)]
+    {
+        Duration::from_millis(50)
     }
+    #[cfg(not(test))]
+    {
+        Duration::from_secs(1)
+    }
+}
+
+/// Sleep `delay`, waking early if generation `gen` is
+/// superseded, so a stood-down reaper drops its copy of the
+/// secret promptly instead of holding it for a full backoff.
+fn sleep_unless_superseded(gen: u64, delay: Duration) {
+    let slice = Duration::from_millis(50).min(delay);
+    let mut left = delay;
+    while !left.is_zero() {
+        if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return;
+        }
+        let step = slice.min(left);
+        std::thread::sleep(step);
+        left -= step;
+    }
+}
+
+/// Sweep generation `gen` until the clipboard no longer
+/// holds the secret or a newer copy supersedes it. Runs as
+/// one loop in the reaper thread — no respawn per attempt,
+/// so a spawn failure cannot strand a retry chain mid-way —
+/// and never gives up: a clear failure or an unreadable
+/// clipboard keeps the tracking and retries with backoff.
+fn reap(expected: Zeroizing<String>, gen: u64, first_delay: Duration) {
+    sleep_unless_superseded(gen, first_delay);
+    let mut attempt: u32 = 0;
+    loop {
+        if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return;
+        }
+        #[cfg(test)]
+        TEST_REAP_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if copy_inflight() {
+            // A copy is landing right now; judging the
+            // clipboard mid-write (same value or not) could
+            // wipe the fresh copy. Retry shortly instead.
+            sleep_unless_superseded(gen, inflight_delay());
+            continue;
+        }
+        match clipboard_holds_state(expected.as_bytes()) {
+            Holds::Yes => {
+                // Re-check right before clearing: a same-value
+                // re-copy during the holds check restarted
+                // the TTL.
+                if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen || copy_inflight() {
+                    sleep_unless_superseded(gen, inflight_delay());
+                    continue;
+                }
+                if clip_clear() {
+                    untrack_if_current(expected.as_bytes(), gen);
+                    return;
+                }
+                crate::log::line("clipboard clear failed; secret still tracked, retrying");
+            }
+            Holds::No => {
+                untrack_if_current(expected.as_bytes(), gen);
+                return;
+            }
+            Holds::Unknown => {
+                crate::log::line(
+                    "clipboard unreadable during sweep; secret still tracked, retrying",
+                );
+            }
+        }
+        sleep_unless_superseded(gen, retry_delay(attempt));
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Start the reaper for generation `gen`. Returns whether it
+/// started: callers must not report a clean TTL (or drop
+/// tracking) when it did not — the old code only logged the
+/// failure and left the secret with no auto-clear at all.
+/// A few immediate retries ride out a transient spawn
+/// failure before the caller falls back.
+fn spawn_reap(expected: &str, gen: u64, delay: Duration) -> bool {
+    // The caller keeps its copy of the secret so a failed
+    // spawn can still fall back to sweeping/tracking it; the
+    // thread gets its own Zeroizing clone.
+    for attempt in 0..3 {
+        #[cfg(test)]
+        let forced_failure = TEST_FAIL_SPAWN.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let forced_failure = false;
+        if !forced_failure {
+            let thread_copy = Zeroizing::new(expected.to_string());
+            let spawned = std::thread::Builder::new()
+                .name("aethervault-clipboard-reaper".to_string())
+                .spawn(move || reap(thread_copy, gen, delay));
+            match spawned {
+                Ok(_) => return true,
+                Err(e) => {
+                    crate::log::line(&format!("clipboard reaper failed to start: {e}"));
+                }
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    crate::log::line("clipboard reaper could not start; falling back to tracked sweep");
+    false
 }
 
 /// A write landed without its exclusions and clearing it
 /// failed: track the text (so the lock/exit sweep knows about
-/// it) and arm the bounded retry reaper, like every other
+/// it) and arm the retry reaper, like every other
 /// clear-failure path in this module. This applies to the
 /// persistent class too — that copy FAILED, so the unexcluded
 /// recovery key must come off the clipboard, not stay
@@ -573,12 +671,10 @@ fn arm_failed_write_cleanup(text: &str) {
     if let Ok(mut last) = LAST_SECRET.lock() {
         *last = Some(Zeroizing::new(text.to_string()));
     }
-    spawn_reap(
-        Zeroizing::new(text.to_string()),
-        gen,
-        0,
-        Duration::from_secs(1),
-    );
+    // Spawn failure leaves the tracking in place: the
+    // lock/exit/final sweep is the fallback, and this copy
+    // already reported its failure to the caller.
+    spawn_reap(text, gen, sweep_retry_delay());
 }
 
 /// Clearable secret: TTL reaper + lock/exit tracking (see the
@@ -634,13 +730,25 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
     // holding a value that is not its own secret and stands
     // down without clearing anything.
     let gen = LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    if !clear_after.is_zero() {
-        // A spawn failure no longer fails the copy (the write
-        // already landed): the secret stays tracked in
-        // LAST_SECRET, so the lock/exit sweep still clears it —
-        // only the TTL auto-clear is degraded, and the log
-        // says so (inside spawn_reap).
-        spawn_reap(Zeroizing::new(secret.to_string()), gen, 0, clear_after);
+    if !clear_after.is_zero() && !spawn_reap(secret, gen, clear_after) {
+        // The write landed but no reaper could start: never
+        // report a clean TTL that does not exist. Take the
+        // secret straight back off the clipboard (only while
+        // it still holds exactly it) and fail the copy; if
+        // even that clear fails, the tracking stays for the
+        // lock/exit/final sweep.
+        match clipboard_holds_state(secret.as_bytes()) {
+            Holds::Yes => {
+                if clip_clear() {
+                    untrack_if_current(secret.as_bytes(), gen);
+                }
+            }
+            Holds::No => untrack_if_current(secret.as_bytes(), gen),
+            Holds::Unknown => {}
+        }
+        return Err(VaultError::Clipboard(
+            "Couldn't copy that safely. Try again.".to_string(),
+        ));
     }
     Ok(())
 }
@@ -697,7 +805,16 @@ pub fn clear_clipboard() {
         crate::log::line("clipboard clear failed; retrying");
         if let Some(snapshot) = snapshot {
             let gen = LAST_GEN.load(std::sync::atomic::Ordering::SeqCst);
-            spawn_reap(snapshot, gen, 0, Duration::from_secs(1));
+            if !spawn_reap(&snapshot, gen, sweep_retry_delay()) {
+                // No reaper: hand the snapshot to the tracked
+                // sweep instead of dropping it. The user asked
+                // for this content to be cleared, so the
+                // lock/exit/final sweep clearing it later is
+                // their intent, persistent copy or not.
+                if let Ok(mut last) = LAST_SECRET.lock() {
+                    *last = Some(snapshot);
+                }
+            }
         }
     }
 }
@@ -798,7 +915,8 @@ fn clear_tracked_secret_inner(final_sweep: bool, expected: Option<&str>) {
                         "clipboard clear failed on lock/exit sweep; secret still tracked, retrying",
                     );
                     if !final_sweep {
-                        spawn_reap(tracked, gen, 0, Duration::from_secs(1));
+                        // Spawn failure: tracking stays, next sweep retries.
+                        spawn_reap(&tracked, gen, sweep_retry_delay());
                     }
                 }
                 return;
@@ -812,7 +930,8 @@ fn clear_tracked_secret_inner(final_sweep: bool, expected: Option<&str>) {
                     "clipboard unreadable on lock/exit sweep; secret still tracked, retrying",
                 );
                 if !final_sweep {
-                    spawn_reap(tracked, gen, 0, Duration::from_secs(1));
+                    // Spawn failure: tracking stays, next sweep retries.
+                    spawn_reap(&tracked, gen, sweep_retry_delay());
                 }
                 return;
             }
@@ -832,6 +951,13 @@ mod tests {
     fn reset() {
         TEST_FAIL_WRITE_AFTER_SET.store(false, std::sync::atomic::Ordering::SeqCst);
         TEST_FAIL_CLEAR.store(false, std::sync::atomic::Ordering::SeqCst);
+        TEST_FAIL_SPAWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        TEST_REAP_ATTEMPTS.store(0, std::sync::atomic::Ordering::SeqCst);
+        // Stand down any reaper an earlier test left armed
+        // (60 s TTLs outlive their test): without the bump
+        // its generation is still current until the next
+        // copy, and it can fire into this test.
+        LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *TEST_CLIPBOARD.lock().unwrap() = None;
         if let Ok(mut last) = LAST_SECRET.lock() {
             *last = None;
@@ -840,6 +966,22 @@ mod tests {
 
     fn clip_now() -> Option<String> {
         TEST_CLIPBOARD.lock().unwrap().clone()
+    }
+
+    /// Poll until the clipboard is empty, with a generous
+    /// deadline. Fixed sleeps flaked under full-suite load:
+    /// the reaper thread can wake far later than its delay
+    /// when hundreds of tests compete for the CPU.
+    fn wait_until_cleared() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while clip_now().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "clipboard never cleared; still holds {:?}",
+                clip_now()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -884,8 +1026,7 @@ mod tests {
         reset();
         copy_secret("clear-placeholder", Duration::from_millis(30)).unwrap();
         assert_eq!(clip_now().as_deref(), Some("clear-placeholder"));
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(clip_now(), None);
+        wait_until_cleared();
     }
 
     #[test]
@@ -962,9 +1103,8 @@ mod tests {
                 "landed-unexcluded secret must be tracked (persistent={persistent})"
             );
             TEST_FAIL_CLEAR.store(false, std::sync::atomic::Ordering::SeqCst);
-            // The retry reaper (1 s) clears and untracks.
-            std::thread::sleep(Duration::from_millis(1800));
-            assert_eq!(clip_now(), None);
+            // The retry reaper clears and untracks.
+            wait_until_cleared();
             assert!(LAST_SECRET.lock().unwrap().is_none());
         }
     }
@@ -980,9 +1120,8 @@ mod tests {
         assert_eq!(clip_now().as_deref(), Some("stuck-placeholder"));
         assert!(LAST_SECRET.lock().unwrap().is_some());
         TEST_FAIL_CLEAR.store(false, std::sync::atomic::Ordering::SeqCst);
-        // The retry reaper (1 s) clears and untracks.
-        std::thread::sleep(Duration::from_millis(1800));
-        assert_eq!(clip_now(), None);
+        // The retry reaper clears and untracks.
+        wait_until_cleared();
         assert!(LAST_SECRET.lock().unwrap().is_none());
     }
 
@@ -1022,6 +1161,79 @@ mod tests {
         clear_clipboard();
         assert_eq!(clip_now(), None);
     }
+    #[test]
+    fn retry_delay_backs_off_and_caps() {
+        // Backoff grows, then caps — it never becomes a
+        // give-up. (Test builds scale the values down.)
+        assert!(retry_delay(0) < retry_delay(1));
+        assert!(retry_delay(1) < retry_delay(2));
+        assert_eq!(retry_delay(10), retry_delay(100));
+        assert_eq!(retry_delay(u32::MAX), retry_delay(100));
+    }
+
+    #[test]
+    fn reaper_retries_past_the_old_thirty_attempt_give_up() {
+        // Regression: after 30 failed clears the reaper used
+        // to stand down for good, stranding the secret. It
+        // must keep retrying until the clear lands.
+        let _g = lock_tests();
+        reset();
+        TEST_FAIL_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+        copy_secret("stuck-placeholder", Duration::from_millis(10)).unwrap();
+        // Wait until well past the old cap (test delays are
+        // milliseconds; poll with a generous deadline).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while TEST_REAP_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst) <= 35 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reaper stopped retrying at {} attempts",
+                TEST_REAP_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(clip_now().as_deref(), Some("stuck-placeholder"));
+        assert!(LAST_SECRET.lock().unwrap().is_some());
+        // Clipboard frees up: the same reaper clears it.
+        TEST_FAIL_CLEAR.store(false, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while clip_now().is_some() {
+            assert!(std::time::Instant::now() < deadline, "reaper never cleared");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(LAST_SECRET.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn reaper_spawn_failure_never_reports_a_clean_ttl() {
+        // Regression: spawn failure was log-only and the copy
+        // reported success with a TTL that did not exist.
+        // Now the copy fails and the secret comes straight
+        // back off the clipboard, untracked.
+        let _g = lock_tests();
+        reset();
+        TEST_FAIL_SPAWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = copy_secret("no-reaper-placeholder", Duration::from_secs(60));
+        assert!(r.is_err(), "copy without a reaper must not report success");
+        assert_eq!(clip_now(), None, "secret must not sit there un-reaped");
+        assert!(LAST_SECRET.lock().unwrap().is_none());
+        // And when the immediate clear also fails, the secret
+        // stays tracked for the lock/exit sweep fallback.
+        reset();
+        TEST_FAIL_SPAWN.store(true, std::sync::atomic::Ordering::SeqCst);
+        TEST_FAIL_CLEAR.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(copy_secret("no-reaper-placeholder", Duration::from_secs(60)).is_err());
+        assert_eq!(clip_now().as_deref(), Some("no-reaper-placeholder"));
+        assert!(
+            LAST_SECRET.lock().unwrap().is_some(),
+            "sweep fallback must keep tracking"
+        );
+        TEST_FAIL_SPAWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        TEST_FAIL_CLEAR.store(false, std::sync::atomic::Ordering::SeqCst);
+        clear_tracked_secret();
+        assert_eq!(clip_now(), None);
+        assert!(LAST_SECRET.lock().unwrap().is_none());
+    }
+
     #[test]
     fn oversize_copy_is_refused_and_previous_reaper_stays_armed() {
         let _g = lock_tests();

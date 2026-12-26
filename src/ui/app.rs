@@ -582,17 +582,34 @@ impl eframe::App for AetherApp {
     }
 }
 
+/// Swap watcher launch parsed from raw arguments, or None for
+/// an ordinary launch. Raw OsString arguments throughout:
+/// `std::env::args()` panics on a non-Unicode argument, and a
+/// lossy exe path would point the watcher at the wrong file.
+/// Only the marker and pid are compared/parsed lossily; the
+/// exe path is kept exactly as passed.
+fn swap_watcher_launch(args: &[std::ffi::OsString]) -> Option<Option<(u32, std::path::PathBuf)>> {
+    let pos = args
+        .iter()
+        .position(|a| a.to_string_lossy() == crate::update::WATCH_ARG)?;
+    Some(match (args.get(pos + 1), args.get(pos + 2)) {
+        (Some(pid), Some(exe)) => pid
+            .to_string_lossy()
+            .parse::<u32>()
+            .ok()
+            .map(|pid| (pid, std::path::PathBuf::from(exe))),
+        _ => None,
+    })
+}
+
 /// Start the app. Returns when the window closes.
 pub fn run(started: Instant) {
     // Swap watcher copy: no window, no instance claim, just
     // restore-and-reopen if the parent died mid-swap.
-    let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == crate::update::WATCH_ARG) {
-        if let (Some(pid), Some(exe)) = (
-            args.get(pos + 1).and_then(|p| p.parse::<u32>().ok()),
-            args.get(pos + 2),
-        ) {
-            crate::update::run_swap_watcher(pid, std::path::Path::new(exe));
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(watch) = swap_watcher_launch(&args) {
+        if let Some((pid, exe)) = watch {
+            crate::update::run_swap_watcher(pid, &exe);
         }
         return;
     }
@@ -660,8 +677,9 @@ pub fn run(started: Instant) {
         }
     }
     // With the claim held, count this start against a pending
-    // update: a new exe that never unlocks the vault rolls back
-    // to the previous one after a few tries. A second launch
+    // update: a new exe whose launches keep dying without a
+    // clean exit rolls back to the previous one after a few
+    // failed starts. A second launch
     // beside a running copy never reaches here, so it can never
     // trigger a rollback under it.
     if let Ok(exe) = std::env::current_exe() {
@@ -725,7 +743,13 @@ pub fn run(started: Instant) {
     svc_for_exit.lock();
     crate::vault::clipboard::clear_tracked_secret_final();
     match result {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            // Clean exit after reaching the UI: a pending update
+            // opened locked and closed is not a failed start.
+            // A panic or run failure below leaves the journal
+            // "started-running" so the next launch counts it.
+            crate::update::mark_update_clean_exit();
+        }
         Ok(Err(e)) => crate::log::line(&format!("app failed to run: {e}")),
         Err(_) => crate::log::line("app stopped after an unexpected error"),
     }
@@ -755,6 +779,42 @@ mod tests {
         assert_eq!(
             zoomed_inner_size(egui::vec2(500.0, 400.0), 0.8),
             egui::vec2(WINDOW_MIN_W, WINDOW_MIN_H)
+        );
+    }
+
+    #[test]
+    fn swap_watcher_args_tolerate_non_unicode() {
+        // A non-Unicode argument (here also the exe path itself)
+        // must not panic the way std::env::args() would, and the
+        // path must survive exactly, not lossily.
+        #[cfg(unix)]
+        let non_unicode = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![b'C', b':', 0xff, b'.', b'e', b'x', b'e'])
+        };
+        #[cfg(windows)]
+        let non_unicode = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0x43, 0x3a, 0xd800, 0x2e, 0x65, 0x78, 0x65])
+        };
+        #[cfg(not(any(unix, windows)))]
+        let non_unicode = std::ffi::OsString::from("C:\\AetherVault.exe");
+        let args = vec![
+            std::ffi::OsString::from("AetherVault.exe"),
+            non_unicode.clone(),
+            std::ffi::OsString::from(crate::update::WATCH_ARG),
+            std::ffi::OsString::from("4242"),
+            non_unicode.clone(),
+        ];
+        assert_eq!(
+            swap_watcher_launch(&args),
+            Some(Some((4242, std::path::PathBuf::from(non_unicode))))
+        );
+        // Ordinary launch, and a watcher marker with no pid/path.
+        assert_eq!(swap_watcher_launch(&args[..2]), None);
+        assert_eq!(
+            swap_watcher_launch(&[std::ffi::OsString::from(crate::update::WATCH_ARG)]),
+            Some(None)
         );
     }
 }

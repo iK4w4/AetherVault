@@ -18,6 +18,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::logic::strength;
+use crate::model::VaultSettings;
 use crate::vault::{backup, clipboard, generator, totp, Session, VaultStore};
 
 /// What an unlock hands back: the payload and the one-time upgrade
@@ -25,6 +26,15 @@ use crate::vault::{backup, clipboard, generator, totp, Session, VaultStore};
 pub struct Unlocked {
     pub payload: Value,
     pub notice: Option<String>,
+}
+
+/// The auto-lock timeout a payload's settings carry, parsed
+/// with the settings layer's own rules (missing/junk = the
+/// 5-minute default, explicit 0 = never, clamped). Only the
+/// settings object is read — no other payload field is
+/// copied to arm the clock.
+fn auto_lock_minutes_of(payload: &Value) -> u32 {
+    VaultSettings::from_json(payload.get("settings")).auto_lock_minutes
 }
 
 /// Throttle state for the lock screen's countdown.
@@ -212,7 +222,22 @@ impl Service {
         self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn install(&self, session: Session, epoch_at_start: u64) -> Outcome<()> {
+    /// Install a session and arm auto-lock from the payload
+    /// that session carries, in the same step. Arming used to
+    /// wait for the vault screen (`Vault::new`), so a fresh
+    /// create/restore sat on the recovery-key card with
+    /// MINUTES still at its process-start 0 (never) — and the
+    /// card then suppressed auto-lock per frame on top. The
+    /// watchdog takes the session guard to lock, so arming
+    /// under it means it can never see a live session with a
+    /// stale timeout or activity clock. `set_minutes` also
+    /// notes activity, starting the idle clock at install.
+    fn install(
+        &self,
+        session: Session,
+        epoch_at_start: u64,
+        auto_lock_minutes: u32,
+    ) -> Outcome<()> {
         let mut guard = self.guard();
         if self.epoch.load(Ordering::SeqCst) != epoch_at_start {
             return Err(
@@ -220,6 +245,7 @@ impl Service {
                     .to_string(),
             );
         }
+        crate::autolock::set_minutes(auto_lock_minutes);
         *guard = Some(session);
         Ok(())
     }
@@ -254,13 +280,19 @@ impl Service {
     /// erased again, exactly like 1.1.0's `createNewVault`.
     /// Returns the recovery key, shown once.
     pub fn create(&self, password: &str, payload: &Value) -> Outcome<Zeroizing<String>> {
+        // The payload being written is the session's final
+        // payload (empty for setup, the backup's for restore),
+        // so its settings arm auto-lock at install — the
+        // recovery-key card that follows is covered from the
+        // first second, with the restored timeout, not a
+        // default and not never.
         if let Some(problem) = strength::master_password_problem(password, "Master password") {
             return Err(problem);
         }
         let epoch_at_start = self.epoch.load(Ordering::SeqCst);
         let (session, recovery_key) = self.store.create(password).map_err(|e| plain_error(&e))?;
         crate::log::line("vault created");
-        if let Err(e) = self.install(session, epoch_at_start) {
+        if let Err(e) = self.install(session, epoch_at_start, auto_lock_minutes_of(payload)) {
             // A lock/erase landed mid-create: the vault file is
             // already persisted but this caller would never see
             // the recovery key. Roll back like the save-failure
@@ -276,8 +308,6 @@ impl Service {
                 Err(_) => "Your vault was created, but setup was interrupted and it couldn't be removed. Unlock it with the master password you just chose, then make a new recovery key in Settings.".to_string(),
             });
         }
-        // Arm the auto-lock clock like both unlock paths do.
-        crate::autolock::note_activity();
         if let Err(e) = self.save(payload) {
             self.lock();
             crate::log::line("vault create rolled back: first save failed");
@@ -306,6 +336,14 @@ impl Service {
     }
 
     fn payload_of(session: &Session) -> Outcome<Value> {
+        // The session already holds the parsed payload; clone
+        // it instead of re-parsing the whole plaintext JSON on
+        // every unlock. The parse stays as the fallback for a
+        // session whose cache is not an object, with the same
+        // error as before.
+        if session.parsed_payload.is_object() {
+            return Ok(session.parsed_payload.clone());
+        }
         serde_json::from_str(&session.last_payload)
             .map_err(|_| "Your vault opened, but what is inside looks damaged. Restore from a backup if you have one.".to_string())
     }
@@ -317,10 +355,9 @@ impl Service {
             plain_error(&e)
         })?;
         crate::log::line("vault unlocked (password)");
-        crate::autolock::note_activity();
         let payload = Self::payload_of(&session)?;
         let notice = session.upgrade_note.take();
-        self.install(session, epoch_at_start)?;
+        self.install(session, epoch_at_start, auto_lock_minutes_of(&payload))?;
         Ok(Unlocked { payload, notice })
     }
 
@@ -331,10 +368,9 @@ impl Service {
             plain_error(&e)
         })?;
         crate::log::line("vault unlocked (recovery key)");
-        crate::autolock::note_activity();
         let payload = Self::payload_of(&session)?;
         let notice = session.upgrade_note.take();
-        self.install(session, epoch_at_start)?;
+        self.install(session, epoch_at_start, auto_lock_minutes_of(&payload))?;
         Ok(Unlocked { payload, notice })
     }
 
@@ -394,36 +430,64 @@ impl Service {
             self.mark_save_failed(epoch_at_start);
             return Err("Those changes couldn't be saved. Try again.".to_string());
         }
-        struct CountingWriter(usize);
-        impl std::io::Write for CountingWriter {
+        // Serialize ONCE, into a capped buffer: the length is
+        // the size gate, and the same string is handed to the
+        // store for the wrap and the session cache. (This used
+        // to serialize to a counting writer for the gate, then
+        // the store serialized again for the cache and a third
+        // time for the wrap.) The cap keeps the refusal of an
+        // over-size payload from allocating its full string.
+        struct CappedWriter {
+            buf: Vec<u8>,
+            overflow: bool,
+        }
+        impl std::io::Write for CappedWriter {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0 += buf.len();
+                if self.buf.len() + buf.len() > MAX_PAYLOAD_BYTES {
+                    self.overflow = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "payload over size cap",
+                    ));
+                }
+                self.buf.extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
-        let mut counter = CountingWriter(0);
-        if serde_json::to_writer(&mut counter, payload).is_err() {
+        let mut writer = CappedWriter {
+            buf: Vec::new(),
+            overflow: false,
+        };
+        if serde_json::to_writer(&mut writer, payload).is_err() {
             self.mark_save_failed(epoch_at_start);
-            return Err("Those changes couldn't be saved. Try again.".to_string());
-        }
-        if counter.0 > MAX_PAYLOAD_BYTES {
-            self.mark_save_failed(epoch_at_start);
-            return Err(
+            return Err(if writer.overflow {
                 "Your vault has grown too large to save. Remove some entries and try again."
-                    .to_string(),
-            );
+                    .to_string()
+            } else {
+                "Those changes couldn't be saved. Try again.".to_string()
+            });
         }
+        // serde_json writes valid UTF-8 by construction.
+        let payload_str = match String::from_utf8(writer.buf) {
+            Ok(text) => zeroize::Zeroizing::new(text),
+            Err(_) => {
+                self.mark_save_failed(epoch_at_start);
+                return Err("Those changes couldn't be saved. Try again.".to_string());
+            }
+        };
         let mut guard = self.guard();
         let Some(session) = guard.as_mut() else {
             return Err("Vault is locked.".to_string());
         };
-        self.store.save(session, payload).map_err(|e| {
-            crate::log::line(&format!("vault save failed: {e}"));
-            plain_error(&e)
-        })
+        self.store
+            .save_serialized(session, payload, payload_str)
+            .map_err(|e| {
+                crate::log::line(&format!("vault save failed: {e}"));
+                plain_error(&e)
+            })
     }
 
     /// Drop the session and sweep the tracked clipboard secret.
@@ -781,8 +845,57 @@ mod tests {
         let epoch = svc.epoch.load(Ordering::SeqCst);
         let session = svc.store.unlock_password("Tr7!mango#Quiz9").unwrap();
         svc.lock(); // lands while the "unlock" is in flight
-        assert!(svc.install(session, epoch).is_err());
+        assert!(svc.install(session, epoch, 5).is_err());
         assert!(!svc.is_unlocked());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auto_lock_minutes_of_reads_payload_settings() {
+        // Missing/junk settings arm the 5-minute default, an
+        // explicit 0 still means never, oversize clamps.
+        assert_eq!(auto_lock_minutes_of(&serde_json::json!({})), 5);
+        assert_eq!(
+            auto_lock_minutes_of(&serde_json::json!({"settings": {"autoLockMinutes": "junk"}})),
+            5
+        );
+        assert_eq!(
+            auto_lock_minutes_of(&serde_json::json!({"settings": {"autoLockMinutes": 0}})),
+            0
+        );
+        assert_eq!(
+            auto_lock_minutes_of(&serde_json::json!({"settings": {"autoLockMinutes": 99999}})),
+            1440
+        );
+    }
+
+    #[test]
+    fn create_arms_auto_lock_before_the_vault_screen_opens() {
+        // Regression: a fresh create/restore never armed
+        // MINUTES until Vault::new, so the recovery-key card
+        // sat with auto-lock at never (0) — and then
+        // suppressed it per frame anyway. Install must arm
+        // the payload's own timeout (7 here, the restored
+        // setting) the moment the session lands.
+        // MINUTES is a process global parallel tests also arm
+        // (with the 5-minute default), so prove 7 was armed by
+        // re-installing via unlock until it is observed: if
+        // install never armed, 7 can never appear.
+        let (svc, dir) = temp_service("arm-autolock");
+        let payload = serde_json::json!({"entries": [], "settings": {"autoLockMinutes": 7}});
+        crate::autolock::set_minutes(0);
+        svc.create("Tr7!mango#Quiz9", &payload).unwrap();
+        let mut armed = crate::autolock::minutes() == 7;
+        for _ in 0..5 {
+            if armed {
+                break;
+            }
+            svc.lock();
+            svc.unlock_password("Tr7!mango#Quiz9").unwrap();
+            armed = crate::autolock::minutes() == 7;
+        }
+        assert!(armed, "create/unlock install must arm auto-lock minutes");
+        crate::autolock::set_minutes(0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

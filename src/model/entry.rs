@@ -213,7 +213,8 @@ impl VaultEntry {
             Some(Value::Array(items)) => items
                 .iter()
                 .map(|f| {
-                    let fo = f.as_object().cloned().unwrap_or_default();
+                    let empty = Map::new();
+                    let fo = f.as_object().unwrap_or(&empty);
                     CustomField {
                         id: js_str(fo.get("id")),
                         label: js_str(fo.get("label")),
@@ -229,7 +230,8 @@ impl VaultEntry {
             Some(Value::Array(items)) => items
                 .iter()
                 .map(|h| {
-                    let ho = h.as_object().cloned().unwrap_or_default();
+                    let empty = Map::new();
+                    let ho = h.as_object().unwrap_or(&empty);
                     HistoryItem {
                         password: js_str(ho.get("password")),
                         changed_at: js_num(ho.get("changedAt")),
@@ -280,7 +282,7 @@ impl VaultEntry {
             phone: js_str(get("phone")),
             address: js_str(get("address")),
             id_number: js_str(get("idNumber")),
-            rest: take_rest(obj.clone(), KNOWN),
+            rest: take_rest(obj, KNOWN),
         })
     }
 

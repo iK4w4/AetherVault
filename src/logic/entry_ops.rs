@@ -366,16 +366,26 @@ pub fn merge_duplicates(
     Some(secondaries.len() + 1)
 }
 
-/// Fill the fields an import may leave blank (ids, timestamps).
+/// Clamp an imported timestamp to `[0, now]`: a missing/zero
+/// stamp stays oldest (promoting it to `now` would overwrite
+/// the local copy in a restore merge), and a far-future stamp
+/// is pulled back to `now` so it cannot win every later merge.
+fn clamp_imported_time(t: i64, now: i64) -> i64 {
+    t.clamp(0, now.max(0))
+}
+
+/// Fill the fields an import may leave blank (ids) and clamp
+/// its timestamps (see `clamp_imported_time`).
 fn sanitize_imported(mut e: VaultEntry, now: i64) -> VaultEntry {
     if e.id.is_empty() {
         e.id = new_id();
     }
-    if e.created_at == 0 {
-        e.created_at = now;
-    }
-    if e.updated_at == 0 {
-        e.updated_at = now;
+    e.created_at = clamp_imported_time(e.created_at, now);
+    e.updated_at = clamp_imported_time(e.updated_at, now);
+    e.password_updated_at = e.password_updated_at.map(|t| clamp_imported_time(t, now));
+    e.trashed_at = e.trashed_at.map(|t| clamp_imported_time(t, now));
+    for h in &mut e.password_history {
+        h.changed_at = clamp_imported_time(h.changed_at, now);
     }
     e
 }
@@ -428,12 +438,9 @@ pub fn restore_counts(
         .collect();
     let (mut added, mut updated, mut unchanged, mut added_trashed) = (0, 0, 0, 0);
     for item in incoming {
-        // sanitize_imported: a zero timestamp becomes `now`.
-        let stamp = if item.updated_at == 0 {
-            now
-        } else {
-            item.updated_at
-        };
+        // sanitize_imported clamps: zero stays oldest,
+        // far-future becomes `now`.
+        let stamp = clamp_imported_time(item.updated_at, now);
         if item.id.is_empty() {
             added += 1;
             if item.is_trashed() {
@@ -476,77 +483,121 @@ pub fn dedupe_import(
             e.username.trim().to_lowercase()
         )
     }
-    fn exact(m: &VaultEntry, item: &VaultEntry) -> bool {
-        // Exact means every meaningful field matches — same
-        // password but a different TOTP, note, tag, custom field
-        // or card field is an updated copy, not a duplicate, and
-        // skipping it would lose that data. Ids, timestamps and
-        // field ids differ on every import and are ignored;
-        // None and "" are the same empty value.
-        fn opt(v: &Option<String>) -> &str {
-            v.as_deref().unwrap_or("")
+    // Exact means every meaningful field matches — same
+    // password but a different TOTP, note, tag, custom field
+    // or card field is an updated copy, not a duplicate, and
+    // skipping it would lose that data. Ids, timestamps and
+    // field ids differ on every import and are ignored;
+    // None and "" are the same empty value.
+    //
+    // The comparison used to run pairwise inside each key
+    // bucket, re-sorting tags/fields/history and re-serializing
+    // every `rest` map on every pair — quadratic, with heavy
+    // allocation per pair, when many entries share one
+    // domain+username (500+500 took ~0.3 s, 1000+1000 ~1 s).
+    // Instead each entry is reduced ONCE to a canonical
+    // fingerprint of exactly the fields `exact` compared
+    // (length-prefixed, so no delimiter can glue two different
+    // field splits into one fingerprint), and a bucket is a set
+    // of fingerprints: same verdicts, linear time, and no
+    // cloned entries held for the duration. Unknown (`rest`)
+    // data counts too: a copy that differs only there, in the
+    // audit mute, or in an unknown category is not exact, and
+    // skipping it would drop that data. `rest` maps serialize
+    // canonically (serde_json's map is key-sorted here).
+    fn fingerprint(e: &VaultEntry) -> String {
+        fn put(out: &mut String, v: &str) {
+            out.push_str(&v.len().to_string());
+            out.push(':');
+            out.push_str(v);
+            out.push(';');
         }
-        fn sorted(mut v: Vec<String>) -> Vec<String> {
+        fn put_opt(out: &mut String, v: &Option<String>) {
+            put(out, v.as_deref().unwrap_or(""));
+        }
+        fn put_sorted(out: &mut String, mut v: Vec<String>) {
             v.sort();
-            v
+            put(out, &v.len().to_string());
+            for item in &v {
+                put(out, item);
+            }
         }
-        // Unknown (`rest`) data counts too: a copy that
-        // differs only there, in the audit mute, or in an
-        // unknown category is not exact, and skipping it would
-        // drop that data.
-        let rest = |r: &serde_json::Map<String, serde_json::Value>| {
-            serde_json::to_string(r).unwrap_or_default()
-        };
-        let fields = |e: &VaultEntry| {
-            sorted(
-                e.custom_fields
-                    .iter()
-                    .map(|f| {
-                        format!(
-                            "{}\u{1}{}\u{1}{}\u{1}{}",
-                            f.label,
-                            f.value,
-                            f.hidden,
-                            rest(&f.rest)
-                        )
-                    })
-                    .collect(),
-            )
-        };
-        let history = |e: &VaultEntry| {
-            sorted(
-                e.password_history
-                    .iter()
-                    .map(|h| format!("{}\u{1}{}\u{1}{}", h.password, h.changed_at, rest(&h.rest)))
-                    .collect(),
-            )
-        };
-        m.category == item.category
-            && m.unknown_category == item.unknown_category
-            && m.audit_muted == item.audit_muted
-            && m.rest == item.rest
-            && m.title == item.title
-            && m.favorite == item.favorite
-            && sorted(m.tags.clone()) == sorted(item.tags.clone())
-            && m.notes == item.notes
-            && fields(m) == fields(item)
-            && m.username == item.username
-            && m.password() == item.password()
-            && history(m) == history(item)
-            && m.url == item.url
-            && m.totp() == item.totp()
-            && m.cardholder_name == item.cardholder_name
-            && m.card_number == item.card_number
-            && opt(&m.card_expiry) == opt(&item.card_expiry)
-            && opt(&m.card_cvv) == opt(&item.card_cvv)
-            && opt(&m.card_pin) == opt(&item.card_pin)
-            && m.full_name == item.full_name
-            && m.email == item.email
-            && m.phone == item.phone
-            && m.address == item.address
-            && m.id_number == item.id_number
+        fn rest(r: &serde_json::Map<String, serde_json::Value>) -> String {
+            // The common case (no unknown fields) needs no
+            // serializer pass at all.
+            if r.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(r).unwrap_or_default()
+            }
+        }
+        let mut out = String::with_capacity(256);
+        put(&mut out, e.category.as_str());
+        put(
+            &mut out,
+            &e.unknown_category
+                .as_ref()
+                .map(|v| serde_json::to_string(v).unwrap_or_default())
+                .unwrap_or_default(),
+        );
+        put(
+            &mut out,
+            match e.audit_muted {
+                None => "",
+                Some(true) => "1",
+                Some(false) => "0",
+            },
+        );
+        put(&mut out, &rest(&e.rest));
+        put(&mut out, &e.title);
+        put(&mut out, if e.favorite { "1" } else { "0" });
+        put_sorted(&mut out, e.tags.clone());
+        put(&mut out, &e.notes);
+        put_sorted(
+            &mut out,
+            e.custom_fields
+                .iter()
+                .map(|f| {
+                    let mut s = String::new();
+                    put(&mut s, &f.label);
+                    put(&mut s, &f.value);
+                    put(&mut s, if f.hidden { "1" } else { "0" });
+                    put(&mut s, &rest(&f.rest));
+                    s
+                })
+                .collect(),
+        );
+        put(&mut out, &e.username);
+        put(&mut out, e.password());
+        put_sorted(
+            &mut out,
+            e.password_history
+                .iter()
+                .map(|h| {
+                    let mut s = String::new();
+                    put(&mut s, &h.password);
+                    put(&mut s, &h.changed_at.to_string());
+                    put(&mut s, &rest(&h.rest));
+                    s
+                })
+                .collect(),
+        );
+        put(&mut out, &e.url);
+        put(&mut out, e.totp());
+        put(&mut out, &e.cardholder_name);
+        put(&mut out, &e.card_number);
+        put_opt(&mut out, &e.card_expiry);
+        put_opt(&mut out, &e.card_cvv);
+        put_opt(&mut out, &e.card_pin);
+        put(&mut out, &e.full_name);
+        put(&mut out, &e.email);
+        put(&mut out, &e.phone);
+        put(&mut out, &e.address);
+        put(&mut out, &e.id_number);
+        out
     }
-    let mut by_key: HashMap<String, Vec<VaultEntry>> = HashMap::new();
+    let mut by_key: HashMap<String, HashSet<String>> =
+        HashMap::with_capacity(existing.len().min(4096));
     for e in existing {
         // A trashed existing copy is not a live duplicate: the
         // incoming entry must import, not be skipped into the
@@ -554,21 +605,33 @@ pub fn dedupe_import(
         if e.is_trashed() {
             continue;
         }
-        by_key.entry(key(e)).or_default().push(e.clone());
+        by_key.entry(key(e)).or_default().insert(fingerprint(e));
     }
-    let (mut kept, mut skipped, mut updates) = (Vec::new(), 0, 0);
+    let (mut kept, mut skipped, mut updates) = (Vec::with_capacity(items.len()), 0, 0);
     for item in items {
-        let k = key(&item);
-        let matches = by_key.entry(k).or_default();
-        if matches.iter().any(|m| exact(m, &item)) {
+        let matches = by_key.entry(key(&item)).or_default();
+        let fp = fingerprint(&item);
+        if matches.contains(&fp) {
             skipped += 1;
             continue;
         }
         if !matches.is_empty() {
             updates += 1;
         }
-        matches.push(item.clone());
+        matches.insert(fp);
         kept.push(item);
+    }
+    // Fingerprints carry passwords and other secrets (the old
+    // cloned entries wiped themselves on drop): wipe them and
+    // the bucket keys instead of freeing them as-is.
+    {
+        use zeroize::Zeroize;
+        for (mut k, mut set) in by_key {
+            k.zeroize();
+            for mut fp in set.drain() {
+                fp.zeroize();
+            }
+        }
     }
     (kept, skipped, updates)
 }
@@ -1007,6 +1070,58 @@ mod tests {
             ),
             (2, 1, 1, 1)
         );
+    }
+
+    #[test]
+    fn import_merge_zero_updated_at_never_overwrites_and_future_is_clamped() {
+        let mut local = login("x", "local");
+        local.updated_at = 100;
+        let mut entries = vec![local];
+        // Missing/zero (or negative) updatedAt is oldest, not
+        // `now`: it must not overwrite the local copy, and the
+        // restore counts must say so.
+        let mut zero = login("x", "zero");
+        zero.created_at = 0;
+        zero.updated_at = 0;
+        assert_eq!(
+            restore_counts(&entries, std::slice::from_ref(&zero), 200),
+            (0, 0, 1, 0)
+        );
+        zero.updated_at = -5;
+        import_merge(&mut entries, vec![zero], 200);
+        assert_eq!(entries[0].password(), "local");
+        assert_eq!(entries[0].updated_at, 100);
+        // Far-future stamps clamp to `now`: the copy wins once
+        // over the older local entry, but is stored as `now`,
+        // not as a date no later edit can beat.
+        let mut future = login("x", "future");
+        future.created_at = i64::MAX;
+        future.updated_at = i64::MAX;
+        assert_eq!(
+            restore_counts(&entries, std::slice::from_ref(&future), 200),
+            (0, 1, 0, 0)
+        );
+        import_merge(&mut entries, vec![future.clone()], 200);
+        assert_eq!(entries[0].password(), "future");
+        assert_eq!(entries[0].created_at, 200);
+        assert_eq!(entries[0].updated_at, 200);
+        // A later local edit beats that same copy on re-import.
+        entries[0].password = Some("edited".into());
+        entries[0].updated_at = 300;
+        assert_eq!(
+            restore_counts(&entries, std::slice::from_ref(&future), 200),
+            (0, 0, 1, 0)
+        );
+        import_merge(&mut entries, vec![future], 200);
+        assert_eq!(entries[0].password(), "edited");
+        // A new entry with no timestamps is added as oldest,
+        // not stamped `now`.
+        let mut added = login("y", "new");
+        added.created_at = 0;
+        added.updated_at = 0;
+        import_merge(&mut entries, vec![added], 200);
+        assert_eq!(entries[1].created_at, 0);
+        assert_eq!(entries[1].updated_at, 0);
     }
 
     #[test]

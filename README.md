@@ -7,6 +7,7 @@
 <p align="center">
   A local-first password manager for Windows — one portable exe, no installer.<br>
   No account, no cloud, no telemetry. Your vault never leaves your machine.
+  The only network request is an update check, on by default — you can turn it off.
 </p>
 
 <p align="center">
@@ -53,16 +54,17 @@ be able to open it.
 | | |
 |---|---|
 | **Encryption** | Argon2id (64 MiB, 3 rounds) + XChaCha20-Poly1305, fresh nonce on every write; the vault header is authenticated, so a tampered or damaged file is reported as damaged — not as a wrong password |
-| **Unlock protection** | Failed attempts are counted — 5 failures trigger a lockout that grows each time |
+| **Unlock protection** | Failed password attempts are counted — 5 failures trigger a lockout that grows each time; the recovery key still works during a lockout |
+| **Auto-lock** | Locks after 5 minutes with no activity in the app by default (1, 5, 15, or 30 minutes, or Never), including while hidden in the tray |
 | **TOTP codes** | Authenticator codes (6, 7, or 8 digits) and Steam Guard codes, computed in Rust |
 | **Generator** | Random passwords and passphrases (from the full 7,776-word EFF list), made fully offline |
-| **Health audit** | Finds weak, reused, and duplicate passwords, insecure http:// sites, and missing 2FA across the vault; findings can be muted per entry |
-| **Clipboard** | Copied entry secrets and the master password clear themselves after a delay you set and stay out of clipboard history and cloud sync. Only the recovery key is copied as a persistent copy (no auto-clear, kept out of cloud sync) so you can paste it where you need it — clear it from Windows clipboard history (Win+V) when done |
+| **Health audit** | Finds weak, reused, and duplicate passwords, insecure http:// sites, missing or invalid 2FA, and expired or expiring cards across the vault; findings can be muted per entry |
+| **Clipboard** | Copied entry fields, generated passwords, and TOTP codes clear themselves after a delay you set (10–60 seconds), and sooner on lock or quit if they are still on the clipboard; they stay out of clipboard history and cloud sync. A master password copied from the lock screen clears after 20 seconds. Only the recovery key is copied as a persistent copy: no auto-clear, and lock or quit does not clear it, though it is kept out of cloud sync — delete it from Windows clipboard history (Win+V) when done |
 | **Imports** | Bitwarden (incl. encrypted exports), 1Password, Proton, LastPass, KeePassXC, Chrome, Firefox, Safari / Apple Passwords, Dashlane, and generic CSV |
-| **Backups** | Encrypted backup export and import (`.aevbackup`), plus a recovery key |
+| **Backups and export** | Encrypted backup export and import (`.aevbackup`), locked with a backup password you choose, plus a recovery key. Saving a backup or a plain CSV export (which anyone can read) first asks for your master password again — or your recovery key, if that is how you unlocked |
 | **Appearance** | 17 color palettes (Classic plus 16), each in light and dark, plus interface zoom (80–150%) |
 | **System tray** | Hide to tray, lock, and quit from the tray menu |
-| **Updates** | GitHub update check on startup, on by default (turn it off in Settings, Security); release notes first, install only on your click, download checked against the SHA-256 published with the GitHub release, previous version kept for automatic rollback until the new version unlocks your vault, vault file never touched |
+| **Updates** | GitHub update check on startup and once a day while the app stays open, on by default (turn automatic checks off in Settings, Security; a manual check still works when you click it); release notes first, install only on your click, download checked against the SHA-256 published with the GitHub release, previous version kept until the new version unlocks your vault and restored after repeated failed starts, vault file never touched |
 | **Portable** | One exe — atomic saves with a backup copy protect against interrupted writes, and if the main vault file is lost, the app can open the backup copy instead |
 
 The interface is neumorphic and fully custom: no browser chrome,
@@ -85,13 +87,30 @@ custom right-click menu, switches, sliders, and dropdowns.
   cached copy of the decrypted vault has its strings overwritten
   at the same time. Copies made while the vault is open (what
   is on screen, short-lived buffers) are not guaranteed wiped.
-- The only network request is the update check, which is on
-  by default: at startup it asks GitHub for the latest
-  release, and downloads it only after you click Install
-  update. The requests identify the app and its version
-  (`User-Agent: AetherVault/<version>`); nothing about your
-  vault is ever sent. Turn the startup check off in Settings,
-  Security and the app makes no network requests at all.
+- The only automatic network request is the update check,
+  which is on by default: at startup, and once a day while
+  the app stays open (retrying after an hour if a check
+  fails), it asks GitHub for the latest release, and
+  downloads it only after you click Install update. The
+  requests identify the app and its version
+  (`User-Agent: AetherVault/<version>`), and GitHub sees
+  your IP address, as with any download; nothing about your
+  vault is ever sent. Turn automatic checks off in Settings,
+  Security and the app makes no network requests on its own
+  — a manual update check, an install, or a link you click
+  still goes online when you ask for it.
+- Changing your master password or recovery key does not
+  change the master key that encrypts your entries. It only
+  re-locks that same key under the new password or key, so
+  the old one stops opening the current files. But anyone
+  who kept an old copy of `vault.dat` and knows the old
+  password or recovery key can still get the master key
+  from that copy — and that key opens your current and
+  future vault files too. If an old copy and its credential
+  may be in someone else's hands, changing the credential
+  does not fix it; only a fresh vault, with a new master
+  key, cuts that access off. Delete old vault copies you no
+  longer need.
 - The in-app updater checks the download's SHA-256 against
   the digest GitHub publishes with the release. That proves
   the download matches the release metadata; the trust root

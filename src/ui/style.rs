@@ -41,7 +41,9 @@ pub struct Theme {
     pub btn_highlight: Color32,
     pub btn_active_dark: Color32,
     pub btn_active_light: Color32,
-    /// The favourite star (Tailwind amber-500 in 1.1.0).
+    /// The favourite star: the palette's warning amber, which is
+    /// contrast-ensured (>= 4.5:1 on bg/surface_alt). The fixed
+    /// amber-500 it replaced measured 1.76:1 on classic light bg.
     pub star: Color32,
     /// Dialog backdrop.
     pub scrim: Color32,
@@ -73,7 +75,7 @@ impl Theme {
             btn_highlight: ca(Rgb::WHITE, t.btn_highlight_alpha),
             btn_active_dark: c(t.btn_active_dark),
             btn_active_light: c(t.btn_active_light),
-            star: Color32::from_rgb(0xf5, 0x9e, 0x0b),
+            star: c(t.warning),
             scrim: if dark {
                 Color32::from_black_alpha(140)
             } else {

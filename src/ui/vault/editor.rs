@@ -1061,7 +1061,7 @@ impl Editor {
                     // Icon column + label + remove column, on the grid.
                     let chip_w = (g.size().x + crate::ui::layout::ICON_COL + space::M + space::XS)
                         .min(ui.available_width().max(70.0));
-                    let (r, _) = ui.allocate_exact_size(
+                    let (r, chip_resp) = ui.allocate_exact_size(
                         Vec2::new(chip_w, crate::ui::layout::BTN_H_XS),
                         Sense::hover(),
                     );
@@ -1077,19 +1077,22 @@ impl Editor {
                         false,
                         th.bg,
                     );
-                    ui.painter()
-                        .with_clip_rect(Rect::from_min_max(
+                    // Elide with "…" + tooltip, like the list's tag
+                    // chips: a long tag used to hard-clip mid-glyph
+                    // with no way to read the rest.
+                    let elided = crate::ui::widgets::text_in(
+                        ui,
+                        Rect::from_min_max(
                             Pos2::new(r.left() + crate::ui::layout::ICON_COL, r.top()),
                             Pos2::new(r.right() - crate::ui::layout::ICON_COL, r.bottom()),
-                        ))
-                        .galley(
-                            Pos2::new(
-                                r.left() + crate::ui::layout::ICON_COL,
-                                r.center().y - g.size().y / 2.0,
-                            ),
-                            g,
-                            th.accent,
-                        );
+                        ),
+                        t,
+                        sans(12.0, Weight::Medium),
+                        th.accent,
+                    );
+                    if elided {
+                        crate::ui::widgets::tooltip::show(ui, th, &chip_resp, t, false);
+                    }
                     let x = Rect::from_center_size(
                         Pos2::new(r.right() - space::S, r.center().y),
                         Vec2::splat(TARGET_MIN),

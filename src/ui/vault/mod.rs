@@ -179,6 +179,29 @@ pub(crate) fn wipe_entry(e: &mut VaultEntry) {
     crate::model::json::wipe_map(&mut e.rest);
 }
 
+/// Whether list arrow/Home/End navigation may run for the
+/// current focus: nothing focused, the search field, or a list
+/// row. Anything else (text field, sidebar, button) owns its
+/// arrow keys. Pure, so the rule is testable without a frame.
+fn list_nav_allowed(focused: Option<Id>, search_id: Id, row_focused: bool) -> bool {
+    focused.is_none() || focused == Some(search_id) || row_focused
+}
+
+/// Where an arrow/Home/End press lands in the visible list.
+/// Clamps at both ends (no wrap: Down on the last row stays).
+fn list_nav_next(cur: Option<usize>, len: usize, down: bool, home: bool, end: bool) -> usize {
+    debug_assert!(len > 0);
+    if home {
+        0
+    } else if end {
+        len - 1
+    } else if down {
+        cur.map_or(0, |c| (c + 1).min(len - 1))
+    } else {
+        cur.map_or(0, |c| c.saturating_sub(1))
+    }
+}
+
 pub struct Vault {
     payload: VaultPayload,
     via_recovery: bool,
@@ -528,16 +551,26 @@ impl Vault {
             base.sort_by_key(|i| !entries[*i].favorite);
             return search::search(&self.index, &base, &self.search);
         }
-        base.sort_by(|a, b| {
-            let (x, y) = (&entries[*a], &entries[*b]);
-            y.favorite.cmp(&x.favorite).then_with(|| {
-                if self.sort_recent {
-                    y.updated_at.cmp(&x.updated_at)
-                } else {
-                    crate::logic::audit::compare_titles(&x.title, &y.title)
-                }
-            })
-        });
+        if self.sort_recent {
+            base.sort_by(|a, b| {
+                let (x, y) = (&entries[*a], &entries[*b]);
+                y.favorite
+                    .cmp(&x.favorite)
+                    .then_with(|| y.updated_at.cmp(&x.updated_at))
+            });
+        } else {
+            // Same order as favorite, then compare_titles — but
+            // each title is folded once, not re-normalized on
+            // every comparison (17 ms -> ~1 ms at 2000 entries).
+            base.sort_by_cached_key(|i| {
+                let e = &entries[*i];
+                (
+                    !e.favorite,
+                    crate::logic::audit::title_fold(&e.title),
+                    e.title.clone(),
+                )
+            });
+        }
         base
     }
 
@@ -807,7 +840,11 @@ impl Vault {
                         self.generator.clear_copied();
                     }
                 }
-                Some(generator::GeneratorAction::SaveAsLogin(v)) => self.open_editor(None, Some(v)),
+                Some(generator::GeneratorAction::SaveAsLogin(v)) => {
+                    // The editor draft is the one deliberate
+                    // plain copy; it is wiped with the editor.
+                    self.open_editor(None, Some((*v).clone()))
+                }
                 None => {}
             },
             Section::Settings => {
@@ -1014,12 +1051,24 @@ impl Vault {
             self.open_editor(None, None);
         }
         let focused = ctx.memory(|m| m.focused());
-        let typing = focused.is_some_and(|f| f != Id::unique(list::SEARCH_ID));
+        // Arrows navigate from the search field, from a focused
+        // list row, or with nothing focused. Any other focus (a
+        // text field, the sidebar, a button) keeps its own arrow
+        // keys. A focused row used to count as "typing", so
+        // tabbing to a row and pressing Down did nothing.
+        let search_id = Id::unique(list::SEARCH_ID);
+        let row_focused = focused.is_some_and(|f| {
+            self.payload
+                .entries
+                .iter()
+                .any(|e| f == Id::unique(("row", &e.id)))
+        });
+        let nav_allowed = list_nav_allowed(focused, search_id, row_focused);
         // In the search field, Home/End are text keys (cursor to
         // start/end of the query) and only the arrows navigate
         // the list; with focus elsewhere Home/End jump the list.
-        let search_focused = focused == Some(Id::unique(list::SEARCH_ID));
-        if self.section.lists_entries() && !typing {
+        let search_focused = focused == Some(search_id);
+        if self.section.lists_entries() && nav_allowed {
             let (down, up, home, end) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::ArrowDown),
@@ -1039,17 +1088,17 @@ impl Vault {
                         .selected
                         .as_deref()
                         .and_then(|s| ids.iter().position(|x| *x == s));
-                    let next = if home {
-                        0
-                    } else if end {
-                        ids.len() - 1
-                    } else if down {
-                        cur.map_or(0, |c| (c + 1).min(ids.len() - 1))
-                    } else {
-                        cur.map_or(0, |c| c.saturating_sub(1))
-                    };
+                    let next = list_nav_next(cur, ids.len(), down, home, end);
                     self.selected = Some(ids[next].to_string());
                     self.scroll_to_selected = true;
+                    if row_focused {
+                        // Focus follows the selection, so the next
+                        // arrow press keeps moving (the newly
+                        // selected row is the list's Tab stop).
+                        ctx.memory_mut(|m| {
+                            m.request_focus(Id::unique(("row", ids[next])));
+                        });
+                    }
                 }
             }
         }
@@ -1443,10 +1492,12 @@ impl Vault {
             }
         }
         if let Some((key, copied)) = self.rotated_key.as_mut() {
-            // The only copy of the new key is on screen: keep
-            // auto-lock from taking it away before it is saved.
-            crate::autolock::note_activity();
-            ctx.request_repaint_after(Duration::from_secs(20));
+            // No auto-lock suppression here: the old per-frame
+            // activity note kept an unlocked session (and this
+            // key) on screen indefinitely. If the idle clock
+            // fires, the session locks and the hold re-presents
+            // the key after the next unlock (see Vault::new);
+            // only "I've saved it" clears it.
             let mut done = false;
             let mut save = false;
             let mut copy = false;
@@ -1465,7 +1516,7 @@ impl Vault {
                         false,
                     ),
                     dialogs::DialogPart::Body => {
-                        crate::ui::widgets::para(ui, "Your old recovery key no longer works. This is the only copy of the new one, and this stays on screen until you confirm you've saved it.", 12.0, th.muted);
+                        crate::ui::widgets::para(ui, "Your old recovery key no longer works. This is the only copy of the new one. If the vault locks, it is shown again after you unlock, until you confirm you've saved it.", 12.0, th.muted);
                         ui.add_space(space::S);
                         let g = crate::ui::widgets::wrap_galley_anywhere(
                             ui,
@@ -1565,6 +1616,37 @@ mod tests {
         );
         assert!(!msg.contains("warning 2"), "{msg}");
         assert!(msg.contains("3 more entries"), "{msg}");
+    }
+
+    #[test]
+    fn list_arrows_work_from_a_focused_row() {
+        // Regression: a focused row counted as "typing", so
+        // tabbing to a row and pressing Down did nothing; and
+        // every row was its own Tab stop.
+        let search = Id::unique(list::SEARCH_ID);
+        let row = Id::unique(("row", "abc"));
+        let other = Id::unique("some-button");
+        assert!(list_nav_allowed(None, search, false));
+        assert!(list_nav_allowed(Some(search), search, false));
+        assert!(list_nav_allowed(Some(row), search, true));
+        assert!(!list_nav_allowed(Some(other), search, false));
+        assert_eq!(list_nav_next(None, 5, true, false, false), 0);
+        assert_eq!(list_nav_next(Some(0), 5, true, false, false), 1);
+        assert_eq!(list_nav_next(Some(4), 5, true, false, false), 4);
+        assert_eq!(list_nav_next(Some(0), 5, false, false, false), 0);
+        assert_eq!(list_nav_next(Some(3), 5, false, true, false), 0);
+        assert_eq!(list_nav_next(Some(1), 5, true, false, true), 4);
+    }
+
+    #[test]
+    fn rotated_key_modal_does_not_suppress_auto_lock() {
+        // Regression: the modal noted activity every frame,
+        // so an unacknowledged rotated key kept the session
+        // unlocked indefinitely. The hold re-presents it
+        // after unlock instead (Vault::new reads it back).
+        let src = include_str!("mod.rs");
+        assert!(!src.contains(concat!("autolock::note", "_activity")));
+        assert!(src.contains("held_recovery_key()"));
     }
 
     #[test]

@@ -123,7 +123,7 @@ pub fn select(ui: &mut Ui, th: &Theme, id: Id, options: &[&str], selected: usize
         ui.painter().rect_stroke(
             rect,
             RADIUS_CTRL,
-            egui::Stroke::new(2.0, th.accent.gamma_multiply(0.55)),
+            egui::Stroke::new(2.0, th.accent), // full strength: see field.rs ring note
             egui::StrokeKind::Outside,
         );
     }

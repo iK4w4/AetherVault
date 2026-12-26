@@ -76,6 +76,14 @@ pub fn set_minutes(minutes: u32) {
     note_activity();
 }
 
+/// The armed timeout, for tests that prove a session install
+/// armed it (a fresh create/restore used to leave it at the
+/// process-start 0 — never — until the vault screen opened).
+#[cfg(test)]
+pub(crate) fn minutes() -> u32 {
+    MINUTES.load(Ordering::SeqCst)
+}
+
 pub fn note_activity() {
     LAST_ACTIVITY_MS.store(monotonic_ms(), Ordering::SeqCst);
 }
