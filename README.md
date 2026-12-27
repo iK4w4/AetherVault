@@ -11,17 +11,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/iK4w4/AetherVault/releases/latest"><img src="https://img.shields.io/github/v/release/iK4w4/AetherVault" alt="Release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
-  <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~12.3_MB-brightgreen" alt="Download size">
-  <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
-  <a href="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/iK4w4/AetherVault/releases/latest"><img align="absmiddle" src="https://flat.badgen.net/github/tag/iK4w4/AetherVault?label=release&amp;color=8b5cf6&amp;cache=3600" alt="Release"></a>
+  <img align="absmiddle" src="https://flat.badgen.net/badge/platform/Windows%2010%20%2F%2011/333" alt="Platform">
+  <img align="absmiddle" src="https://flat.badgen.net/badge/built%20with/Rust/007ec6" alt="Built with">
+  <img align="absmiddle" src="https://flat.badgen.net/badge/download%20size/%7E12.3%20MB/brightgreen" alt="Download size">
+  <img align="absmiddle" src="https://flat.badgen.net/badge/license/MIT/333" alt="License">
+  <a href="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml"><img align="absmiddle" src="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
 
 <p align="center">
-  <a href="https://t.me/iK4w4"><img src="https://img.shields.io/badge/Telegram-@iK4w4-26A5E4?logo=telegram&logoColor=white" alt="Telegram"></a>
-  <a href="https://t.me/AskKawaBot"><img src="https://img.shields.io/badge/Telegram_Bot-@AskKawaBot-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot"></a>
+  <a href="https://t.me/iK4w4"><img align="absmiddle" src="https://flat.badgen.net/badge/Telegram/%40iK4w4/26A5E4?icon=telegram" alt="Telegram"></a>
+  <a href="https://t.me/AskKawaBot"><img align="absmiddle" src="https://flat.badgen.net/badge/Telegram%20Bot/%40AskKawaBot/26A5E4?icon=telegram" alt="Telegram Bot"></a>
 </p>
 
 ## Screenshots
