@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.3.3
+
+## What's different since 2.3.2
+
+### Added
+
+- **WinGet ready.** A copy installed with WinGet, or placed in Program Files, now keeps its vault, settings, log, and lock in `%LOCALAPPDATA%\AetherVault`, outside the folder WinGet replaces on upgrade and removes on uninstall, and a vault found beside the app is copied there once, checked byte for byte, with the original kept and a plain notice shown.
+
+### Changed
+
+- **WinGet copies update through WinGet.** A WinGet or Program Files copy still checks for new versions and shows the release notes, but it never replaces its own program: the Install button stays off with a plain message to close AetherVault and run `winget upgrade --id iK4w4.AetherVault --exact`, while a portable copy keeps installing updates itself exactly as before.
+- **Dependency audit stays honest.** A new advisory names a library that sits in the lockfile but is compiled into neither the Windows nor the Linux build, with no compatible update yet, so it is allowed by name in `.cargo/audit.toml` with the proof and the removal condition written next to it, the same way the three older allowances are documented.
+- **Where your vault lives, plainly.** The README and security policy now say which folder holds the vault for a portable copy and for a WinGet copy, and messages that named the old beside-the-app log and vault now name the data folder.
+
 ## 2.3.2
 
 ## What's different since 2.3.1

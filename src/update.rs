@@ -1418,6 +1418,12 @@ fn pending_blocks_install(exe: &Path, release_version: &str) -> Option<String> {
 /// reason install must wait. The writable probe is separate
 /// (`preflight_install`) because it touches the folder.
 pub fn install_preflight_reason(release: &Release, exe: &Path) -> Option<String> {
+    // A WinGet/Program Files copy never replaces its own exe:
+    // the package manager owns it. The check itself, the notes,
+    // and View release all stay available.
+    if let Some(reason) = crate::install::self_update_block_reason(exe) {
+        return Some(reason);
+    }
     if let Err(e) = install_guard(release, CURRENT_VERSION) {
         return Some(e);
     }
@@ -3150,6 +3156,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(install_preflight_reason(&r, &exe), None);
+        // A WinGet-installed copy never self-installs, even a
+        // fully valid release: WinGet owns that exe.
+        let winget_exe = Path::new(
+            r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\iK4w4.AetherVault_x\AetherVault.exe",
+        );
+        assert!(install_preflight_reason(&r, winget_exe)
+            .unwrap()
+            .contains("winget upgrade --id iK4w4.AetherVault"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

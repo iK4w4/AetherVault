@@ -15,7 +15,7 @@ use eframe::egui::Context;
 
 /// Shown to the user when a worker dies. Deliberately plain: the
 /// panic itself (location + message, no secrets) is in the log.
-pub const WORKER_FAILED: &str = "Something went wrong. Try again. If it keeps happening, the aethervault.log file beside the app has the details.";
+pub const WORKER_FAILED: &str = "Something went wrong. Try again. If it keeps happening, the aethervault.log file in AetherVault's data folder has the details.";
 
 pub struct Job<T> {
     rx: Option<Receiver<T>>,

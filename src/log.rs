@@ -1,4 +1,5 @@
-//! Minimal file log beside the executable (`aethervault.log`).
+//! Minimal file log in the data folder (`aethervault.log`;
+//! beside the exe for a portable copy).
 //!
 //! Hand-rolled on purpose: the app is one portable exe and the
 //! log's whole job is to leave evidence when something goes
@@ -24,7 +25,7 @@ const MAX_LINE_CHARS: usize = 4096;
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn log_path() -> std::path::PathBuf {
-    crate::vault::exe_dir().join("aethervault.log")
+    crate::vault::data_dir().join("aethervault.log")
 }
 
 /// Open the log for appending, creating it if needed. On Unix
@@ -80,6 +81,9 @@ fn sanitize(message: &str) -> String {
 /// without limit; if even that fails, the line is dropped
 /// rather than appended to an already-oversized file.
 fn append_line(path: &std::path::Path, message: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() > MAX_LOG_BYTES {
             let old = path.with_extension("log.old");

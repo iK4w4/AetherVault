@@ -1,5 +1,6 @@
 //! Device preferences — theme, palette, zoom, the remembered
-//! Settings tab — kept in `aethervault.prefs.json` beside the exe,
+//! Settings tab — kept in `aethervault.prefs.json` in the data
+//! folder (beside the exe for a portable copy),
 //! never inside a vault. Nothing secret is ever written here.
 
 use serde_json::{json, Map, Value};
@@ -52,7 +53,7 @@ impl Default for Prefs {
 }
 
 fn path() -> std::path::PathBuf {
-    crate::vault::exe_dir().join("aethervault.prefs.json")
+    crate::vault::data_dir().join("aethervault.prefs.json")
 }
 
 /// Cap while reading AND writing: a bloated or hostile prefs

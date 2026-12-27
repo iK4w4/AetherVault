@@ -70,6 +70,8 @@ pub struct AetherApp {
     /// Rollback / interrupted-swap notice from before this
     /// window existed, shown once on the first frame.
     update_notice: Option<String>,
+    /// Vault-migration notice (managed install), shown once.
+    data_notice: Option<String>,
     /// The update is installed and the new copy is reopening:
     /// closing now is the plan, not a quit to second-guess.
     update_quitting: bool,
@@ -119,6 +121,7 @@ impl AetherApp {
             first_frame_logged: false,
             update,
             update_notice: crate::update::take_update_notice(),
+            data_notice: crate::install::take_data_notice(),
             update_quitting: false,
         }
     }
@@ -570,6 +573,9 @@ impl eframe::App for AetherApp {
             if let Some(notice) = self.update_notice.take() {
                 self.notices.toast(notice);
             }
+            if let Some(notice) = self.data_notice.take() {
+                self.notices.toast(notice);
+            }
             crate::log::line(&format!(
                 "startup: first frame after {} ms",
                 self.started.elapsed().as_millis()
@@ -699,7 +705,15 @@ pub fn run(started: Instant) {
     // write can be in flight, so any stranded write_atomic temp
     // (plaintext CSV / recovery sheet after a crash) is safe to
     // sweep from the app folder and the usual export folders.
-    let swept = crate::platform::files::sweep_stale_temps_on_startup(&crate::vault::exe_dir());
+    // Managed (WinGet/Program Files) copies keep data in
+    // %LOCALAPPDATA%\AetherVault: copy a beside-exe vault
+    // there first (originals kept), now that the instance
+    // claim means no other copy is writing.
+    crate::install::prepare_data_dir();
+    let mut swept = crate::platform::files::sweep_stale_temps_on_startup(&crate::vault::data_dir());
+    if crate::vault::data_dir() != crate::vault::exe_dir() {
+        swept += crate::platform::files::sweep_stale_temps_on_startup(&crate::vault::exe_dir());
+    }
     if swept > 0 {
         crate::log::line(&format!(
             "startup: swept {swept} stranded export temp file(s)"

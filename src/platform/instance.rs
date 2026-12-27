@@ -8,7 +8,7 @@
 //!   the same-session guard. `Local\` is per logon session, so
 //!   the same portable folder launched from a second session
 //!   (RDP, fast user switching) would NOT see it.
-//! * A lock file (`.aethervault.lock` beside the exe) held via
+//! * A lock file (`.aethervault.lock` in the data folder) held via
 //!   an OS file lock for the life of the process: the
 //!   cross-session guard. The OS releases the lock when the
 //!   process dies, however it dies, so a crash never leaves a
@@ -29,7 +29,7 @@ use std::sync::Mutex;
 /// agrees on which copy is "this" copy.
 #[cfg(windows)]
 pub(crate) fn folder_hash() -> u64 {
-    let dir = crate::vault::exe_dir().to_string_lossy().into_owned();
+    let dir = crate::vault::data_dir().to_string_lossy().into_owned();
     #[cfg(windows)]
     let dir = dir.to_lowercase();
     dir.bytes().fold(0xcbf29ce484222325u64, |h, b| {
@@ -72,6 +72,9 @@ enum LockClaim {
 }
 
 fn claim_lock_file_at(path: &std::path::Path, slot: &Mutex<Option<std::fs::File>>) -> LockClaim {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     {
         let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_some() {
@@ -117,7 +120,7 @@ fn claim_lock_file_at(path: &std::path::Path, slot: &Mutex<Option<std::fs::File>
 
 fn claim_lock_file() -> LockClaim {
     claim_lock_file_at(
-        &crate::vault::exe_dir().join(".aethervault.lock"),
+        &crate::vault::data_dir().join(".aethervault.lock"),
         &LOCK_FILE,
     )
 }
@@ -240,12 +243,22 @@ mod tests {
             claim_lock_file_at(&path, &second),
             LockClaim::Acquired
         ));
-        // A lock file in a missing folder is Unavailable, not
-        // a refusal to start.
+        // A lock file in a missing folder creates the folder
+        // (a managed install's data folder starts missing)...
         let missing = dir.join("no-such-dir").join(".aethervault.lock");
         let third: Mutex<Option<std::fs::File>> = Mutex::new(None);
         assert!(matches!(
             claim_lock_file_at(&missing, &third),
+            LockClaim::Acquired
+        ));
+        // ...but a folder that cannot be created (a file sits
+        // there) is Unavailable, not a refusal to start.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let blocked = blocker.join(".aethervault.lock");
+        let fourth: Mutex<Option<std::fs::File>> = Mutex::new(None);
+        assert!(matches!(
+            claim_lock_file_at(&blocked, &fourth),
             LockClaim::Unavailable
         ));
         let _ = std::fs::remove_dir_all(&dir);

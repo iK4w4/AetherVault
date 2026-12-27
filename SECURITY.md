@@ -35,7 +35,16 @@ previous version is kept beside the app until the new
 version unlocks your vault, and is restored automatically
 after repeated failed starts of the new version. Opening
 the new version and closing it without unlocking does not
-roll it back.
+roll it back. A copy installed with WinGet never replaces
+its own exe: it only checks, and `winget upgrade` installs
+the new version; its vault lives in
+`%LOCALAPPDATA%\AetherVault`, outside the folder WinGet
+manages.
+
+Release 2.3.3:
+
+- Size: 12,320,768 bytes
+- SHA-256: `cadc72a8aa4ec828e361107b306efff25bf91942ca54eb0ac4a5dc9dc146a1c4`
 
 Release 2.3.2:
 

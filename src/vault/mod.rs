@@ -1,6 +1,7 @@
 //! Vault envelope, persistence, session, and key slots.
 //!
-//! On-disk envelope (`vault.dat`, always next to the executable).
+//! On-disk envelope (`vault.dat`, in the data folder — beside
+//! the executable for a portable copy).
 //! Current format is version 3; version 2 files (written by
 //! 1.0.13 and earlier) still parse and are migrated to v3 at the
 //! first successful unlock.
@@ -1925,7 +1926,7 @@ impl VaultStore {
         let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.exists() {
             return Err(VaultError::Validation(
-                "A vault already exists next to the executable.".into(),
+                "A vault already exists in AetherVault's data folder.".into(),
             ));
         }
         // A previous vault erased or deleted wholesale can
@@ -2954,19 +2955,20 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the portable data directory: the folder containing the
-/// running executable. Vault, temp files and the throttle sidecar
-/// all live there — nothing is written to AppData, the registry, or
-/// the home directory.
+/// Folder containing the running executable.
 pub fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::install::exe_dir()
+}
+
+/// Folder the vault lives in: beside the exe for a portable
+/// copy, `%LOCALAPPDATA%\AetherVault` for a WinGet/Program
+/// Files copy (see `install`).
+pub fn data_dir() -> PathBuf {
+    crate::install::data_dir()
 }
 
 pub fn vault_path() -> PathBuf {
-    exe_dir().join("vault.dat")
+    data_dir().join("vault.dat")
 }
 
 #[cfg(test)]

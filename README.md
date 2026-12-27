@@ -2,7 +2,7 @@
   <img src="assets/icon.png" width="120" alt="AetherVault icon">
 </p>
 
-<h1 align="center">AetherVault — Offline Password Manager for Windows</h1>
+<h1 align="center">AetherVault</h1>
 
 <p align="center">
   A local-first password manager for Windows — one portable exe, no installer.<br>
@@ -11,17 +11,17 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/iK4w4/AetherVault/releases/latest"><img align="absmiddle" src="https://badgen.net/github/tag/iK4w4/AetherVault?label=release&amp;color=8b5cf6&amp;cache=3600" alt="Release"></a>
-  <img align="absmiddle" src="https://badgen.net/badge/platform/Windows%2010%20%2F%2011/333" alt="Platform">
-  <img align="absmiddle" src="https://badgen.net/badge/built%20with/Rust/007ec6" alt="Built with">
-  <img align="absmiddle" src="https://badgen.net/badge/exe%20size/12.3%20MB/22c55e" alt="Exe size">
-  <img align="absmiddle" src="https://badgen.net/badge/license/MIT/333" alt="License">
-  <a href="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml"><img align="absmiddle" src="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/iK4w4/AetherVault/releases/latest"><img src="https://img.shields.io/github/v/release/iK4w4/AetherVault" alt="Release"></a>
+  <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
+  <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
+  <img src="https://img.shields.io/badge/download_size-~12.3_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
+  <a href="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
 
 <p align="center">
-  <a href="https://t.me/iK4w4"><img align="absmiddle" src="https://badgen.net/badge/Telegram/%40iK4w4/26A5E4?icon=telegram" alt="Telegram"></a>
-  <a href="https://t.me/AskKawaBot"><img align="absmiddle" src="https://badgen.net/badge/Telegram%20Bot/%40AskKawaBot/26A5E4?icon=telegram" alt="Telegram Bot"></a>
+  <a href="https://t.me/iK4w4"><img src="https://img.shields.io/badge/Telegram-@iK4w4-26A5E4?logo=telegram&logoColor=white" alt="Telegram"></a>
+  <a href="https://t.me/AskKawaBot"><img src="https://img.shields.io/badge/Telegram_Bot-@AskKawaBot-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot"></a>
 </p>
 
 ## Screenshots
@@ -39,7 +39,10 @@
 
 Get `AetherVault.exe` from the
 [latest release](https://github.com/iK4w4/AetherVault/releases/latest)
-and run it. One file, no installer, no admin rights. It draws
+and run it. One file, no installer, no admin rights.
+Or install it with WinGet: `winget install --id iK4w4.AetherVault --exact`
+(a WinGet copy keeps its vault in `%LOCALAPPDATA%\AetherVault`
+and updates with `winget upgrade --id iK4w4.AetherVault --exact`). It draws
 with OpenGL, so it needs a normal Windows 10/11 graphics driver;
 a virtual machine on the Microsoft Basic Display Adapter may not
 be able to open it.
@@ -65,7 +68,7 @@ be able to open it.
 | **Appearance** | 17 color palettes (Classic plus 16), each in light and dark, plus interface zoom (80–150%) |
 | **System tray** | Hide to tray, lock, and quit from the tray menu |
 | **Updates** | GitHub update check on startup and once a day while the app stays open, on by default (turn automatic checks off in Settings, Security; a manual check still works when you click it); release notes first, install only on your click, download checked against the SHA-256 published with the GitHub release, previous version kept until the new version unlocks your vault and restored after repeated failed starts, vault file never touched |
-| **Portable** | One exe — atomic saves with a backup copy protect against interrupted writes, and if the main vault file is lost, the app can open the backup copy instead |
+| **Portable** | One exe — atomic saves with a backup copy protect against interrupted writes, and if the main vault file is lost, the app can open the backup copy instead; a WinGet or Program Files copy keeps its vault in `%LOCALAPPDATA%\AetherVault` so package updates and uninstalls cannot touch it |
 
 The interface is neumorphic and fully custom: no browser chrome,
 custom right-click menu, switches, sliders, and dropdowns.
@@ -75,8 +78,10 @@ custom right-click menu, switches, sliders, and dropdowns.
 1. Run `AetherVault.exe`.
 2. Create a master password. The recovery key is shown once —
    write it down somewhere safe.
-3. Your vault file (`vault.dat`) lives next to the exe. Keep the
-   exe in a folder you can write to, and back up `vault.dat`.
+3. Your vault file (`vault.dat`) lives next to the exe for a
+   portable copy, or in `%LOCALAPPDATA%\AetherVault` for a
+   WinGet copy. Keep a portable exe in a folder you can write
+   to, and back up `vault.dat` either way.
 4. Closing the window quits the app. **Hide to Tray** in the
    sidebar keeps it in the system tray instead.
 

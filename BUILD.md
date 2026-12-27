@@ -31,7 +31,10 @@ The audit command is the CI policy: any advisory warning fails,
 except the three documented allowances above (`zvariant`,
 `zbus_names` and `zvariant_derive`, unmaintained as standalone
 crates since they merged into zbus 6; they enter only through
-the Linux dependency graph, never the shipped Windows exe).
+the Linux dependency graph, never the shipped Windows exe),
+plus the one allowance in `.cargo/audit.toml`
+(RUSTSEC-2026-0724, zbus: in the lockfile only, compiled
+into neither target; the file carries the proof).
 CI runs the same checks on Windows and Linux, plus a release
 build whose exe version info must match `Cargo.toml`.
 
