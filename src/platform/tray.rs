@@ -62,6 +62,25 @@ pub(crate) fn tray_title() -> String {
 #[cfg(windows)]
 pub(crate) const WM_TRAY_POKE: u32 = 0x8000 + 5;
 
+/// Whether an internal tray message (show/hide/quit the
+/// icon, quit the tray thread) is really from this process.
+/// Those messages are plain WM_APP+n to a window any
+/// same-desktop process can find by class/title, so without
+/// a check another process could post WM_APP+4 and kill
+/// the tray thread — stranding a hidden window with no
+/// icon — or hide/show the icon at will. The UI thread
+/// carries a per-process random token in wParam; only an
+/// exact match is honoured. The shell callback and the
+/// second-instance poke cannot carry the token (Explorer /
+/// another process sends them) and stay unauthenticated:
+/// they can only show the window or open the menu, which a
+/// same-session process could do directly anyway, and the
+/// menu's Lock/Quit still need the user's own click.
+#[cfg(any(windows, test))]
+fn internal_msg_authorized(wparam: usize, token: usize) -> bool {
+    token != 0 && wparam == token
+}
+
 #[cfg(windows)]
 mod win {
     use std::cell::Cell;
@@ -96,11 +115,14 @@ mod win {
 
     /// Shell callback: clicks on the icon arrive here.
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
-    /// UI thread → tray thread: add the icon (sent, result returned).
+    /// UI thread → tray thread: add the icon (sent, result
+    /// returned). wParam carries the internal-message token
+    /// (see `super::internal_msg_authorized`).
     const WM_TRAY_SHOW: u32 = WM_APP + 2;
-    /// UI thread → tray thread: remove the icon (posted).
+    /// UI thread → tray thread: remove the icon. Token in wParam.
     const WM_TRAY_HIDE: u32 = WM_APP + 3;
-    /// UI thread → tray thread: remove the icon and exit (posted).
+    /// UI thread → tray thread: remove the icon and exit.
+    /// Token in wParam.
     const WM_TRAY_QUIT: u32 = WM_APP + 4;
     /// Second instance → tray thread: show the app window.
     const WM_TRAY_POKE: u32 = super::WM_TRAY_POKE;
@@ -139,6 +161,10 @@ mod win {
         /// failed NIM_ADD/NIM_DELETE or an Explorer restart
         /// cannot leave the icon desynced from the window.
         desired_visible: AtomicBool,
+        /// Per-process random token the UI thread puts in
+        /// wParam of internal show/hide/quit messages; the
+        /// tray thread ignores those messages without it.
+        token: usize,
     }
 
     /// Tray-thread-only state. Reached from the window procedure via
@@ -201,6 +227,9 @@ mod win {
                 hwnd: AtomicUsize::new(0),
                 failed: AtomicBool::new(false),
                 desired_visible: AtomicBool::new(false),
+                // Never zero: zero is what an unauthenticated
+                // sender posts by default.
+                token: (u64::from_le_bytes(crate::crypto::random_bytes::<8>()) | 1) as usize,
             });
             let thread_shared = shared.clone();
             let thread_events = events.clone();
@@ -247,7 +276,7 @@ mod win {
                 SendMessageTimeoutW(
                     hwnd as HWND,
                     WM_TRAY_SHOW,
-                    0,
+                    self.shared.token,
                     0,
                     SMTO_ABORTIFHUNG,
                     2000,
@@ -260,8 +289,8 @@ mod win {
                 // timer: drop the desired state and clean up
                 // any partial add.
                 self.shared.desired_visible.store(false, Ordering::SeqCst);
-                // SAFETY: posted to our own tray window; no payload.
-                unsafe { PostMessageW(hwnd as HWND, WM_TRAY_HIDE, 0, 0) };
+                // SAFETY: posted to our own tray window; token in wParam.
+                unsafe { PostMessageW(hwnd as HWND, WM_TRAY_HIDE, self.shared.token, 0) };
                 let msg = if sent == 0 {
                     format!("tray thread did not answer (error {})", unsafe {
                         GetLastError()
@@ -293,7 +322,7 @@ mod win {
                 SendMessageTimeoutW(
                     hwnd as HWND,
                     WM_TRAY_HIDE,
-                    0,
+                    self.shared.token,
                     0,
                     SMTO_ABORTIFHUNG,
                     2000,
@@ -314,11 +343,11 @@ mod win {
             self.shared.desired_visible.store(false, Ordering::SeqCst);
             let hwnd = self.shared.hwnd.load(Ordering::SeqCst);
             if hwnd != 0 {
-                // SAFETY: posted to our own tray window; no payload.
+                // SAFETY: posted to our own tray window; token in wParam.
                 // The thread removes the icon, destroys its window
                 // and exits. If the process ends first, Explorer
                 // drops the icon of a dead process on its own.
-                unsafe { PostMessageW(hwnd as HWND, WM_TRAY_QUIT, 0, 0) };
+                unsafe { PostMessageW(hwnd as HWND, WM_TRAY_QUIT, self.shared.token, 0) };
             }
         }
     }
@@ -511,6 +540,14 @@ mod win {
                 reconcile(&state, hwnd);
                 0
             }
+            // Internal messages without this process's token
+            // are dropped silently (no log: a forged-message
+            // flood must not become a log flood). Returning 0
+            // for a forged SHOW also fails the sender's
+            // result check exactly like a failed add.
+            WM_TRAY_SHOW if !super::internal_msg_authorized(wparam, state.shared.token) => 0,
+            WM_TRAY_HIDE if !super::internal_msg_authorized(wparam, state.shared.token) => 0,
+            WM_TRAY_QUIT if !super::internal_msg_authorized(wparam, state.shared.token) => 0,
             WM_TRAY_SHOW => {
                 state.shared.desired_visible.store(true, Ordering::SeqCst);
                 state.reconcile_attempts.set(0);
@@ -1020,7 +1057,21 @@ impl Tray {
 
 #[cfg(test)]
 mod tests {
-    use super::tray_names;
+    use super::{internal_msg_authorized, tray_names};
+
+    #[test]
+    fn internal_tray_messages_need_the_process_token() {
+        // Regression: WM_APP+2/3/4 (show/hide icon, quit
+        // tray thread) were honoured from any sender that
+        // found the tray window by class/title.
+        assert!(internal_msg_authorized(0x1234, 0x1234));
+        assert!(!internal_msg_authorized(0, 0x1234), "default wParam");
+        assert!(!internal_msg_authorized(0x1235, 0x1234), "wrong token");
+        assert!(
+            !internal_msg_authorized(0, 0),
+            "zero token never authorizes"
+        );
+    }
 
     #[test]
     fn tray_names_carry_the_folder_hash() {

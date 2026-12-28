@@ -4,6 +4,7 @@
 //! dialog instead of growing the page.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Id, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 use serde_json::Value;
@@ -135,6 +136,23 @@ enum Verify {
 /// Which check ran, and the recovery key it may have produced.
 type VerifyResult = (Verify, Result<Option<Zeroizing<String>>, String>);
 
+/// How long a passed backup re-auth stays good. Backup is the
+/// one verified flow with a second form after the check (choose
+/// a backup password), so without a deadline the check could be
+/// passed, the form left open, and the export finished much
+/// later by whoever sat down next — the re-auth would prove
+/// nothing about who exported. Five minutes is ample to type a
+/// new password twice; after it the form closes (wiping what
+/// was typed) and the check runs again. Submitting inside the
+/// window is what counts: the Argon2 job and the file picker
+/// that follow a timely submit are not cut off mid-flight.
+const BACKUP_REAUTH_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// Fail closed: no recorded check is an expired check.
+fn backup_reauth_expired(verified_at: Option<Instant>, now: Instant) -> bool {
+    verified_at.is_none_or(|at| now.duration_since(at) >= BACKUP_REAUTH_WINDOW)
+}
+
 #[derive(Default)]
 pub struct SettingsState {
     pw_form: Option<PwForm>,
@@ -142,6 +160,8 @@ pub struct SettingsState {
     verify: Option<(Verify, CredentialState)>,
     verify_job: Job<VerifyResult>,
     export: Option<PwForm>,
+    /// When the backup re-auth passed; see BACKUP_REAUTH_WINDOW.
+    export_verified_at: Option<Instant>,
     export_job: Job<Result<String, String>>,
     restore: Option<Restore>,
     restore_job: Job<Result<Value, String>>,
@@ -1050,7 +1070,7 @@ fn backup(
         th,
         Icon::TriangleAlert,
         "Erase Local Vault",
-        "Permanently deletes your vault and everything in it from this computer.",
+        "Permanently deletes your vault and everything in it from this computer, including a copy beside the app that opens with the same password or recovery key.",
         102.0,
         |ui| {
             if Button::new("Erase…")
@@ -1206,6 +1226,9 @@ fn poll(st: &mut SettingsState, entries: &[VaultEntry], svc: &Service) -> Option
                     c.clear();
                 }
                 st.verify = None;
+                if which == Verify::Backup {
+                    st.export_verified_at = Some(Instant::now());
+                }
                 match which {
                     Verify::Rotate => {
                         st.slot_info = None;
@@ -1242,6 +1265,7 @@ fn poll(st: &mut SettingsState, entries: &[VaultEntry], svc: &Service) -> Option
                     f.wipe();
                 }
                 st.export = None;
+                st.export_verified_at = None;
                 let picked = match files::save_outcome(
                     "Save backup",
                     &files::Filter {
@@ -1510,7 +1534,7 @@ fn dialogs_layer(
             Verify::Rotate => CredentialSpec { id: "verify-rotate", title: "Enter Your Master Password", description: "Enter your master password before making a new recovery key. Your old key will stop working.", action_label: "Generate Key", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
             Verify::Backup => CredentialSpec { id: "verify-backup", title: "Enter Your Master Password", description: "Enter your master password before saving an encrypted backup of every entry.", action_label: "Continue", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
             Verify::Csv => CredentialSpec { id: "verify-csv", title: "Enter Your Master Password", description: "Enter your master password to export every entry as a plain CSV file that anyone can read.", action_label: "Export CSV", allow_recovery: via_recovery, prefer_recovery: via_recovery, destructive: false },
-            Verify::Erase => CredentialSpec { id: "verify-erase", title: "Erase Local Vault?", description: "This permanently deletes your vault and everything in it from this computer. Save a backup first if you want to keep your data. Enter your master password or recovery key to prove this vault is yours.", action_label: "Erase Everything", allow_recovery: true, prefer_recovery: via_recovery, destructive: true },
+            Verify::Erase => CredentialSpec { id: "verify-erase", title: "Erase Local Vault?", description: "This permanently deletes your vault and everything in it from this computer, including a copy beside the app that opens with the same password or recovery key. A copy that does not open with it is kept and will not be restored automatically. Save a backup first if you want to keep your data. Enter your master password or recovery key to prove this vault is yours.", action_label: "Erase Everything", allow_recovery: true, prefer_recovery: via_recovery, destructive: true },
         };
         match dialogs::credential(ctx, th, cred, &spec) {
             CredentialOutcome::Cancel => st.verify = None,
@@ -1548,7 +1572,31 @@ fn dialogs_layer(
             CredentialOutcome::Pending => {}
         }
     }
-    // Export encrypted backup.
+    // Export encrypted backup. The re-auth that opened this
+    // form expires (see BACKUP_REAUTH_WINDOW): an expired form
+    // closes, wipes what was typed, and the check runs again
+    // with the reason on it. A submit already in flight (busy)
+    // was made inside the window and finishes.
+    if st.export.is_some() && !st.export_job.busy() {
+        let now = Instant::now();
+        if backup_reauth_expired(st.export_verified_at, now) {
+            if let Some(f) = st.export.as_mut() {
+                f.wipe();
+            }
+            st.export = None;
+            st.export_verified_at = None;
+            let cred = CredentialState {
+                error: "That check expired, so nothing was exported. Enter your master password again to continue."
+                    .into(),
+                ..CredentialState::default()
+            };
+            st.verify = Some((Verify::Backup, cred));
+        } else if let Some(at) = st.export_verified_at {
+            // Wake at the deadline even if the user sits idle,
+            // so the form never outlives its check on screen.
+            ctx.request_repaint_after(BACKUP_REAUTH_WINDOW - now.duration_since(at));
+        }
+    }
     if let Some(f) = st.export.as_mut() {
         let busy = st.export_job.busy();
         let mut submit = false;
@@ -1631,6 +1679,7 @@ fn dialogs_layer(
                 f.wipe();
             }
             st.export = None;
+            st.export_verified_at = None;
         }
     }
     // Restore (merge) from a backup.
@@ -2095,6 +2144,22 @@ mod tests {
             "description: \"Enter your master password before saving an encrypted ",
             "backup of every entry.\""
         )));
+    }
+
+    #[test]
+    fn backup_reauth_expires_and_fails_closed() {
+        let now = Instant::now();
+        assert!(backup_reauth_expired(None, now), "no check, no export");
+        assert!(!backup_reauth_expired(Some(now), now));
+        assert!(!backup_reauth_expired(
+            Some(now - BACKUP_REAUTH_WINDOW + Duration::from_secs(1)),
+            now
+        ));
+        assert!(backup_reauth_expired(Some(now - BACKUP_REAUTH_WINDOW), now));
+        assert!(backup_reauth_expired(
+            Some(now - Duration::from_secs(3600)),
+            now
+        ));
     }
 
     #[test]

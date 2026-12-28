@@ -14,6 +14,16 @@
 //! (`aethervault-export-v2` || salt). The v1 format — no stored
 //! parameters, AAD `aethervault-export-v1`, parameters pinned to
 //! `KdfParams::LEGACY` — imports forever.
+//!
+//! `exportedAt` sits outside the ciphertext, so on its own it
+//! proves nothing: anyone can edit an old backup's date to
+//! look new and resurrect entries the user deleted since.
+//! New exports therefore also carry the same timestamp inside
+//! the encrypted payload (`aevBackupExportedAt`, stripped on
+//! import); import refuses a file whose outer date does not
+//! match the authenticated inner one. Backups written before
+//! this carry no inner copy and still import — their outer
+//! date simply stays unproven, as it always was.
 //! The payload is the interface's `VaultPayload` JSON (opaque here),
 //! validated on import to be an object with an `entries` array.
 //! No canary field is stored in the payload — the AEAD tag is the
@@ -48,6 +58,9 @@ pub const BACKUP_FORMAT: &str = "aev-backup-v1";
 pub const BACKUP_FORMAT_V2: &str = "aev-backup-v2";
 const EXPORT_AAD: &[u8] = b"aethervault-export-v1";
 const EXPORT_AAD_V2: &[u8] = b"aethervault-export-v2";
+/// Payload key holding the authenticated copy of `exportedAt`
+/// (see module docs). Stripped on import, never stored.
+const EXPORTED_AT_KEY: &str = "aevBackupExportedAt";
 
 #[derive(Serialize, Deserialize)]
 struct BackupKdf {
@@ -94,6 +107,15 @@ pub fn iso8601_utc(unix_secs: i64) -> String {
 /// Encrypt the plaintext payload JSON under the backup password.
 /// Returns the backup document as a JSON string.
 pub fn export_backup(payload_json: &str, password: &str) -> Result<String> {
+    // Derive from (and judge) the NFKC form, like the master
+    // password: the same backup password typed in an equivalent
+    // Unicode form must restore the backup. Import also tries
+    // the raw form, so backups written before normalization
+    // still open with their exact password — the backup is the
+    // rescue path and must never be the thing normalization
+    // breaks.
+    let normalized = crypto::normalize_credential(password);
+    let password: &str = &normalized;
     // Same floor as the master password: 8-character minimum,
     // no breached passwords. The backup file is self-contained
     // and attacked offline at Argon2id speed, so a common
@@ -131,14 +153,35 @@ pub fn export_backup(payload_json: &str, password: &str) -> Result<String> {
     let params = crypto::KdfParams::DEFAULT;
     let salt = crypto::random_bytes::<{ crypto::SALT_LEN }>();
     let kek = crypto::derive_kek(password, &salt, &params)?;
-    let json = Zeroizing::new(payload_json.as_bytes().to_vec());
+    let exported_at = iso8601_utc(crate::vault::now_unix());
+    // Authenticated copy of the export date inside the
+    // payload (see module docs). A payload that is not a
+    // JSON object is encrypted as-is; import rejects it
+    // there, as before.
+    let json = Zeroizing::new(
+        match serde_json::from_str::<serde_json::Value>(payload_json) {
+            Ok(serde_json::Value::Object(mut map)) => {
+                map.insert(
+                    EXPORTED_AT_KEY.to_string(),
+                    serde_json::Value::String(exported_at.clone()),
+                );
+                let mut value = serde_json::Value::Object(map);
+                let mut text = Zeroizing::new(
+                    serde_json::to_string(&value).unwrap_or_else(|_| payload_json.to_string()),
+                );
+                crate::vault::wipe_json_value(&mut value);
+                std::mem::take(&mut *text).into_bytes()
+            }
+            _ => payload_json.as_bytes().to_vec(),
+        },
+    );
     let mut aad = EXPORT_AAD_V2.to_vec();
     aad.extend_from_slice(&salt);
     let (nonce, ct) = crypto::encrypt(&kek, &json, &aad)?;
     let doc = BackupDoc {
         app: BACKUP_APP.to_string(),
         format: BACKUP_FORMAT_V2.to_string(),
-        exported_at: iso8601_utc(crate::vault::now_unix()),
+        exported_at,
         salt: STANDARD.encode(salt),
         iv: STANDARD.encode(nonce),
         ciphertext: STANDARD.encode(ct),
@@ -235,12 +278,42 @@ pub(crate) fn import_backup_classified(
     } else {
         (crypto::KdfParams::LEGACY, EXPORT_AAD.to_vec())
     };
-    let kek = crypto::derive_kek(password, &salt, &params).map_err(|_| wrong_or_corrupt())?;
-    // The one credential verdict in this function: the password
-    // was derived and the AEAD tag either verifies or it doesn't.
-    let pt = crypto::decrypt(&kek, &nonce, &ct, &aad).map_err(|_| ImportFailure::Credential)?;
+    // NFKC first (what new backups derive from); on an AEAD
+    // failure with a password whose raw form differs, retry the
+    // raw form — a backup written before normalization holds
+    // that form and must still restore with its exact password.
+    // The credential verdict is rendered only after every form
+    // that could legitimately open the file has been judged.
+    let normalized = crypto::normalize_credential(password);
+    let try_form = |form: &str| -> std::result::Result<Zeroizing<Vec<u8>>, ImportFailure> {
+        let kek = crypto::derive_kek(form, &salt, &params).map_err(|_| wrong_or_corrupt())?;
+        crypto::decrypt(&kek, &nonce, &ct, &aad).map_err(|_| ImportFailure::Credential)
+    };
+    let pt = match try_form(&normalized) {
+        Ok(pt) => pt,
+        Err(ImportFailure::Credential) if normalized.as_str() != password => try_form(password)?,
+        Err(e) => return Err(e),
+    };
     let mut payload: serde_json::Value =
         serde_json::from_slice(&pt).map_err(|_| wrong_or_corrupt())?;
+    // Authenticated export date (see module docs): when the
+    // payload carries the inner copy, the outer `exportedAt`
+    // must match it exactly — an edited outer date is a
+    // tampered file, refused with the same plain message.
+    // The key is stripped either way; it is never stored.
+    // Older backups carry no inner copy and import as before.
+    let mut exported_at_ok = true;
+    if let Some(map) = payload.as_object_mut() {
+        if let Some(inner) = map.remove(EXPORTED_AT_KEY) {
+            exported_at_ok = inner.as_str() == Some(doc.exported_at.as_str());
+            let mut inner = inner;
+            crate::vault::wipe_json_value(&mut inner);
+        }
+    }
+    if !exported_at_ok {
+        crate::vault::wipe_json_value(&mut payload);
+        return Err(wrong_or_corrupt());
+    }
     // the parsed payload is a full plaintext copy — wipe it
     // on every path (bad shape, serialize failure, success)
     // instead of dropping it un-wiped. The returned string is
@@ -332,6 +405,52 @@ mod tests {
         assert!(import_backup(&bad_payload, "export passphrase 42!").is_err());
     }
 
+    #[test]
+    fn edited_exported_at_is_refused_and_inner_copy_is_stripped() {
+        let doc = export_backup(r#"{"entries":[]}"#, "export passphrase 42!").expect("export");
+        // Round trip: the authenticated inner copy never
+        // reaches the caller (it would otherwise be stored
+        // in the vault payload's rest forever).
+        let back = import_backup(&doc, "export passphrase 42!").expect("import");
+        assert!(!back.contains(EXPORTED_AT_KEY), "{back}");
+        // Editing the plaintext date to make an old backup
+        // look new is tampering: refused, same plain message,
+        // and structural (no password verdict was rendered
+        // against a date check — the password was right).
+        let mut v: serde_json::Value = serde_json::from_str(&doc).expect("doc json");
+        v["exportedAt"] = serde_json::json!("2099-01-01T00:00:00Z");
+        let tampered = serde_json::to_string(&v).expect("reserialize");
+        assert!(matches!(
+            import_backup_classified(&tampered, "export passphrase 42!"),
+            Err(ImportFailure::Structural)
+        ));
+        let err = import_backup(&tampered, "export passphrase 42!").expect_err("tampered");
+        assert_eq!(
+            err.to_string(),
+            "Incorrect backup password or corrupted backup file."
+        );
+        // A v2 backup written before the inner copy existed
+        // (crafted here with the legacy AAD shape and no
+        // inner key) still imports: compat is preserved,
+        // its outer date just stays unproven.
+        let salt = crypto::random_bytes::<{ crypto::SALT_LEN }>();
+        let kek = crypto::derive_kek("export passphrase 42!", &salt, &crypto::KdfParams::DEFAULT)
+            .expect("derive");
+        let mut aad = EXPORT_AAD_V2.to_vec();
+        aad.extend_from_slice(&salt);
+        let (nonce, ct) = crypto::encrypt(&kek, br#"{"entries":[]}"#, &aad).expect("encrypt");
+        let old = serde_json::json!({
+            "app": BACKUP_APP,
+            "format": BACKUP_FORMAT_V2,
+            "exportedAt": "2020-01-01T00:00:00Z",
+            "salt": STANDARD.encode(salt),
+            "iv": STANDARD.encode(nonce),
+            "ciphertext": STANDARD.encode(ct),
+            "kdf": {"mKib": 65_536, "t": 3, "p": 4},
+        });
+        assert!(import_backup(&old.to_string(), "export passphrase 42!").is_ok());
+    }
+
     /// Frozen fixture: a real aev-backup-v1 document produced by
     /// the 1.0.13 code (password "backup passphrase 42!"). It must
     /// import forever — v1 is pinned to the legacy KDF profile.
@@ -398,6 +517,42 @@ mod tests {
         // credential verdict.
         assert!(matches!(
             import_backup_classified(&doc, "wrong export passphrase"),
+            Err(ImportFailure::Credential)
+        ));
+    }
+
+    #[test]
+    fn nfkc_backup_forms_and_legacy_raw_backup_open() {
+        let decomposed = "cafe\u{301} \u{ff11}\u{ff12}\u{ff13} passphrase!";
+        let composed = "caf\u{e9} 123 passphrase!";
+        let doc = export_backup(r#"{"entries":[]}"#, decomposed).expect("export");
+        assert!(import_backup(&doc, composed).is_ok(), "composed restores");
+        assert!(import_backup(&doc, decomposed).is_ok());
+        // A pre-normalization backup derived from the RAW form:
+        // exact form still restores it (the rescue path), and a
+        // wrong non-NFKC guess is a credential verdict.
+        let mut v: serde_json::Value = serde_json::from_str(&doc).expect("doc json");
+        let salt_b = STANDARD.decode(v["salt"].as_str().unwrap()).unwrap();
+        let mut salt = [0u8; crypto::SALT_LEN];
+        salt.copy_from_slice(&salt_b);
+        let params = crypto::KdfParams {
+            m_kib: v["kdf"]["mKib"].as_u64().unwrap() as u32,
+            t: v["kdf"]["t"].as_u64().unwrap() as u32,
+            p: v["kdf"]["p"].as_u64().unwrap() as u32,
+        };
+        let kek = crypto::derive_kek(decomposed, &salt, &params).expect("kek");
+        let mut aad = EXPORT_AAD_V2.to_vec();
+        aad.extend_from_slice(&salt);
+        let (nonce, ct) = crypto::encrypt(&kek, br#"{"entries":[]}"#, &aad).expect("encrypt");
+        v["iv"] = serde_json::json!(STANDARD.encode(nonce));
+        v["ciphertext"] = serde_json::json!(STANDARD.encode(ct));
+        let legacy = serde_json::to_string(&v).expect("legacy doc");
+        assert!(
+            import_backup(&legacy, decomposed).is_ok(),
+            "raw legacy opens"
+        );
+        assert!(matches!(
+            import_backup_classified(&legacy, "cafe\u{301} wrong passphrase!"),
             Err(ImportFailure::Credential)
         ));
     }

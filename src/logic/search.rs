@@ -3,7 +3,12 @@
 //! folded, Arabic yeh/kaf unified with Persian, Arabic-Indic and
 //! Persian digits folded. Never indexes what the UI keeps masked:
 //! passwords, TOTP secrets, hidden custom-field values, CVV/PIN,
-//! identity numbers, full card numbers (last 4 only).
+//! identity numbers, full card numbers (last 4 only). A custom
+//! field whose label names a secret is treated as masked even
+//! when its hidden flag is off (the editor lets that happen; the
+//! importers already force such fields hidden), and a custom
+//! value that is a URL — by label or by shape — indexes its host
+//! only, never the path/query a reset link carries.
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -313,19 +318,105 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     }
     for f in &e.custom_fields {
         add!(&f.label, 2);
-        if !f.hidden {
-            if f.label.starts_with("Additional URL") {
-                // Same rule as the entry URL: host only, never
-                // the path/query a reset link carries.
-                if let Some(host) = super::audit::normalize_domain(&f.value) {
-                    add!(&host, 1);
-                }
-            } else {
-                add!(&f.value, 1);
+        if f.hidden || crate::import::is_sensitive_label(&f.label) {
+            // Masked, or labelled as a secret whatever the flag
+            // says: the label stays searchable, the value never
+            // enters the index.
+            continue;
+        }
+        if url_like_label(&f.label) || value_looks_like_url(&f.value) {
+            // Same rule as the entry URL: host only, never the
+            // path/query a reset link carries. The old check
+            // matched only the exact "Additional URL" prefix, so
+            // "additional url", "Website", "Reset link" — and a
+            // URL pasted under any other label — indexed whole.
+            if let Some(host) = super::audit::normalize_domain(f.value.trim()) {
+                add!(&host, 1);
             }
+        } else {
+            add!(&f.value, 1);
         }
     }
     Indexed(fields)
+}
+
+/// A custom-field label that says the value is a link, in any
+/// spelling the importers or the editor produce ("Additional
+/// URL 2", "website_url", "Reset Link", …). Token-based, like
+/// the sensitive-label judge, so "curly" is not a URL.
+fn url_like_label(label: &str) -> bool {
+    normalize(label)
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|t| {
+            matches!(
+                t,
+                "url"
+                    | "urls"
+                    | "uri"
+                    | "link"
+                    | "links"
+                    | "website"
+                    | "webpage"
+                    | "homepage"
+                    | "site"
+            )
+        })
+}
+
+/// A custom value that is a URL by shape, whatever its label:
+/// a scheme, a protocol-relative or www. start, an opaque
+/// scheme body (otpauth:, mailto:), or a bare host carrying a
+/// path/query/fragment. Such a value indexes host-only (or
+/// nothing, for opaque schemes) instead of whole.
+fn value_looks_like_url(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = v.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("//")
+        || lower.starts_with("\\\\")
+        || lower.starts_with("www.")
+    {
+        return true;
+    }
+    // scheme:body with no authority — an opaque URI whose body
+    // can be a secret. A host:port is not a scheme.
+    if let Some(colon) = v.find(':') {
+        let scheme = &v[..colon];
+        let after = &v[colon + 1..];
+        let scheme_shaped = scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        let port_like = {
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0
+                && after[digits..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| matches!(c, '/' | '\\' | '?' | '#'))
+        };
+        if scheme_shaped && !port_like {
+            return true;
+        }
+    }
+    // Bare host with a path, query or fragment
+    // ("example.com/reset?t=…"): a dot before the first
+    // delimiter, and a query/fragment or userinfo present —
+    // a plain "docs/readme" path stays searchable text.
+    let first_delim = v.find(['/', '\\', '?', '#']);
+    match first_delim {
+        Some(i) => {
+            let head = &v[..i];
+            head.contains('.') && (v[i..].contains(['?', '#']) || head.contains('@'))
+        }
+        None => false,
+    }
 }
 
 fn score(fields: &Indexed, tokens: &[String]) -> Option<u32> {
@@ -562,6 +653,57 @@ mod tests {
         });
         assert!(run(std::slice::from_ref(&card), "4111111111111111").is_empty());
         assert_eq!(run(std::slice::from_ref(&card), "1111").len(), 1);
+    }
+
+    #[test]
+    fn custom_url_and_sensitive_label_values_never_index_whole() {
+        let field = |id: &str, label: &str, value: &str| CustomField {
+            id: id.into(),
+            label: label.into(),
+            value: value.into(),
+            hidden: false,
+            rest: Default::default(),
+        };
+        // URL by label, in spellings the old exact-prefix check
+        // missed; URL by shape under an innocent label; a
+        // sensitive label with the hidden flag off. None may
+        // index its secret part; hosts and labels still match.
+        let e = entry(|e| {
+            e.custom_fields = vec![
+                field("1", "additional url", "https://a.example/reset/TOK1"),
+                field("2", "Website", "https://b.example/x?t=TOK2"),
+                field("3", "Reset link", "c.example/reset?t=TOK3"),
+                field("4", "Homepage", "www.d.example/p#TOK4"),
+                field("5", "Note", "https://e.example/reset/TOK5"),
+                field("6", "Mirror", "otpauth://totp/x?secret=TOK6"),
+                field("7", "Recovery code", "TOK7-plain"),
+                field("8", "api_key", "TOK8plain"),
+                field("9", "Nickname", "sunnyvale"),
+            ];
+        });
+        for secret in [
+            "tok1",
+            "tok2",
+            "tok3",
+            "tok4",
+            "tok5",
+            "tok6",
+            "tok7",
+            "tok8plain",
+        ] {
+            assert!(run(std::slice::from_ref(&e), secret).is_empty(), "{secret}");
+        }
+        for host in [
+            "a.example",
+            "b.example",
+            "c.example",
+            "d.example",
+            "e.example",
+        ] {
+            assert_eq!(run(std::slice::from_ref(&e), host).len(), 1, "{host}");
+        }
+        assert_eq!(run(std::slice::from_ref(&e), "recovery").len(), 1);
+        assert_eq!(run(std::slice::from_ref(&e), "sunnyvale").len(), 1);
     }
 
     #[test]

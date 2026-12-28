@@ -117,6 +117,12 @@ static TEST_FAIL_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 #[cfg(test)]
 static TEST_REAP_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Test seam: reaper threads currently alive (each holds
+/// its own copy of the secret), so the post-lock stand-down
+/// regression can prove the holder actually went away.
+#[cfg(test)]
+static TEST_LIVE_REAPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Copies/clears currently writing the clipboard. The reaper and
 /// the lock/exit sweep must not judge (or wipe) the clipboard
 /// while a copy is in flight: with a same-value re-copy, the
@@ -492,10 +498,11 @@ pub fn read_clipboard_text() -> Result<String> {
 
 /// Drop tracking for `expected`, but only while `gen` is still
 /// the current generation: a newer copy (even of the same
-/// value) owns the tracking slot now.
-fn untrack_if_current(expected: &[u8], gen: u64) {
+/// value) owns the tracking slot now. True when this call
+/// actually removed the tracking.
+fn untrack_if_current(expected: &[u8], gen: u64) -> bool {
     if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
-        return;
+        return false;
     }
     if let Ok(mut last) = LAST_SECRET.lock() {
         let matches = last
@@ -504,8 +511,29 @@ fn untrack_if_current(expected: &[u8], gen: u64) {
             .unwrap_or(false);
         if matches {
             *last = None;
+            return true;
         }
     }
+    false
+}
+
+/// Stand down every reaper of generation `gen` once the
+/// secret is conclusively off the clipboard and untracked.
+/// Without this, a successful lock sweep left the TTL
+/// reaper (and any retry sibling) holding its own copy of
+/// the secret in memory for the rest of the TTL — up to
+/// the 3600 s clamp — long after the vault locked. The
+/// CAS only fires while `gen` is still current, so a newer
+/// copy's reaper is never stood down by a stale sweep;
+/// stood-down reapers wake within their 50 ms sleep slice
+/// and drop (zeroize) their copy.
+fn stand_down_reapers(gen: u64) {
+    let _ = LAST_GEN.compare_exchange(
+        gen,
+        gen.wrapping_add(1),
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
 }
 
 /// Delay before retry `attempt` (0-based) of a failed sweep:
@@ -577,6 +605,17 @@ fn sleep_unless_superseded(gen: u64, delay: Duration) {
 /// and never gives up: a clear failure or an unreadable
 /// clipboard keeps the tracking and retries with backoff.
 fn reap(expected: Zeroizing<String>, gen: u64, first_delay: Duration) {
+    #[cfg(test)]
+    let _live = {
+        struct LiveGuard;
+        impl Drop for LiveGuard {
+            fn drop(&mut self) {
+                TEST_LIVE_REAPERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        TEST_LIVE_REAPERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        LiveGuard
+    };
     sleep_unless_superseded(gen, first_delay);
     let mut attempt: u32 = 0;
     loop {
@@ -602,13 +641,17 @@ fn reap(expected: Zeroizing<String>, gen: u64, first_delay: Duration) {
                     continue;
                 }
                 if clip_clear() {
-                    untrack_if_current(expected.as_bytes(), gen);
+                    if untrack_if_current(expected.as_bytes(), gen) {
+                        stand_down_reapers(gen);
+                    }
                     return;
                 }
                 crate::log::line("clipboard clear failed; secret still tracked, retrying");
             }
             Holds::No => {
-                untrack_if_current(expected.as_bytes(), gen);
+                if untrack_if_current(expected.as_bytes(), gen) {
+                    stand_down_reapers(gen);
+                }
                 return;
             }
             Holds::Unknown => {
@@ -739,11 +782,15 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
         // lock/exit/final sweep.
         match clipboard_holds_state(secret.as_bytes()) {
             Holds::Yes => {
-                if clip_clear() {
-                    untrack_if_current(secret.as_bytes(), gen);
+                if clip_clear() && untrack_if_current(secret.as_bytes(), gen) {
+                    stand_down_reapers(gen);
                 }
             }
-            Holds::No => untrack_if_current(secret.as_bytes(), gen),
+            Holds::No => {
+                if untrack_if_current(secret.as_bytes(), gen) {
+                    stand_down_reapers(gen);
+                }
+            }
             Holds::Unknown => {}
         }
         return Err(VaultError::Clipboard(
@@ -906,7 +953,9 @@ fn clear_tracked_secret_inner(final_sweep: bool, expected: Option<&str>) {
                     continue;
                 }
                 if clip_clear() {
-                    untrack_if_current(tracked.as_bytes(), gen);
+                    if untrack_if_current(tracked.as_bytes(), gen) {
+                        stand_down_reapers(gen);
+                    }
                 } else {
                     // Keep tracking and retry via the reaper:
                     // dropping it here would strand the secret
@@ -922,7 +971,9 @@ fn clear_tracked_secret_inner(final_sweep: bool, expected: Option<&str>) {
                 return;
             }
             Holds::No => {
-                untrack_if_current(tracked.as_bytes(), gen);
+                if untrack_if_current(tracked.as_bytes(), gen) {
+                    stand_down_reapers(gen);
+                }
                 return;
             }
             Holds::Unknown => {
@@ -1054,6 +1105,38 @@ mod tests {
         assert_eq!(clip_now().as_deref(), Some("persist-placeholder"));
         clear_tracked_secret();
         assert_eq!(clip_now().as_deref(), Some("persist-placeholder"));
+    }
+
+    #[test]
+    fn lock_sweep_stands_down_the_reaper_holding_the_secret() {
+        // Regression: a successful lock sweep untracked the
+        // secret but left the TTL reaper thread holding its
+        // own copy for the rest of the TTL (up to 3600 s),
+        // long after the vault locked.
+        let _g = lock_tests();
+        reset();
+        let live = || TEST_LIVE_REAPERS.load(std::sync::atomic::Ordering::SeqCst);
+        let wait_live = |want: usize| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while live() != want {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "live reapers stuck at {}, wanted {want}",
+                    live()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_live(0);
+        copy_secret("held-placeholder", Duration::from_secs(60)).unwrap();
+        wait_live(1);
+        // The lock sweep clears and untracks...
+        clear_tracked_secret();
+        assert_eq!(clip_now(), None);
+        assert!(LAST_SECRET.lock().unwrap().is_none());
+        // ...and the reaper drops its copy promptly instead
+        // of sleeping out the 60 s TTL with it.
+        wait_live(0);
     }
 
     #[test]

@@ -39,7 +39,16 @@ roll it back. A copy installed with WinGet never replaces
 its own exe: it only checks, and `winget upgrade` installs
 the new version; its vault lives in
 `%LOCALAPPDATA%\AetherVault`, outside the folder WinGet
-manages.
+manages. A vault found beside the exe is copied there once,
+byte for byte, with the original kept; erasing the vault
+removes that original too when the same password or recovery
+key proves it, and a copy that cannot be proven is kept but
+never restored automatically.
+
+Release 2.3.4:
+
+- Size: 12,465,152 bytes
+- SHA-256: `2390c60bd9759db56616c52296043efb9307bcce9598804f633aeef4a035d06d`
 
 Release 2.3.3:
 
@@ -157,7 +166,7 @@ change the master key that encrypts your entries: the same
 key is only re-locked under the new credential, and the
 entries are not re-encrypted under a new key. The old
 credential stops opening the current files, including the
-backup copy beside the app. But anyone holding an older copy
+backup copy in the vault folder. But anyone holding an older copy
 of `vault.dat` plus the credential that was current when
 that copy was made can still get the master key from it, and
 that key decrypts your current and future vault files too.

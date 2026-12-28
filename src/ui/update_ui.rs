@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Area, Context, Id, Order, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
+use eframe::egui::{self, Area, Context, Id, Order, Pos2, Rect, Role, ScrollArea, Sense, Ui, Vec2};
 
 use super::dialogs;
 use super::fonts::{mono, sans, Weight};
@@ -20,6 +20,7 @@ use super::layout::{self, space};
 use super::neu::{self, Depth};
 use super::style::Theme;
 use super::widgets::button::Button;
+use super::widgets::name_widget;
 use crate::update::{self, NoteBlock, Release, UpdateProgress, UpdateStatus};
 
 enum DialogAction {
@@ -574,11 +575,8 @@ impl UpdateUi {
         // buttons never scroll away, however long the notes are.
         // The footer reserve covers status, trust lines and the
         // button row for the tallest state (Available).
-        let footer_reserve = match &status {
-            UpdateStatus::Available(_) => 196.0,
-            UpdateStatus::Downloading { .. } => 140.0,
-            _ => 92.0,
-        };
+        let screen = ctx.content_rect();
+        let footer_reserve = footer_reserve(&status, screen.width(), screen.height());
         let mut event = None;
         let close = dialogs::modal_parts(
             ctx,
@@ -627,6 +625,43 @@ impl UpdateUi {
                 None
             }
             None => None,
+        }
+    }
+}
+
+/// Footer height to reserve for `status` at this window size.
+/// Narrow windows wrap the trust/status lines taller and stack
+/// the buttons full-width (see `dialog_footer`), so the reserve
+/// grows; short windows drop the non-essential lines instead
+/// (the footer checks the same condition) so the buttons and
+/// any block reason always fit.
+fn footer_reserve(status: &UpdateStatus, width: f32, height: f32) -> f32 {
+    let narrow = width < 560.0;
+    let short = height < 520.0;
+    match status {
+        UpdateStatus::Available(_) => {
+            if short {
+                // Status + reason/trust (2 wrapped lines) + 3 stacked buttons.
+                300.0
+            } else if narrow {
+                340.0
+            } else {
+                196.0
+            }
+        }
+        UpdateStatus::Downloading { .. } => {
+            if narrow {
+                190.0
+            } else {
+                140.0
+            }
+        }
+        _ => {
+            if narrow {
+                150.0
+            } else {
+                92.0
+            }
         }
     }
 }
@@ -786,13 +821,15 @@ fn dialog_footer(
                 th.muted,
             );
         }
-        ui.add_space(space::XS);
-        super::widgets::para(
-            ui,
-            "Later hides the banner. This update stays in Settings.",
-            12.0,
-            th.muted,
-        );
+        if ui.ctx().content_rect().height() >= 520.0 {
+            ui.add_space(space::XS);
+            super::widgets::para(
+                ui,
+                "Later hides the banner. This update stays in Settings.",
+                12.0,
+                th.muted,
+            );
+        }
     }
     ui.add_space(space::M);
     let view_url = release
@@ -856,26 +893,25 @@ fn dialog_footer(
         }
     };
     if !buttons.is_empty() {
-        ui.horizontal(|ui| {
-            let widths: Vec<f32> = buttons
-                .iter()
-                .map(|(label, _, _, _)| {
-                    super::widgets::galley(ui, label, sans(12.0, Weight::SemiBold), th.text)
-                        .size()
-                        .x
-                        + 2.0 * space::M
-                        + 4.0
-                })
-                .collect();
-            let total_w: f32 =
-                widths.iter().sum::<f32>() + space::S * widths.len().saturating_sub(1) as f32;
-            ui.add_space((ui.available_width() - total_w).max(0.0));
-            for (i, (label, enabled, primary, action)) in buttons.into_iter().enumerate() {
-                if i > 0 {
-                    ui.add_space(space::S);
-                }
+        let widths: Vec<f32> = buttons
+            .iter()
+            .map(|(label, _, _, _)| {
+                super::widgets::galley(ui, label, sans(12.0, Weight::SemiBold), th.text)
+                    .size()
+                    .x
+                    + 2.0 * space::M
+                    + 4.0
+            })
+            .collect();
+        let total_w: f32 =
+            widths.iter().sum::<f32>() + space::S * widths.len().saturating_sub(1) as f32;
+        if total_w > ui.available_width() {
+            // Narrow window: stack full-width instead of
+            // overflowing the card edge (Install was clipped).
+            let full = ui.available_width();
+            for (label, enabled, primary, action) in buttons {
                 let mut button = Button::new(label)
-                    .width(widths[i])
+                    .width(full)
                     .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
                     .font(sans(12.0, Weight::SemiBold))
                     .enabled(enabled);
@@ -885,8 +921,29 @@ fn dialog_footer(
                 if button.show(ui, th).clicked() {
                     event = Some(action);
                 }
+                ui.add_space(space::S);
             }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - total_w).max(0.0));
+                for (i, (label, enabled, primary, action)) in buttons.into_iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(space::S);
+                    }
+                    let mut button = Button::new(label)
+                        .width(widths[i])
+                        .size(layout::BTN_H, space::M, layout::RADIUS_CTRL)
+                        .font(sans(12.0, Weight::SemiBold))
+                        .enabled(enabled);
+                    if primary {
+                        button = button.primary();
+                    }
+                    if button.show(ui, th).clicked() {
+                        event = Some(action);
+                    }
+                }
+            });
+        }
     }
     event
 }
@@ -966,10 +1023,18 @@ fn notes(ui: &mut Ui, th: &Theme, text: &str) {
                     );
                 }
                 let galley = ui.painter().layout_job(job);
-                let (rect, _) = ui.allocate_exact_size(
+                let (rect, resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), galley.size().y),
-                    Sense::hover(),
+                    // Painter-only text: name it for screen
+                    // readers (focusable only when one is on),
+                    // or the notes' content is never announced.
+                    if ui.memory(|mem| mem.options.screen_reader) {
+                        Sense::focusable_noninteractive()
+                    } else {
+                        Sense::hover()
+                    },
                 );
+                name_widget(&resp, Role::Label, true, &spans_plain_text(spans));
                 if bullet {
                     let dot = super::widgets::galley(ui, "•", sans(13.5, Weight::Bold), th.accent);
                     ui.painter().galley(
@@ -985,6 +1050,10 @@ fn notes(ui: &mut Ui, th: &Theme, text: &str) {
         }
         first = false;
     }
+}
+
+fn spans_plain_text(spans: &[update::NoteSpan]) -> String {
+    spans.iter().map(|s| s.text.as_str()).collect()
 }
 
 #[cfg(test)]
@@ -1046,6 +1115,28 @@ mod tests {
         };
         let event = ui.checked(Ok(release("2.2.0")));
         assert!(matches!(event, Some(UpdateEvent::InstallReady)));
+    }
+
+    #[test]
+    fn footer_reserve_grows_for_narrow_and_short_windows() {
+        let avail = UpdateStatus::Available(release("2.2.0"));
+        assert_eq!(footer_reserve(&avail, 920.0, 620.0), 196.0);
+        assert!(footer_reserve(&avail, 500.0, 620.0) > 196.0);
+        assert!(footer_reserve(&avail, 613.0, 413.0) > 196.0);
+        assert!(footer_reserve(&UpdateStatus::UpToDate, 500.0, 620.0) > 92.0);
+        let spans = vec![
+            update::NoteSpan {
+                text: "Fixed ".into(),
+                bold: true,
+                code: false,
+            },
+            update::NoteSpan {
+                text: "the thing".into(),
+                bold: false,
+                code: true,
+            },
+        ];
+        assert_eq!(spans_plain_text(&spans), "Fixed the thing");
     }
 
     #[test]

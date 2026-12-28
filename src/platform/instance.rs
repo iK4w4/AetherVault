@@ -19,46 +19,59 @@
 //!
 //! One instance per vault folder either way: two portable
 //! copies in different folders (two different vaults) can
-//! still run side by side.
+//! still run side by side. A managed (WinGet/Program Files)
+//! copy can touch two folders — its data folder and a
+//! beside-exe vault it migrates or falls back to — so it
+//! claims BOTH folders (see `claim_dir`): claiming only the
+//! data folder would let a portable twin in the exe folder
+//! open the same beside-exe vault whenever migration failed
+//! or had not happened yet, and the two would diverge.
+//!
+//! The lock file is never followed through a symlink and
+//! never truncated or written: a planted link named
+//! `.aethervault.lock` pointing at the vault (or anything
+//! else) must not turn the instance claim into a file
+//! truncation. A symlinked or hard-linked lock file is
+//! refused and the mutex alone guards (logged).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Hash of the exe's directory, shared by the mutex name and
-/// the tray window class/title so every per-folder name
-/// agrees on which copy is "this" copy.
+/// Hash of a vault folder, shared by the mutex name and the
+/// tray window class/title so every per-folder name agrees
+/// on which copy is "this" copy.
 #[cfg(windows)]
-pub(crate) fn folder_hash() -> u64 {
-    let dir = crate::vault::data_dir().to_string_lossy().into_owned();
-    #[cfg(windows)]
-    let dir = dir.to_lowercase();
+pub(crate) fn folder_hash_for(dir: &Path) -> u64 {
+    let dir = dir.to_string_lossy().into_owned().to_lowercase();
     dir.bytes().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     })
 }
 
 #[cfg(windows)]
-fn mutex_name() -> Vec<u16> {
-    format!("Local\\AetherVault-{:016x}", folder_hash())
+pub(crate) fn folder_hash() -> u64 {
+    folder_hash_for(&crate::vault::data_dir())
+}
+
+#[cfg(windows)]
+fn mutex_name(dir: &Path) -> Vec<u16> {
+    format!("Local\\AetherVault-{:016x}", folder_hash_for(dir))
         .encode_utf16()
         .chain(Some(0))
         .collect()
 }
 
-/// This process already holds the instance claim (mutex
-/// and/or lock file): repeat `try_acquire` calls succeed
-/// instead of colliding with our own claim.
-static CLAIMED: AtomicBool = AtomicBool::new(false);
-/// This process created (owns) the named mutex. Tracked
-/// separately from `CLAIMED`: a first attempt can own the
-/// mutex yet fail the lock file (another session's copy),
-/// and the update-retry loop must then retry only the lock
-/// file, not collide with its own mutex forever.
+/// Folders whose named mutex this process already owns.
+/// Tracked per folder: a first attempt can own one folder's
+/// mutex yet fail its lock file (another session's copy),
+/// and the retry must then retry only the lock file, not
+/// collide with its own mutex forever.
 #[cfg(windows)]
-static MUTEX_OURS: AtomicBool = AtomicBool::new(false);
-/// The held lock file. Dropping it would release the OS
-/// lock, so it lives in a static for the process lifetime.
-static LOCK_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+static MUTEX_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The held lock files, one per claimed folder. Dropping
+/// one would release its OS lock, so they live in a static
+/// for the process lifetime.
+static LOCK_FILES: Mutex<Vec<(PathBuf, std::fs::File)>> = Mutex::new(Vec::new());
 
 enum LockClaim {
     Acquired,
@@ -66,20 +79,32 @@ enum LockClaim {
     Held,
     /// The lock file could not be created/locked for a
     /// reason other than contention (read-only folder,
-    /// filesystem without locking): continue unguarded by
-    /// this guard rather than refusing to start.
+    /// filesystem without locking, planted link): continue
+    /// unguarded by this guard rather than refusing to start.
     Unavailable,
 }
 
-fn claim_lock_file_at(path: &std::path::Path, slot: &Mutex<Option<std::fs::File>>) -> LockClaim {
+enum LockOpen {
+    Acquired(std::fs::File),
+    Held,
+    Unavailable,
+}
+
+fn open_lock_file(path: &Path) -> LockOpen {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    {
-        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
-            return LockClaim::Acquired;
+    // Never follow a planted link: opening through it and
+    // locking (let alone truncating) would act on whatever
+    // file it points at. Refuse and let the mutex guard.
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() || !md.file_type().is_file() => {
+            crate::log::line(
+                "single-instance lock file is a link or not a file; continuing without it",
+            );
+            return LockOpen::Unavailable;
         }
+        _ => {}
     }
     let file = match std::fs::OpenOptions::new()
         .write(true)
@@ -92,53 +117,131 @@ fn claim_lock_file_at(path: &std::path::Path, slot: &Mutex<Option<std::fs::File>
             crate::log::line(&format!(
                 "single-instance lock file unavailable ({e}); continuing without it"
             ));
-            return LockClaim::Unavailable;
+            return LockOpen::Unavailable;
         }
     };
+    // A hard link to another file (the vault itself, say)
+    // has no symlink to spot: locking it would lock that
+    // file's bytes, and any write through it would corrupt
+    // the target. The lock file is never written either
+    // way; a link count above one still refuses it.
+    #[cfg(unix)]
+    let links = file
+        .metadata()
+        .map(|md| {
+            use std::os::unix::fs::MetadataExt;
+            md.nlink()
+        })
+        .unwrap_or(1);
+    #[cfg(windows)]
+    let links = windows_link_count(&file);
+    #[cfg(not(any(unix, windows)))]
+    let links = 1;
+    if links > 1 {
+        crate::log::line(
+            "single-instance lock file is hard-linked to another file; continuing without it",
+        );
+        return LockOpen::Unavailable;
+    }
     match file.try_lock() {
-        Ok(()) => {
-            // Diagnostic only: which pid holds it. Written
-            // after the lock lands, never read for decisions
-            // (pid reuse makes file contents untrustworthy).
-            use std::io::Write;
-            let mut file = file;
-            let _ = file.set_len(0);
-            let _ = writeln!(file, "{}", std::process::id());
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(file);
-            LockClaim::Acquired
-        }
-        Err(std::fs::TryLockError::WouldBlock) => LockClaim::Held,
+        Ok(()) => LockOpen::Acquired(file),
+        Err(std::fs::TryLockError::WouldBlock) => LockOpen::Held,
         Err(std::fs::TryLockError::Error(e)) => {
             crate::log::line(&format!(
                 "single-instance lock file could not be locked ({e}); continuing without it"
             ));
-            LockClaim::Unavailable
+            LockOpen::Unavailable
         }
     }
 }
 
-fn claim_lock_file() -> LockClaim {
-    claim_lock_file_at(
-        &crate::vault::data_dir().join(".aethervault.lock"),
-        &LOCK_FILE,
-    )
+/// Hard-link count of an open file on Windows.
+/// `MetadataExt::number_of_links` is still unstable, so ask
+/// kernel32 directly; any failure reads as one link (the
+/// lock file is never written either way).
+#[cfg(windows)]
+fn windows_link_count(file: &std::fs::File) -> u64 {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time: [0; 2],
+        last_access_time: [0; 2],
+        last_write_time: [0; 2],
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 1,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: the handle is the open lock file's, valid for
+    // the call; `info` is a correctly laid-out out-param.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        1
+    } else {
+        u64::from(info.number_of_links)
+    }
 }
 
-/// Claim the instance without touching the running copy: no
-/// tray poke. The freshly updated copy retries this while the
-/// old copy closes. `true` means this process is now the
-/// only instance.
-pub fn try_acquire() -> bool {
-    if CLAIMED.load(Ordering::SeqCst) {
-        return true;
+fn claim_lock_file_at(path: &Path, slot: &Mutex<Vec<(PathBuf, std::fs::File)>>) -> LockClaim {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .iter()
+            .any(|(held, _)| crate::install::same_dir(held, dir))
+        {
+            return LockClaim::Acquired;
+        }
     }
+    match open_lock_file(path) {
+        LockOpen::Acquired(file) => {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push((dir.to_path_buf(), file));
+            LockClaim::Acquired
+        }
+        LockOpen::Held => LockClaim::Held,
+        LockOpen::Unavailable => LockClaim::Unavailable,
+    }
+}
+
+/// Claim one vault folder (mutex + lock file) without
+/// touching the running copy: no tray poke. Repeat claims
+/// of a folder this process already holds succeed instead
+/// of colliding with our own claim, including through a
+/// symlinked/junctioned alias of the same folder. `true`
+/// means this process is now the only instance for `dir`.
+pub fn claim_dir(dir: &Path) -> bool {
     #[cfg(windows)]
     {
-        if !MUTEX_OURS.load(Ordering::SeqCst) {
+        let already = {
+            let guard = MUTEX_DIRS.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().any(|held| crate::install::same_dir(held, dir))
+        };
+        if !already {
             use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
             use windows_sys::Win32::System::Threading::CreateMutexW;
-            let name = mutex_name();
+            let name = mutex_name(dir);
             // SAFETY: NUL-terminated name. On success the handle
             // is kept open for the life of the process (it IS
             // the instance lock); on ALREADY_EXISTS the
@@ -156,41 +259,42 @@ pub fn try_acquire() -> bool {
                 unsafe { CloseHandle(handle) };
                 return false;
             } else {
-                MUTEX_OURS.store(true, Ordering::SeqCst);
+                MUTEX_DIRS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(dir.to_path_buf());
             }
         }
     }
-    match claim_lock_file() {
+    match claim_lock_file_at(&dir.join(".aethervault.lock"), &LOCK_FILES) {
         LockClaim::Held => false,
-        LockClaim::Acquired | LockClaim::Unavailable => {
-            CLAIMED.store(true, Ordering::SeqCst);
-            true
-        }
+        LockClaim::Acquired | LockClaim::Unavailable => true,
     }
 }
 
-/// Returns `true` when this process is the only instance. When
-/// it is not, the running copy has been poked via its tray
-/// window to show itself. `_window_title` is kept for call-site
-/// compatibility but deliberately unused: the old fallback
-/// searched for ANY window carrying the app title and could
-/// foreground a foreign app's window; the hashed tray
-/// class/title identifies this folder's copy exactly, and
-/// when it cannot be found (tray thread down, or the running
-/// copy is in another session) the second launch simply
-/// exits.
-pub fn acquire(_window_title: &str) -> bool {
-    if try_acquire() {
-        return true;
-    }
+/// Claim the current data folder without touching the
+/// running copy: no tray poke. The freshly updated copy
+/// retries this while the old copy closes.
+pub fn try_acquire() -> bool {
+    claim_dir(&crate::vault::data_dir())
+}
+
+/// Poke the running copy that owns `dir` via its tray
+/// window so it shows itself. The class/title format must
+/// match `platform::tray::tray_names` for that folder's
+/// hash; when the window cannot be found (tray thread down,
+/// or the running copy is in another session) nothing
+/// happens and the caller exits.
+pub fn poke_dir(dir: &Path) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
-        let class: Vec<u16> = super::tray::tray_class()
+        let hash = folder_hash_for(dir);
+        let class: Vec<u16> = format!("AetherVaultTrayWindow-{hash:016x}")
             .encode_utf16()
             .chain(Some(0))
             .collect();
-        let title: Vec<u16> = super::tray::tray_title()
+        let title: Vec<u16> = format!("AetherVault Tray {hash:016x}")
             .encode_utf16()
             .chain(Some(0))
             .collect();
@@ -205,12 +309,33 @@ pub fn acquire(_window_title: &str) -> bool {
             }
         }
     }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Returns `true` when this process is the only instance for
+/// the current data folder. When it is not, the running
+/// copy has been poked via its tray window to show itself.
+/// `_window_title` is kept for call-site compatibility but
+/// deliberately unused: the old fallback searched for ANY
+/// window carrying the app title and could foreground a
+/// foreign app's window; the hashed tray class/title
+/// identifies this folder's copy exactly.
+pub fn acquire(_window_title: &str) -> bool {
+    if try_acquire() {
+        return true;
+    }
+    poke_dir(&crate::vault::data_dir());
     false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Slot = Mutex<Vec<(PathBuf, std::fs::File)>>;
 
     #[test]
     fn lock_file_excludes_a_second_claim_until_released() {
@@ -219,8 +344,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".aethervault.lock");
-        let first: Mutex<Option<std::fs::File>> = Mutex::new(None);
-        let second: Mutex<Option<std::fs::File>> = Mutex::new(None);
+        let first: Slot = Mutex::new(Vec::new());
+        let second: Slot = Mutex::new(Vec::new());
         assert!(matches!(
             claim_lock_file_at(&path, &first),
             LockClaim::Acquired
@@ -238,15 +363,30 @@ mod tests {
         ));
         // ...and succeeds once the holder releases (process
         // exit does this via the OS, crash included).
-        *first.lock().unwrap() = None;
+        first.lock().unwrap().clear();
         assert!(matches!(
             claim_lock_file_at(&path, &second),
             LockClaim::Acquired
         ));
+        // One process can hold two folders at once (a managed
+        // copy claims its data folder and the exe folder):
+        // the second folder's claim is its own lock, and a
+        // twin claiming either folder is held out.
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(matches!(
+            claim_lock_file_at(&other.join(".aethervault.lock"), &second),
+            LockClaim::Acquired
+        ));
+        let twin: Slot = Mutex::new(Vec::new());
+        assert!(matches!(
+            claim_lock_file_at(&other.join(".aethervault.lock"), &twin),
+            LockClaim::Held
+        ));
         // A lock file in a missing folder creates the folder
         // (a managed install's data folder starts missing)...
         let missing = dir.join("no-such-dir").join(".aethervault.lock");
-        let third: Mutex<Option<std::fs::File>> = Mutex::new(None);
+        let third: Slot = Mutex::new(Vec::new());
         assert!(matches!(
             claim_lock_file_at(&missing, &third),
             LockClaim::Acquired
@@ -256,11 +396,53 @@ mod tests {
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, b"x").unwrap();
         let blocked = blocker.join(".aethervault.lock");
-        let fourth: Mutex<Option<std::fs::File>> = Mutex::new(None);
+        let fourth: Slot = Mutex::new(Vec::new());
         assert!(matches!(
             claim_lock_file_at(&blocked, &fourth),
             LockClaim::Unavailable
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_link_lock_file_never_truncates_its_target() {
+        let dir =
+            std::env::temp_dir().join(format!("aethervault-instance-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Symlink: refused, target byte-for-byte intact. The
+        // old claim opened through the link and truncated
+        // the target to write its pid.
+        let victim = dir.join("vault.dat");
+        std::fs::write(&victim, b"vault-bytes").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(".aethervault.lock")).unwrap();
+        let slot: Slot = Mutex::new(Vec::new());
+        assert!(matches!(
+            claim_lock_file_at(&dir.join(".aethervault.lock"), &slot),
+            LockClaim::Unavailable
+        ));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"vault-bytes");
+        // Hard link: no symlink to spot, link count gives it
+        // away; also refused, target intact.
+        std::fs::remove_file(dir.join(".aethervault.lock")).unwrap();
+        std::fs::hard_link(&victim, dir.join(".aethervault.lock")).unwrap();
+        assert!(matches!(
+            claim_lock_file_at(&dir.join(".aethervault.lock"), &slot),
+            LockClaim::Unavailable
+        ));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"vault-bytes");
+        // A plain lock file is claimed and left unwritten.
+        std::fs::remove_file(dir.join(".aethervault.lock")).unwrap();
+        assert!(matches!(
+            claim_lock_file_at(&dir.join(".aethervault.lock"), &slot),
+            LockClaim::Acquired
+        ));
+        assert_eq!(
+            std::fs::read(dir.join(".aethervault.lock")).unwrap(),
+            b"",
+            "lock file content is never written"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

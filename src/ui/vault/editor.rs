@@ -196,11 +196,13 @@ impl Editor {
             })
         };
         match result {
-            Ok(v) => {
+            Ok(mut v) => {
                 if let Some(old) = self.draft.password.as_mut() {
                     wipe(old);
                 }
-                self.draft.password = Some(v);
+                // Move, don't clone: the generated value ends
+                // up in exactly one buffer (the draft's).
+                self.draft.password = Some(std::mem::take(&mut *v));
                 self.reveal_pw = true;
                 self.gen_error.clear();
             }

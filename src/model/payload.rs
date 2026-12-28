@@ -28,10 +28,15 @@ impl VaultPayload {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(VaultEntry::from_json).collect())
             .unwrap_or_default();
-        let rest = v
+        let mut rest = v
             .as_object()
             .map(|obj| take_rest(obj, &["entries", "settings"]))
             .unwrap_or_default();
+        // The backup export's authenticated date copy is
+        // stripped on backup import; if an older version
+        // restored such a backup and stored it in `rest`, do
+        // not carry it forever or let it poison later exports.
+        rest.remove("aevBackupExportedAt");
         Self {
             entries,
             settings: VaultSettings::from_json(v.get("settings")),

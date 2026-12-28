@@ -608,24 +608,62 @@ impl Service {
             }
             crate::vault::EraseCredential::Unprovable => {
                 crate::log::line("erase refused: vault too damaged to check credential");
-                return Err(
-                    "Your vault looks damaged, so AetherVault can't check that password or recovery key, and nothing was erased. Restore from a backup if you have one. To start over instead, close AetherVault and delete vault.dat and vault.dat.bak next to the app yourself."
-                        .to_string(),
-                );
+                let folder = self
+                    .store
+                    .path
+                    .parent()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| "the vault folder".to_string());
+                return Err(format!(
+                    "Your vault looks damaged, so AetherVault can't check that password or recovery key, and nothing was erased. Restore from a backup if you have one. To start over instead, close AetherVault and delete vault.dat and vault.dat.bak in {folder} yourself."
+                ));
             }
         }
         *self.guard() = None;
         clipboard::clear_tracked_secret();
+        // Erase the beside-exe copy a managed install
+        // migrated from as well, when the same credential
+        // proves it — otherwise the next launch would
+        // migrate the erased vault straight back. Only the
+        // real app vault has a beside-exe copy; a store
+        // pointed elsewhere (tests) erases only itself.
+        let store_dir = self
+            .store
+            .path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let exe_dir = if crate::install::same_dir(&store_dir, &crate::vault::data_dir()) {
+            crate::install::exe_dir()
+        } else {
+            store_dir
+        };
         // a failed delete is a failed erase, reported as
         // such — never a silent success with copies remaining.
-        self.store.erase().map_err(|e| {
+        let outcome = self.store.erase_everywhere(secret, &exe_dir).map_err(|e| {
             crate::log::line(&format!("vault erase incomplete: {e}"));
             plain_error(&e)
         })?;
         // The vault the held key opened no longer exists.
         crate::autolock::clear_recovery_hold();
-        crate::log::line("vault erased");
-        Ok(())
+        match outcome {
+            crate::vault::BesideErase::Complete => {
+                crate::log::line("vault erased");
+                Ok(())
+            }
+            crate::vault::BesideErase::BesideKept(folder) => {
+                crate::log::line("vault erased; unproven beside-app copy kept");
+                // Success with a warning, not an error: the
+                // vault IS erased, and an error would strand
+                // the interface in the erased vault screen.
+                // The shell shows this as a sticky notice.
+                crate::install::set_notice(format!(
+                    "Your vault was erased. A copy beside the app in {} was kept because it could not be proven with the same password or recovery key, and it will not be restored automatically. If you want it gone too, delete vault.dat and vault.dat.bak in that folder yourself.",
+                    folder.display()
+                ));
+                Ok(())
+            }
+        }
     }
 
     /// TOTP for a raw secret (the editor's unsaved-entry preview).

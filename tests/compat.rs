@@ -367,7 +367,19 @@ fn vault_and_backup_written_now_parse_under_frozen_1_1_0_expectations() {
     aad.extend_from_slice(&salt);
     let plain =
         aethervault::crypto::decrypt(&kek, &iv_arr, &ct, &aad).expect("1.1.0 backup decrypt");
-    let restored: serde_json::Value = serde_json::from_slice(&plain).expect("backup payload");
+    let mut restored: serde_json::Value = serde_json::from_slice(&plain).expect("backup payload");
+    // The one deliberate addition since 1.1.0: an authenticated
+    // copy of `exportedAt` inside the payload, so an edited
+    // outer date is refused on import. It must match the outer
+    // date exactly; 1.1.0 itself carries it as an unknown
+    // top-level key (the payload `rest` rule), so a backup
+    // written now still opens there.
+    let inner = restored
+        .as_object_mut()
+        .expect("backup payload object")
+        .remove("aevBackupExportedAt")
+        .expect("authenticated exportedAt copy");
+    assert_eq!(inner, exported_at, "inner exportedAt matches the outer");
     assert_eq!(restored, expected, "backup payload is the 1.1.0 shape");
 
     let _ = std::fs::remove_dir_all(dir);

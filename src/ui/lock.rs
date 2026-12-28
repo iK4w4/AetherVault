@@ -498,7 +498,7 @@ impl LockScreen {
             let spec = CredentialSpec {
                 id: "reset-vault",
                 title: "Reset Local Vault?",
-                description: "This permanently deletes your vault on this computer so you can start fresh. Everything in it will be gone unless you saved a backup first. Enter your master password or recovery key to prove this vault is yours.",
+                description: "This permanently deletes your vault on this computer so you can start fresh, including a copy beside the app that opens with the same password or recovery key. A copy that does not open with it is kept and will not be restored automatically. Everything in it will be gone unless you saved a backup first. Enter your master password or recovery key to prove this vault is yours.",
                 action_label: "Erase & Start Fresh",
                 allow_recovery: true,
                 prefer_recovery: false,

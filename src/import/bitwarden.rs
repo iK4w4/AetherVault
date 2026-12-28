@@ -181,6 +181,158 @@ fn partial_expiry_fields(month: &str, year: &str) -> Vec<CustomField> {
     out
 }
 
+/// A Bitwarden item can carry more than its own type's object
+/// (a note with a `login`, a card with an `identity`, …) from
+/// other exporters or a damaged file. Only the primary object
+/// was read, so the rest dropped silently. Keep every other
+/// object's values as labelled custom fields — visible on any
+/// category, unlike the category-gated entry slots — with
+/// secrets hidden.
+fn cross_category_fields(
+    item: &Value,
+    primary: &str,
+    title: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<CustomField> {
+    let mut out: Vec<CustomField> = Vec::new();
+    fn push(out: &mut Vec<CustomField>, label: &str, value: String, hidden: bool) {
+        if !value.is_empty() {
+            out.push(field(label.to_string(), value, hidden));
+        }
+    }
+    if primary != "login" {
+        if let Some(l) = item.get("login").filter(|v| js_truthy(Some(v))) {
+            push(
+                &mut out,
+                "Login username",
+                or_default(l.get("username"), ""),
+                false,
+            );
+            push(
+                &mut out,
+                "Login password",
+                or_default(l.get("password"), ""),
+                true,
+            );
+            let uris: Vec<String> = l
+                .get("uris")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .map(|u| match u {
+                            Value::String(s) => s.trim().to_string(),
+                            _ => or_default(u.get("uri"), "").trim().to_string(),
+                        })
+                        .filter(|u| !has_no_visible_characters(u))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(first) = uris.first() {
+                push(&mut out, "Login URL", first.clone(), false);
+            }
+            out.extend(super::extra_url_fields(uris.get(1..).unwrap_or(&[])));
+            push(
+                &mut out,
+                "Login TOTP",
+                normalize_totp(&or_default(l.get("totp"), "")),
+                true,
+            );
+            if l.get("fido2Credentials")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                warnings.push(format!(
+                    "\"{title}\" was imported, but its passkey couldn't come with it. Passkeys can't be moved between apps, so set up a new one on the site if you need it."
+                ));
+            }
+        }
+    }
+    if primary != "card" {
+        if let Some(c) = item.get("card").filter(|v| js_truthy(Some(v))) {
+            push(
+                &mut out,
+                "Cardholder name",
+                or_default(c.get("cardholderName"), ""),
+                false,
+            );
+            push(&mut out, "Brand", or_default(c.get("brand"), ""), false);
+            push(
+                &mut out,
+                "Card number",
+                or_default(c.get("number"), ""),
+                true,
+            );
+            let (m, y) = (
+                or_default(c.get("expMonth"), ""),
+                or_default(c.get("expYear"), ""),
+            );
+            if !m.is_empty() && !y.is_empty() {
+                push(
+                    &mut out,
+                    "Card expiry",
+                    format!("{}/{}", pad2(&m), last2(&y)),
+                    false,
+                );
+            } else {
+                out.extend(partial_expiry_fields(&m, &y));
+            }
+            push(
+                &mut out,
+                "Card security code",
+                or_default(c.get("code"), ""),
+                true,
+            );
+            push(
+                &mut out,
+                "Card PIN",
+                or_default(c.get("pin"), &or_default(c.get("cardPin"), "")),
+                true,
+            );
+        }
+    }
+    if primary != "identity" {
+        if let Some(id) = item.get("identity").filter(|v| js_truthy(Some(v))) {
+            let s = |k: &str| or_default(id.get(k), "");
+            push(
+                &mut out,
+                "Full name",
+                join_nonempty(&[&s("firstName"), &s("middleName"), &s("lastName")], " "),
+                false,
+            );
+            for (label, key, hidden) in [
+                ("Title", "title", false),
+                ("Company", "company", false),
+                ("Username", "username", false),
+                ("Email", "email", false),
+                ("Phone", "phone", false),
+                ("License Number", "licenseNumber", true),
+                ("Passport number", "passportNumber", true),
+                ("SSN", "ssn", true),
+                ("Country", "country", false),
+            ] {
+                push(&mut out, label, s(key), hidden);
+            }
+            push(
+                &mut out,
+                "Address",
+                join_nonempty(
+                    &[
+                        &s("address1"),
+                        &s("address2"),
+                        &s("address3"),
+                        &s("city"),
+                        &s("state"),
+                        &s("postalCode"),
+                    ],
+                    ", ",
+                ),
+                false,
+            );
+        }
+    }
+    out
+}
+
 pub fn import(raw: &str) -> Imported {
     check_size(raw)?;
     let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
@@ -545,8 +697,22 @@ fn import_json(data: &Value) -> Imported {
             ));
         }
         if entries.len() > entries_before {
+            // Whatever other category objects the item carried
+            // are kept as custom fields, not dropped (see
+            // `cross_category_fields`).
+            let primary = if ty == Some(2.0) {
+                "note"
+            } else if ty == Some(3.0) && card.is_some() {
+                "card"
+            } else if ty == Some(4.0) && identity.is_some() {
+                "identity"
+            } else {
+                "login"
+            };
+            let cross = cross_category_fields(item, primary, &name("Untitled item"), &mut warnings);
             if let Some(e) = entries.last_mut() {
                 e.password_history = history;
+                e.custom_fields.extend(cross);
             }
         }
     }
@@ -615,11 +781,34 @@ fn import_csv(raw: &str) -> Imported {
             }
         }
     }
-    if !cols.has("name") && !cols.has("login_username") && !cols.has("login_password") {
+    // A real Bitwarden CSV always carries `name` plus its own
+    // signature columns (`type`, `login_*`, `card_*`,
+    // `identity_*`, `folder`/`fields`/`reprompt`). `name`
+    // alone also matches Chrome/LastPass exports, which used
+    // to import here as blank logins — their username and
+    // password columns are not Bitwarden's — and report
+    // success. Require the signature, not one shared word.
+    let signature = [
+        "type",
+        "folder",
+        "fields",
+        "reprompt",
+        "login_uri",
+        "login_username",
+        "login_password",
+        "login_totp",
+        "card_number",
+        "identity_ssn",
+        "identity_passportnumber",
+    ]
+    .iter()
+    .filter(|c| cols.has(c))
+    .count();
+    if !cols.has("name") || signature < 2 {
         return Err("That CSV file doesn't look like a Bitwarden export. Check the format you picked above matches the file.".into());
     }
     // Unknown, duplicate and overflow columns are preserved.
-    let consumed: std::collections::HashSet<&str> = [
+    let mut consumed: std::collections::HashSet<&str> = [
         "folder",
         "favorite",
         "type",
@@ -660,9 +849,26 @@ fn import_csv(raw: &str) -> Imported {
     ]
     .into_iter()
     .collect();
+    // Our own extension columns are consumed (and applied
+    // below) only on an own export; in a foreign file the
+    // same-named columns are unknown data and stay preserved
+    // as custom fields instead of being read as timestamps
+    // or history.
+    if own_export {
+        consumed.extend([
+            "created_at",
+            "updated_at",
+            "password_updated_at",
+            "password_history",
+            "audit_muted",
+            "unknown_category",
+            "entry_rest",
+        ]);
+    }
     let now = now_ms();
     let mut entries = Vec::new();
     let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
     for r in &rows[1..] {
         // A cell made only of invisible paste marks (ZWNJ,
         // zero-width space, BOM, ...) is empty: `trim` misses
@@ -788,7 +994,13 @@ fn import_csv(raw: &str) -> Imported {
             "card" => {
                 let mut fields = custom;
                 let brand = g("card_brand");
-                if !brand.is_empty() {
+                // Our own export writes the brand in both the
+                // column and the fields cell; keep one copy.
+                if !brand.is_empty()
+                    && !fields
+                        .iter()
+                        .any(|f| f.label == "Brand" && f.value == brand)
+                {
                     fields.push(field("Brand", brand, false));
                 }
                 let mut e = base(Category::Card, name, fav, tags, notes, fields, now, now);
@@ -950,13 +1162,85 @@ fn import_csv(raw: &str) -> Imported {
                     passport
                 };
             }
+            if own_export {
+                // Extension columns from our own export: the
+                // entry data Bitwarden's layout has no column
+                // for. Unreadable cells are ignored rather
+                // than failing the row — the entry itself
+                // still imports.
+                if let Ok(t) = g("created_at").trim().parse::<i64>() {
+                    e.created_at = t;
+                }
+                if let Ok(t) = g("updated_at").trim().parse::<i64>() {
+                    e.updated_at = t;
+                }
+                if let Ok(t) = g("password_updated_at").trim().parse::<i64>() {
+                    e.password_updated_at = Some(t);
+                }
+                e.audit_muted = match g("audit_muted").trim() {
+                    "1" | "true" => Some(true),
+                    "0" | "false" => Some(false),
+                    _ => e.audit_muted,
+                };
+                let history_cell = g("password_history");
+                if !history_cell.trim().is_empty() {
+                    if let Ok(Value::Array(items)) =
+                        serde_json::from_str::<Value>(history_cell.trim())
+                    {
+                        let mut history: Vec<HistoryItem> = items
+                            .iter()
+                            .filter_map(|h| {
+                                let password = or_default(h.get("password"), "");
+                                if password.is_empty() {
+                                    return None;
+                                }
+                                Some(HistoryItem {
+                                    password,
+                                    changed_at: h
+                                        .get("changedAt")
+                                        .and_then(Value::as_i64)
+                                        .unwrap_or(now),
+                                    rest: h
+                                        .get("rest")
+                                        .and_then(Value::as_object)
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                })
+                            })
+                            .collect();
+                        if history.len() > 15 {
+                            warnings.push(format!(
+                                "\"{}\" was imported with its newest 15 old passwords; {} older one{} in the file couldn't be kept.",
+                                e.title,
+                                history.len() - 15,
+                                if history.len() - 15 == 1 { "" } else { "s" },
+                            ));
+                            history.truncate(15);
+                        }
+                        e.password_history = history;
+                    }
+                }
+                let unknown_cell = g("unknown_category");
+                if !unknown_cell.trim().is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(unknown_cell.trim()) {
+                        e.unknown_category = Some(v);
+                    }
+                }
+                let rest_cell = g("entry_rest");
+                if !rest_cell.trim().is_empty() {
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(rest_cell.trim())
+                    {
+                        e.rest = map;
+                    }
+                }
+            }
             e.custom_fields.extend(extra_fields);
         }
     }
     Ok(ImportResult {
         entries,
         skipped,
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -1403,5 +1687,65 @@ mod tests {
             .custom_fields
             .iter()
             .any(|f| f.label == "Mystery" && f.value == "mystery-value" && f.hidden));
+    }
+
+    #[test]
+    fn csv_wrong_source_name_only_is_refused_not_blank_logins() {
+        // Chrome and LastPass exports carry `name` but not
+        // Bitwarden's signature columns; they imported as
+        // blank logins and reported success.
+        for csv in [
+            "name,url,username,password,note\nSite,https://x.example.com,u,p,\n",
+            "url,username,password,extra,name,grouping,fav\nhttps://x.example.com,u,p,,Site,,0\n",
+            "name,notes\nSite,hello\n",
+            "title,url,username,password,notes,otpauth,tags\nSite,https://x.example.com,u,p,,,\n",
+        ] {
+            assert!(import(csv).is_err(), "{csv}");
+        }
+        // A minimal real Bitwarden shape still imports.
+        let r = run("name,type,login_username,login_password\nSite,login,u,p\n");
+        assert_eq!(r.entries[0].username, "u");
+    }
+
+    #[test]
+    fn json_cross_category_objects_are_kept_not_dropped() {
+        let data = json!({"encrypted": false, "items": [
+            {"type": 2, "name": "Note", "notes": "hi",
+             "login": {"username": "nu", "password": "np",
+                       "uris": [{"uri": "https://n.example.com"}],
+                       "totp": "JBSWY3DPEHPK3PXP"}},
+            {"type": 1, "name": "Site",
+             "login": {"username": "u", "password": "p", "uris": []},
+             "card": {"cardholderName": "Ada", "brand": "Visa",
+                      "number": "4111111111111111", "expMonth": "7",
+                      "expYear": "2031", "code": "321"},
+             "identity": {"firstName": "Ada", "lastName": "Lovelace",
+                          "email": "ada@example.com",
+                          "passportNumber": "X1234567", "ssn": "123-45-6789"}}
+        ]});
+        let r = run(&data.to_string());
+        assert_eq!(r.entries.len(), 2);
+        let note = &r.entries[0];
+        assert_eq!(note.category, Category::Note);
+        fn get<'a>(e: &'a VaultEntry, label: &str) -> &'a CustomField {
+            e.custom_fields
+                .iter()
+                .find(|f| f.label == label)
+                .unwrap_or_else(|| panic!("{label} missing"))
+        }
+        assert_eq!(get(note, "Login username").value, "nu");
+        assert_eq!(get(note, "Login password").value, "np");
+        assert!(get(note, "Login password").hidden);
+        assert_eq!(get(note, "Login URL").value, "https://n.example.com");
+        assert!(get(note, "Login TOTP").hidden);
+        let site = &r.entries[1];
+        assert_eq!(site.username, "u");
+        assert_eq!(get(site, "Card number").value, "4111111111111111");
+        assert!(get(site, "Card number").hidden);
+        assert_eq!(get(site, "Card expiry").value, "07/31");
+        assert_eq!(get(site, "Full name").value, "Ada Lovelace");
+        assert_eq!(get(site, "Passport number").value, "X1234567");
+        assert_eq!(get(site, "SSN").value, "123-45-6789");
+        assert!(get(site, "SSN").hidden);
     }
 }

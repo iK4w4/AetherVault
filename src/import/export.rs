@@ -1,21 +1,29 @@
 //! Plaintext export in the Bitwarden CSV column layout, every cell
 //! formula-sanitised (see `csv::sanitize_cell`).
 //!
-//! Two columns extend the Bitwarden layout so nothing is lost on
-//! re-import here: `card_pin` (Bitwarden CSV has no PIN column)
-//! and `tags` (a JSON array of every tag; `folder` still carries
-//! the first tag for Bitwarden). Their presence is also the
-//! own-export marker the importer uses before applying the
-//! formula-unsanitize inverse. Custom fields stay in Bitwarden's
-//! `label: value` lines when that is lossless; a hidden field, a
-//! label with a colon, or a value with a newline switches the
-//! cell to a JSON array, which the importer reads back exactly.
+//! Extension columns extend the Bitwarden layout so nothing is
+//! lost on re-import here: `card_pin` (Bitwarden CSV has no PIN
+//! column), `tags` (a JSON array of every tag; `folder` still
+//! carries the first tag for Bitwarden), and the entry data
+//! Bitwarden has no column for at all — `created_at`,
+//! `updated_at`, `password_updated_at`, `password_history`
+//! (JSON), `audit_muted`, `unknown_category` (JSON) and
+//! `entry_rest` (JSON, fields this version does not know).
+//! Their presence is also the own-export marker the importer
+//! uses before applying the formula-unsanitize inverse. The
+//! entry id is deliberately not exported: a CSV is a migration
+//! file, and carrying ids would let a crafted CSV overwrite
+//! existing entries by id on import. Custom fields stay in
+//! Bitwarden's `label: value` lines when that is lossless; a
+//! hidden field, a label with a colon, a value with a newline,
+//! or a field carrying unknown keys switches the cell to a
+//! JSON array, which the importer reads back exactly.
 
 use super::csv::{escape, sanitize_cell};
 use super::is_sensitive_label;
 use crate::model::{Category, CustomField, VaultEntry};
 
-const HEADERS: [&str; 31] = [
+const HEADERS: [&str; 38] = [
     "folder",
     "favorite",
     "type",
@@ -47,12 +55,20 @@ const HEADERS: [&str; 31] = [
     "identity_ssn",
     "identity_passportnumber",
     "tags",
+    "created_at",
+    "updated_at",
+    "password_updated_at",
+    "password_history",
+    "audit_muted",
+    "unknown_category",
+    "entry_rest",
 ];
 
 /// The `fields` cell for `fields` (see module docs).
 fn encode_fields(fields: &[CustomField]) -> String {
     let plain_safe = fields.iter().all(|f| {
         !f.hidden
+            && f.rest.is_empty()
             && !f.label.is_empty()
             && f.label.trim() == f.label
             && !f.label.contains([':', '\n', '\r'])
@@ -69,9 +85,13 @@ fn encode_fields(fields: &[CustomField]) -> String {
             &fields
                 .iter()
                 .map(|f| {
-                    serde_json::json!({
+                    let mut obj = serde_json::json!({
                         "label": f.label, "value": f.value, "hidden": f.hidden
-                    })
+                    });
+                    if !f.rest.is_empty() {
+                        obj["rest"] = serde_json::Value::Object(f.rest.clone());
+                    }
+                    obj
                 })
                 .collect::<Vec<_>>(),
         )
@@ -99,11 +119,12 @@ pub(crate) fn decode_fields_cell(raw: &str) -> Vec<CustomField> {
                         .get("hidden")
                         .and_then(|h| h.as_bool())
                         .unwrap_or_else(|| is_sensitive_label(&label));
-                    Some(super::field(
-                        label,
-                        f.get("value")?.as_str()?.to_string(),
-                        hidden,
-                    ))
+                    let mut field =
+                        super::field(label, f.get("value")?.as_str()?.to_string(), hidden);
+                    if let Some(rest) = f.get("rest").and_then(|r| r.as_object()) {
+                        field.rest = rest.clone();
+                    }
+                    Some(field)
                 })
                 .collect();
             if let Some(fields) = parsed {
@@ -135,11 +156,15 @@ pub(crate) fn decode_fields_cell(raw: &str) -> Vec<CustomField> {
 }
 
 fn is_ssn_shaped(v: &str) -> bool {
+    // Only the dashed 3-2-4 shape is read as an SSN. A bare
+    // 9-digit number is just as likely a passport number
+    // (the field is "ID / Passport Number"), and exporting
+    // it under Bitwarden's SSN column mislabels it in the
+    // destination vault.
     let s = v.trim();
     let b = s.as_bytes();
     let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
-    (b.len() == 11 && digits(0..3) && b[3] == b'-' && digits(4..6) && b[6] == b'-' && digits(7..11))
-        || (b.len() == 9 && digits(0..9))
+    b.len() == 11 && digits(0..3) && b[3] == b'-' && digits(4..6) && b[6] == b'-' && digits(7..11)
 }
 
 /// (month, 4-digit year) from MM/YY, MM/YYYY or YYYY-MM.
@@ -159,8 +184,13 @@ fn split_expiry(raw: &str) -> (String, String) {
             && all_digits(b)
             && (1..=12).contains(&a.parse::<u32>().unwrap_or(0))
         {
+            // Century pivot: 70–99 are 1970–1999, so an
+            // expired 12/99 card exports as 1999, not 2099.
+            // A card expiring in 2070+ is not a real shape;
+            // one that expired in the 1900s is.
             let year = if b.len() == 2 {
-                format!("20{b}")
+                let yy: u32 = b.parse().unwrap_or(0);
+                format!("{}{b}", if yy >= 70 { "19" } else { "20" })
             } else {
                 b.to_string()
             };
@@ -208,6 +238,15 @@ fn row_cells(e: &VaultEntry) -> Vec<String> {
             "login_password" => e.password().to_string(),
             "login_totp" => e.totp().to_string(),
             "card_cardholdername" => e.cardholder_name.clone(),
+            // Brand lives as a custom field in the vault; the
+            // Bitwarden column was left blank, so the brand
+            // only survived re-import here, not into Bitwarden.
+            "card_brand" => e
+                .custom_fields
+                .iter()
+                .find(|f| f.label == "Brand")
+                .map(|f| f.value.clone())
+                .unwrap_or_default(),
             "card_number" => e.card_number.clone(),
             "card_expmonth" => month.clone(),
             "card_expyear" => year.clone(),
@@ -230,6 +269,51 @@ fn row_cells(e: &VaultEntry) -> Vec<String> {
                     String::new()
                 } else {
                     e.id_number.clone()
+                }
+            }
+            "created_at" => e.created_at.to_string(),
+            "updated_at" => e.updated_at.to_string(),
+            "password_updated_at" => e
+                .password_updated_at
+                .map(|t| t.to_string())
+                .unwrap_or_default(),
+            "password_history" => {
+                if e.password_history.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(
+                        &e.password_history
+                            .iter()
+                            .map(|h| {
+                                let mut obj = serde_json::json!({
+                                    "password": h.password,
+                                    "changedAt": h.changed_at,
+                                });
+                                if !h.rest.is_empty() {
+                                    obj["rest"] = serde_json::Value::Object(h.rest.clone());
+                                }
+                                obj
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap_or_default()
+                }
+            }
+            "audit_muted" => match e.audit_muted {
+                Some(true) => "1".to_string(),
+                Some(false) => "0".to_string(),
+                None => String::new(),
+            },
+            "unknown_category" => e
+                .unknown_category
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            "entry_rest" => {
+                if e.rest.is_empty() {
+                    String::new()
+                } else {
+                    serde_json::to_string(&e.rest).unwrap_or_default()
                 }
             }
             _ => String::new(),
@@ -260,6 +344,19 @@ pub fn bitwarden_csv(entries: &[VaultEntry]) -> String {
 /// AetherVault's own importer strips back off.
 pub fn export_warnings(entries: &[VaultEntry]) -> Vec<String> {
     let mut warnings = Vec::new();
+    // Trashed entries are not exported (a CSV imported
+    // elsewhere would bring them back live) — say so instead
+    // of letting the file look like the whole vault.
+    let trashed = entries.iter().filter(|e| e.is_trashed()).count();
+    if trashed > 0 {
+        warnings.push(format!(
+            "{trashed} entr{} in Trash {} not in the export. Restore {} first if you want {} included.",
+            if trashed == 1 { "y" } else { "ies" },
+            if trashed == 1 { "is" } else { "are" },
+            if trashed == 1 { "it" } else { "them" },
+            if trashed == 1 { "it" } else { "them" },
+        ));
+    }
     let mut formula_cells = 0usize;
     for e in entries.iter().filter(|e| !e.is_trashed()) {
         if let Some(expiry) = e.card_expiry.as_deref() {
@@ -270,6 +367,12 @@ pub fn export_warnings(entries: &[VaultEntry]) -> Vec<String> {
                     expiry.trim()
                 ));
             }
+        }
+        if e.unknown_category.is_some() {
+            warnings.push(format!(
+                "\"{}\" has a category this version doesn't know, so the CSV writes it as a login for other apps. Importing the file back into AetherVault keeps the original category.",
+                e.title
+            ));
         }
         formula_cells += row_cells(e)
             .iter()
@@ -483,6 +586,121 @@ mod tests {
         assert!(warnings[1].contains("apostrophe"));
         // A clean export warns about nothing.
         assert!(export_warnings(&[login("Clean", "pw")]).is_empty());
+    }
+
+    #[test]
+    fn round_trips_history_timestamps_mute_rest_and_unknown_category() {
+        let mut e = login("History", "current");
+        e.created_at = 1_600_000_000_000;
+        e.updated_at = 1_700_000_000_000;
+        e.password_updated_at = Some(1_650_000_000_000);
+        e.password_history = vec![
+            crate::model::HistoryItem {
+                password: "old-one".into(),
+                changed_at: 1_640_000_000_000,
+                rest: Default::default(),
+            },
+            crate::model::HistoryItem {
+                password: "older, with comma".into(),
+                changed_at: 1_630_000_000_000,
+                rest: Default::default(),
+            },
+        ];
+        e.audit_muted = Some(true);
+        e.unknown_category = Some(serde_json::json!("spaceship"));
+        e.rest
+            .insert("futureField".into(), serde_json::json!({"x": 1}));
+        e.custom_fields = vec![CustomField {
+            id: "c1".into(),
+            label: "Plain".into(),
+            value: "visible".into(),
+            hidden: false,
+            rest: [("futureKey".to_string(), serde_json::json!(true))]
+                .into_iter()
+                .collect(),
+        }];
+        let back = reimport(&bitwarden_csv(&[e]));
+        let b = &back[0];
+        assert_eq!(b.created_at, 1_600_000_000_000);
+        assert_eq!(b.updated_at, 1_700_000_000_000);
+        assert_eq!(b.password_updated_at, Some(1_650_000_000_000));
+        assert_eq!(b.password_history.len(), 2);
+        assert_eq!(b.password_history[0].password, "old-one");
+        assert_eq!(b.password_history[1].password, "older, with comma");
+        assert_eq!(b.password_history[1].changed_at, 1_630_000_000_000);
+        assert_eq!(b.audit_muted, Some(true));
+        assert_eq!(b.unknown_category, Some(serde_json::json!("spaceship")));
+        assert_eq!(b.rest["futureField"], serde_json::json!({"x": 1}));
+        assert_eq!(
+            b.custom_fields[0].rest["futureKey"],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn nine_digit_passport_is_not_exported_as_ssn_and_1999_stays_1999() {
+        let mut id = VaultEntry::new(Category::Identity, 1);
+        id.title = "Passport".into();
+        id.id_number = "123456789".into();
+        let csv = bitwarden_csv(&[id]);
+        let mut lines = csv.split("\r\n");
+        let cols: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let cells: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let at = |n: &str| cells[cols.iter().position(|c| *c == n).unwrap()];
+        assert_eq!(at("identity_passportnumber"), "123456789");
+        assert_eq!(at("identity_ssn"), "");
+        // An expired 12/99 card is 1999, never resurrected
+        // as expiring in 2099.
+        assert_eq!(
+            split_expiry("12/99"),
+            ("12".to_string(), "1999".to_string())
+        );
+        assert_eq!(
+            split_expiry("01/70"),
+            ("01".to_string(), "1970".to_string())
+        );
+        assert_eq!(
+            split_expiry("12/69"),
+            ("12".to_string(), "2069".to_string())
+        );
+    }
+
+    #[test]
+    fn brand_column_filled_without_duplicating_the_field() {
+        let mut card = VaultEntry::new(Category::Card, 1);
+        card.title = "Card".into();
+        card.card_number = "4111111111111111".into();
+        card.custom_fields = vec![CustomField {
+            id: "1".into(),
+            label: "Brand".into(),
+            value: "Visa".into(),
+            hidden: false,
+            rest: Default::default(),
+        }];
+        let csv = bitwarden_csv(&[card]);
+        assert!(csv.contains("Visa"));
+        let back = reimport(&csv);
+        assert_eq!(
+            back[0]
+                .custom_fields
+                .iter()
+                .filter(|f| f.label == "Brand")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn export_warnings_name_trashed_entries_left_out() {
+        let mut gone = login("Gone", "pw");
+        gone.trashed_at = Some(123);
+        let warnings = export_warnings(&[gone, login("Kept", "pw")]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Trash") && warnings[0].contains('1'));
+        // And the trashed entry really is absent.
+        let mut gone = login("Gone", "pw");
+        gone.trashed_at = Some(123);
+        assert!(!bitwarden_csv(&[gone]).contains("Gone"));
     }
 
     #[test]

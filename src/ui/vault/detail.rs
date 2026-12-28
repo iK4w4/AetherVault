@@ -754,10 +754,18 @@ pub fn show(
                     th.text,
                     (ui.available_width() - 2.0 * layout::CARD_PAD).max(40.0),
                 );
-                let (r, _) = ui.allocate_exact_size(
+                let (r, resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), g.size().y + 2.0 * space::M),
-                    Sense::hover(),
+                    // Focusable only when a screen reader is on,
+                    // like the hint above: the notes body is
+                    // painter-only text and was never announced.
+                    if ui.memory(|mem| mem.options.screen_reader) {
+                        Sense::focusable_noninteractive()
+                    } else {
+                        Sense::hover()
+                    },
                 );
+                name_widget(&resp, Role::Label, true, &format!("Notes: {}", e.notes));
                 neu::surface(
                     ui.painter(),
                     th,

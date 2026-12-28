@@ -50,6 +50,56 @@ enum Screen {
     Vault(Box<Vault>),
 }
 
+/// Decides whether a frame's input counts as user activity
+/// for auto-lock. Three guards, each closing a real hole:
+///
+/// * Only a shown window counts. While the window is hidden
+///   to the tray, minimised or occluded, eframe runs no egui
+///   pass and `App::logic` sees the LAST SHOWN frame's input
+///   (eframe documents this) — counting it there re-noted
+///   the same stale mouse/key events on every periodic
+///   repaint, so the idle deadline never arrived and
+///   auto-lock never fired in the tray.
+/// * Each input frame counts at most once, keyed by its
+///   egui input time: a replay of the same frame (logic-only
+///   ticks while hidden) is not new activity, even when the
+///   first sighting fell inside the throttle window below.
+/// * Notes are throttled to one per 5 s; the idle timeout
+///   is minutes, so finer notes buy nothing.
+struct ActivityTracker {
+    last_noted: Instant,
+    last_seen_input_time_bits: Option<u64>,
+}
+
+impl ActivityTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_noted: now,
+            last_seen_input_time_bits: None,
+        }
+    }
+
+    /// True when the caller should note activity now.
+    fn observe(&mut self, active: bool, shown: bool, input_time: f64, now: Instant) -> bool {
+        if !active || !shown {
+            // Not marked seen: the same input arriving once
+            // the window is shown again is real activity.
+            return false;
+        }
+        let bits = input_time.to_bits();
+        if self.last_seen_input_time_bits == Some(bits) {
+            return false;
+        }
+        self.last_seen_input_time_bits = Some(bits);
+        if now.duration_since(self.last_noted).as_secs() >= 5 {
+            self.last_noted = now;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct AetherApp {
     svc: Arc<Service>,
     prefs: Prefs,
@@ -63,7 +113,7 @@ pub struct AetherApp {
     pending_toast_action: Option<ToastAction>,
     tray: Tray,
     hidden: bool,
-    last_activity: Instant,
+    activity: ActivityTracker,
     started: Instant,
     first_frame_logged: bool,
     update: UpdateUi,
@@ -116,7 +166,7 @@ impl AetherApp {
             pending_toast_action: None,
             tray,
             hidden: false,
-            last_activity: Instant::now(),
+            activity: ActivityTracker::new(Instant::now()),
             started,
             first_frame_logged: false,
             update,
@@ -403,17 +453,38 @@ impl eframe::App for AetherApp {
             self.handle_update_event(ctx, event);
         }
         // 24h periodic / 1h retry while the app stays open.
+        // This periodic repaint is also what kept ticking
+        // `logic` while hidden — which is why activity is
+        // NOT noted here: in a logic-only tick the input is
+        // the last shown frame's, stale (see ActivityTracker).
+        // Activity is noted in `ui`, on a real shown pass.
         let checks_enabled = self.prefs.update_check;
         self.update.maybe_periodic(ctx, checks_enabled);
-        let active = ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO);
-        if active && self.last_activity.elapsed().as_secs() >= 5 {
-            self.last_activity = Instant::now();
-            crate::autolock::note_activity();
-        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // User activity for auto-lock, noted only on a real
+        // shown pass: `ui` does not run while the window is
+        // minimised/occluded, and the shown check covers a
+        // pass that somehow runs while hidden to the tray.
+        // Never note this in `logic` — there the input can be
+        // the last shown frame's, replayed by every periodic
+        // repaint while hidden (see ActivityTracker).
+        let hidden = self.hidden;
+        let (active, shown, input_time) = ctx.input(|i| {
+            (
+                !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO,
+                !hidden && i.viewport().visible() != Some(false),
+                i.time,
+            )
+        });
+        if self
+            .activity
+            .observe(active, shown, input_time, Instant::now())
+        {
+            crate::autolock::note_activity();
+        }
         self.apply_look(&ctx);
         let th = self.theme;
         let full = ui.max_rect();
@@ -565,6 +636,9 @@ impl eframe::App for AetherApp {
             }
             self.notices.clear_pill();
         }
+        if let Some(notice) = crate::install::take_data_notice() {
+            self.notices.sticky(notice, None);
+        }
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             // The new exe reached the UI: it starts, so it is
@@ -574,7 +648,11 @@ impl eframe::App for AetherApp {
                 self.notices.toast(notice);
             }
             if let Some(notice) = self.data_notice.take() {
-                self.notices.toast(notice);
+                // Sticky, not a 7.5 s toast: a migration or
+                // two-vaults warning names folders the user
+                // may need to act on, and must still be on
+                // screen whenever they next look.
+                self.notices.sticky(notice, None);
             }
             crate::log::line(&format!(
                 "startup: first frame after {} ms",
@@ -708,8 +786,33 @@ pub fn run(started: Instant) {
     // Managed (WinGet/Program Files) copies keep data in
     // %LOCALAPPDATA%\AetherVault: copy a beside-exe vault
     // there first (originals kept), now that the instance
-    // claim means no other copy is writing.
+    // claim means no other copy is writing. The claim above
+    // covers only the data folder, so claim the exe folder
+    // too whenever a beside-exe vault exists: a portable
+    // twin running on that vault must stop this copy before
+    // migration copies a moving target, and must not start
+    // on the stale original while this copy runs on the
+    // migrated one.
+    let exe_dir = crate::vault::exe_dir();
+    if !crate::install::same_dir(&exe_dir, &crate::vault::data_dir())
+        && crate::install::vault_present(&exe_dir)
+        && !crate::platform::instance::claim_dir(&exe_dir)
+    {
+        crate::platform::instance::poke_dir(&exe_dir);
+        crate::log::line("second instance: the beside-app vault is open in another copy; exiting");
+        return;
+    }
     crate::install::prepare_data_dir();
+    // Migration failure pins this run beside the exe. Claim
+    // that final folder before opening anything: without it
+    // a portable twin in the exe folder and this copy would
+    // both open the same beside-exe vault, because the
+    // first claim was keyed to the data folder.
+    if !crate::platform::instance::try_acquire() {
+        crate::platform::instance::poke_dir(&crate::vault::data_dir());
+        crate::log::line("second instance: the vault folder is open in another copy; exiting");
+        return;
+    }
     let mut swept = crate::platform::files::sweep_stale_temps_on_startup(&crate::vault::data_dir());
     if crate::vault::data_dir() != crate::vault::exe_dir() {
         swept += crate::platform::files::sweep_stale_temps_on_startup(&crate::vault::exe_dir());
@@ -772,6 +875,39 @@ pub fn run(started: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stale_input_replayed_while_hidden_never_counts_as_activity() {
+        // Regression: activity was noted in `logic` from
+        // whatever input egui last held. Hidden/minimised,
+        // eframe runs logic-only ticks (the 60 s periodic
+        // update repaint) with the last shown frame's input,
+        // so the same stale events re-noted activity every
+        // minute and auto-lock never fired in the tray.
+        let t0 = Instant::now();
+        let mut tracker = ActivityTracker::new(t0);
+        // A real shown frame with input notes activity.
+        assert!(tracker.observe(true, true, 1.0, t0 + Duration::from_secs(6)));
+        // The same frame replayed a minute later (hidden
+        // logic-only tick) must not note it again...
+        assert!(!tracker.observe(true, true, 1.0, t0 + Duration::from_secs(66)));
+        // ...and neither must fresh-looking input while the
+        // window is not shown.
+        assert!(!tracker.observe(true, false, 2.0, t0 + Duration::from_secs(126)));
+        // That input was not marked seen: shown again, it
+        // counts.
+        assert!(tracker.observe(true, true, 2.0, t0 + Duration::from_secs(127)));
+        // Throttle: input 2 s after a note does not note,
+        // but is marked seen, so its later replay (the
+        // hidden-tick shape) cannot note either.
+        assert!(!tracker.observe(true, true, 3.0, t0 + Duration::from_secs(129)));
+        assert!(!tracker.observe(true, true, 3.0, t0 + Duration::from_secs(189)));
+        // Genuinely new shown input after the throttle notes.
+        assert!(tracker.observe(true, true, 4.0, t0 + Duration::from_secs(190)));
+        // No input is never activity.
+        assert!(!tracker.observe(false, true, 5.0, t0 + Duration::from_secs(300)));
+    }
 
     #[test]
     fn zoomed_inner_size_keeps_logical_size_and_clamps() {

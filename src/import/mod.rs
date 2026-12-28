@@ -84,12 +84,28 @@ impl Source {
     }
 
     pub fn import(self, text: &str) -> Imported {
-        match self {
+        let mut result = match self {
             Source::Bitwarden => bitwarden::import(text),
             Source::OnePassword => onepassword::import(text),
             Source::Proton => proton::import(text),
             Source::GenericCsv => generic::import(text),
+        }?;
+        // An imported 2FA secret that cannot make a code must
+        // say so in the preview, whichever source it came
+        // from: importing it silently left the user believing
+        // the code had moved over, with only the health check
+        // to find later. The value itself is kept exactly as
+        // imported, so it can be fixed in the editor.
+        for e in &result.entries {
+            let totp = e.totp().trim();
+            if !totp.is_empty() && !crate::logic::totp_input::is_valid(totp) {
+                result.warnings.push(format!(
+                    "\"{}\" was imported, but its 2FA secret couldn't be read, so it won't make codes. Check the secret in the source app and fix it on the entry before you delete the original.",
+                    e.title
+                ));
+            }
         }
+        Ok(result)
     }
 }
 
@@ -330,7 +346,20 @@ pub(crate) fn normalize_expiry(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_sensitive_label;
+    use super::{is_sensitive_label, Source};
+
+    #[test]
+    fn invalid_imported_totp_warns_instead_of_importing_silently() {
+        let csv = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n\
+                   ,,login,Site,,,0,https://x.example.com,u,p,not-a-real-secret!\n\
+                   ,,login,Good,,,0,https://y.example.com,u,p,JBSWY3DPEHPK3PXP\n";
+        let r = Source::Bitwarden.import(csv).expect("import");
+        assert_eq!(r.entries.len(), 2);
+        // The unreadable secret is kept for fixing, and named.
+        assert_eq!(r.entries[0].totp(), "not-a-real-secret!");
+        assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+        assert!(r.warnings[0].contains("Site") && r.warnings[0].contains("2FA"));
+    }
 
     #[test]
     fn sensitive_labels_match_across_spellings() {

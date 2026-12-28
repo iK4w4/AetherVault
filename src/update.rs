@@ -676,10 +676,15 @@ pub fn read_small_text(path: &Path, cap: usize) -> Option<String> {
 /// old journal or the new one, never a half-written journal
 /// the next launch would misread. A link at the marker path
 /// is removed first, never written through.
+fn random_suffix() -> String {
+    crate::crypto::random_bytes::<8>()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn write_marker(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-    static MARKER_COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             std::fs::remove_file(path)
@@ -688,27 +693,32 @@ fn write_marker(path: &Path, text: &str) -> Result<(), String> {
             return Err("the update marker could not be written".into());
         }
     }
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        MARKER_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
-    ));
-    let tmp = PathBuf::from(tmp_name);
-    let written = (|| -> Result<(), String> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|_| "the update marker could not be written".to_string())?;
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|_| "the update marker could not be written".to_string())
-    })();
-    if let Err(e) = written {
+    // Random temp name, retried on collision: the old
+    // pid+counter name was predictable, so a stranded temp
+    // from a crashed run (pid reused) or a planted file made
+    // every journal write fail with create_new.
+    let mut tmp = PathBuf::new();
+    let mut written = Err("the update marker could not be written".to_string());
+    for _ in 0..8 {
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(format!(".tmp-{}-{}", std::process::id(), random_suffix()));
+        tmp = PathBuf::from(tmp_name);
+        written = (|| -> Result<(), String> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|_| "the update marker could not be written".to_string())?;
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|_| "the update marker could not be written".to_string())
+        })();
+        if written.is_ok() {
+            break;
+        }
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
+    written?;
     if std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return Err("the update marker could not be written".into());
@@ -1191,6 +1201,35 @@ pub fn update_launch_attempt(exe: &Path) -> bool {
 }
 
 fn update_launch_attempt_at(exe: &Path, running_version: &str) -> bool {
+    // A running exe was intact enough to launch. If it is not
+    // the pending build — another version entirely, or the
+    // same version with bytes matching neither journal
+    // fingerprint — the user installed by hand over a pending
+    // journal. That install wins: clear the journal instead
+    // of letting interrupted-swap recovery (which cannot tell
+    // a manual exe from a partial copy) roll back over it.
+    // Direct recover_interrupted_swap callers (swap watcher,
+    // set-aside copy) keep the strict behaviour.
+    if exe.exists() {
+        if let Some(pending) = read_pending_marker(exe) {
+            if pending.state != PendingState::Confirmed {
+                let manual = if !pending_is_running(&pending, running_version) {
+                    true
+                } else if let Some(new) = &pending.new_exe {
+                    match exe_fingerprint(exe) {
+                        Some(fp) => &fp != new && pending.prev_exe.as_ref() != Some(&fp),
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if manual {
+                    let _ = std::fs::remove_file(pending_marker_path(exe));
+                    return false;
+                }
+            }
+        }
+    }
     if recover_interrupted_swap(exe) {
         return true;
     }
@@ -1564,13 +1603,26 @@ fn prepare_staging_dir(dir: &Path) -> Result<(), String> {
             }
         }
     }
-    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .and_then(|f| f.sync_all());
-    let _ = std::fs::remove_file(&probe);
+    let mut written = Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "probe",
+    ));
+    for _ in 0..8 {
+        let probe = dir.join(format!(
+            ".write-probe-{}-{}",
+            std::process::id(),
+            random_suffix()
+        ));
+        written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .and_then(|f| f.sync_all());
+        let _ = std::fs::remove_file(&probe);
+        if written.is_ok() {
+            break;
+        }
+    }
     written.map_err(|_| {
         "the folder AetherVault is in cannot be written to. Move AetherVault.exe and vault.dat to a folder you can write to, then try again. Your current version was not changed".to_string()
     })
@@ -3096,6 +3148,44 @@ mod tests {
         std::fs::write(&exe, b"MZ-part").unwrap();
         assert!(recover_interrupted_swap(&exe));
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_install_over_pending_journal_is_never_rolled_back() {
+        let dir = std::env::temp_dir().join(format!("aethervault-manual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let setup = |name: &str| {
+            let dir = dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("AetherVault.exe");
+            let prev = pe_fixture();
+            let mut new = pe_fixture();
+            new[1000] ^= 0xff;
+            let mut manual = pe_fixture();
+            manual[2000] ^= 0xff;
+            std::fs::write(&exe, &manual).unwrap();
+            std::fs::write(old_exe_path(&exe), &prev).unwrap();
+            std::fs::write(old_marker_path(&exe), b"aethervault update").unwrap();
+            write_pending_marker(
+                &exe,
+                CURRENT_VERSION,
+                Some((new.len() as u64, sha256_hex(&new))),
+                Some((prev.len() as u64, sha256_hex(&prev))),
+            )
+            .unwrap();
+            (exe, manual)
+        };
+        // Newer version installed by hand over the journal.
+        let (exe, manual) = setup("newer");
+        assert!(!update_launch_attempt_at(&exe, "99.0.0"));
+        assert_eq!(std::fs::read(&exe).unwrap(), manual);
+        assert!(!pending_marker_path(&exe).exists());
+        // Same version, different bytes (hotfix reinstall).
+        let (exe, manual) = setup("same-version");
+        assert!(!update_launch_attempt_at(&exe, CURRENT_VERSION));
+        assert_eq!(std::fs::read(&exe).unwrap(), manual);
+        assert!(!pending_marker_path(&exe).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

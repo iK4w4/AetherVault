@@ -14,7 +14,7 @@
   <a href="https://github.com/iK4w4/AetherVault/releases/latest"><img src="https://img.shields.io/github/v/release/iK4w4/AetherVault" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11-333" alt="Platform">
   <img src="https://img.shields.io/badge/built_with-Rust-007ec6" alt="Built with">
-  <img src="https://img.shields.io/badge/download_size-~12.3_MB-brightgreen" alt="Download size">
+  <img src="https://img.shields.io/badge/download_size-~12.5_MB-brightgreen" alt="Download size">
   <img src="https://img.shields.io/badge/license-MIT-333" alt="License">
   <a href="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml"><img src="https://github.com/iK4w4/AetherVault/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
 </p>
@@ -40,9 +40,11 @@
 Get `AetherVault.exe` from the
 [latest release](https://github.com/iK4w4/AetherVault/releases/latest)
 and run it. One file, no installer, no admin rights.
-Or install it with WinGet: `winget install --id iK4w4.AetherVault --exact`
-(a WinGet copy keeps its vault in `%LOCALAPPDATA%\AetherVault`
-and updates with `winget upgrade --id iK4w4.AetherVault --exact`). It draws
+A WinGet package (`iK4w4.AetherVault`) has been submitted and is
+still awaiting approval, so `winget install` does not work yet;
+once it is approved, a WinGet copy will keep its vault in
+`%LOCALAPPDATA%\AetherVault` and update with
+`winget upgrade --id iK4w4.AetherVault --exact`. It draws
 with OpenGL, so it needs a normal Windows 10/11 graphics driver;
 a virtual machine on the Microsoft Basic Display Adapter may not
 be able to open it.
@@ -80,8 +82,11 @@ custom right-click menu, switches, sliders, and dropdowns.
    write it down somewhere safe.
 3. Your vault file (`vault.dat`) lives next to the exe for a
    portable copy, or in `%LOCALAPPDATA%\AetherVault` for a
-   WinGet copy. Keep a portable exe in a folder you can write
-   to, and back up `vault.dat` either way.
+   WinGet copy. If a WinGet copy finds a vault next to the exe,
+   it copies it there once and keeps the original; erasing the
+   vault removes that original too when it opens with the same
+   password or recovery key. Keep a portable exe in a folder
+   you can write to, and back up `vault.dat` either way.
 4. Closing the window quits the app. **Hide to Tray** in the
    sidebar keeps it in the system tray instead.
 

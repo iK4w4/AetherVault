@@ -80,10 +80,38 @@ fn recognizable_item(item: &Value) -> bool {
         &text_or(item.get("templateUuid"), &text_or(item.get("category"), "")),
     )
     .to_uppercase();
-    let known_category = matches!(
-        category.as_str(),
-        "001" | "002" | "003" | "004" | "005" | "006"
-    ) || ["LOGIN", "NOTE", "IDENTITY", "DOCUMENT", "PASSWORD", "CARD"]
+    // 001–006 are the modelled categories; 007 and up (bank
+    // accounts, passports, servers, SSH keys, API credentials,
+    // …) are real 1Password items too — they import as notes
+    // or identities with their fields kept, never as blank
+    // logins and never skipped as unrecognizable.
+    let numeric_category =
+        category.len() == 3 && category.bytes().all(|b| b.is_ascii_digit()) && category != "000";
+    let known_category = numeric_category
+        || [
+            "LOGIN",
+            "NOTE",
+            "IDENTITY",
+            "DOCUMENT",
+            "PASSWORD",
+            "CARD",
+            "PASSPORT",
+            "BANK",
+            "SERVER",
+            "DATABASE",
+            "SSH",
+            "API",
+            "LICENSE",
+            "LICENCE",
+            "MEMBERSHIP",
+            "REWARD",
+            "ROUTER",
+            "EMAIL",
+            "SOCIAL",
+            "MEDICAL",
+            "CRYPTO",
+            "SOFTWARE",
+        ]
         .iter()
         .any(|k| category.contains(k));
     known_category
@@ -536,6 +564,31 @@ fn import_json(data: &Value) -> Imported {
             || cat_hint.contains("DOCUMENT")
             || details.get("documentAttributes").is_some()
             || has_file_field;
+        // A category AetherVault does not model (007 and up:
+        // bank account, server, SSH key, API credential, …)
+        // must not fall through to Login, where it landed as
+        // a blank login. Identity-shaped ones (passport,
+        // driver license, social security) become identities;
+        // the rest become notes. Either way every field is
+        // kept and the preview says what happened.
+        let squashed: String = cat_hint.chars().filter(|c| c.is_alphanumeric()).collect();
+        let identity_shaped = cat_hint == "004"
+            || squashed.contains("IDENTITY")
+            || squashed.contains("PASSPORT")
+            || squashed.contains("DRIVER")
+            || squashed.contains("SOCIALSECURITY");
+        let modelled = matches!(
+            cat_hint.as_str(),
+            "001" | "002" | "003" | "004" | "005" | "006"
+        ) || squashed.contains("LOGIN")
+            || squashed.contains("PASSWORD")
+            || squashed.contains("CREDITCARD")
+            || squashed == "CARD"
+            || squashed.contains("SECURENOTE")
+            || squashed == "NOTE"
+            || identity_shaped
+            || is_document;
+        let other_category = !cat_hint.is_empty() && !modelled;
         if is_document {
             // The item's fields import as a note; the document
             // file itself cannot come over.
@@ -567,7 +620,7 @@ fn import_json(data: &Value) -> Imported {
             e.custom_fields = as_fields(false);
             login_extras(&mut e.custom_fields);
             entries.push(e);
-        } else if cat_hint == "004" || cat_hint.contains("IDENTITY") {
+        } else if identity_shaped {
             let mut e = entry(
                 Category::Identity,
                 &title,
@@ -629,6 +682,22 @@ fn import_json(data: &Value) -> Imported {
                 "driver license",
                 "license number",
             ]);
+            entries.push(e);
+        } else if other_category {
+            warnings.push(format!(
+                "\"{title}\" was imported as a note. AetherVault has no matching category for this 1Password item, so its fields were kept on the note instead of making a blank login."
+            ));
+            let mut e = entry(
+                Category::Note,
+                &title,
+                favorite,
+                tags,
+                notes,
+                created,
+                updated,
+            );
+            e.custom_fields = as_fields(false);
+            login_extras(&mut e.custom_fields);
             entries.push(e);
         } else if cat_hint == "002"
             || cat_hint.contains("CREDIT_CARD")
@@ -701,7 +770,16 @@ fn import_csv(raw: &str) -> Imported {
         return Err("AetherVault doesn't recognize that file as a 1Password export. Check the format you picked above matches the file.".into());
     }
     let cols = Columns::new(&rows[0]);
-    if !cols.has("title") && !cols.has("username") && !cols.has("password") {
+    // A real 1Password CSV always carries `title` plus at
+    // least one credential/address column. Any one of
+    // title/username/password alone also matches other
+    // apps' exports (Chrome, LastPass, a title-only list),
+    // which imported here as blank or title-less logins and
+    // reported success.
+    let credential_column = ["username", "password", "url", "website", "otpauth"]
+        .iter()
+        .any(|c| cols.has(c));
+    if !cols.has("title") || !credential_column {
         return Err("That CSV file doesn't look like a 1Password export. Check the format you picked above matches the file.".into());
     }
     let now = now_ms();
@@ -823,16 +901,47 @@ fn import_csv(raw: &str) -> Imported {
                 "\"{title}\" was imported as a note, but its document file couldn't come with it. Documents can't be moved into AetherVault, so save the file from 1Password separately if you still need it."
             ));
         }
-        let category = if type_col.contains("document") {
+        // The type column names every 1Password category, not
+        // just the modelled ones: a bank account, server, SSH
+        // key or API credential used to fall through to Login
+        // and land as a blank login. Identity-shaped types
+        // become identities, the rest notes with a warning;
+        // their columns are already kept as custom fields.
+        let type_squashed: String = type_col.chars().filter(|c| c.is_alphanumeric()).collect();
+        let category = if type_col.contains("document") || type_squashed == "006" {
             Category::Note
-        } else if type_col.contains("identity") {
+        } else if type_col.contains("identity")
+            || type_col.contains("passport")
+            || type_col.contains("driver")
+            || type_col.contains("social security")
+            || type_squashed == "004"
+        {
             Category::Identity
-        } else if type_col.contains("credit") || type_col.contains("card") {
+        } else if type_col.contains("credit") || type_col.contains("card") || type_squashed == "002"
+        {
             Category::Card
-        } else if type_col.contains("note") && username.is_empty() && password.is_empty() {
+        } else if (type_col.contains("note") || type_squashed == "003")
+            && username.is_empty()
+            && password.is_empty()
+        {
             Category::Note
-        } else {
+        } else if type_col.contains("note") {
+            // A secure note carrying credential columns: the
+            // login slots are where those stay visible.
             Category::Login
+        } else if type_squashed.is_empty()
+            || type_squashed == "001"
+            || type_squashed == "005"
+            || type_col.contains("login")
+            || type_col.contains("password")
+            || type_col.contains("email account")
+        {
+            Category::Login
+        } else {
+            warnings.push(format!(
+                "\"{title}\" was imported as a note. AetherVault has no matching category for this 1Password item, so its fields were kept on the note instead of making a blank login."
+            ));
+            Category::Note
         };
         let mut e = entry(category, &title, fav, tags, notes, now, now);
         e.username = username;
@@ -1343,6 +1452,82 @@ mod tests {
             "{:?}",
             r.warnings
         );
+    }
+
+    #[test]
+    fn categories_007_and_up_import_as_notes_not_blank_logins() {
+        let data = json!({"items": [
+            {"categoryUuid": "007", "overview": {"title": "Bank"},
+             "details": {"sections": [{"fields": [
+                 {"title": "Account number", "value": {"concealed": "12345678"}},
+                 {"title": "Bank name", "value": {"string": "Example Bank"}}]}]}},
+            {"categoryUuid": "112", "overview": {"title": "API key"},
+             "details": {"sections": [{"fields": [
+                 {"title": "Credential", "value": {"concealed": "sk-live-123"}}]}]}},
+            {"categoryUuid": "PASSPORT", "overview": {"title": "Passport"},
+             "details": {"sections": [{"fields": [
+                 {"title": "Passport number", "value": {"string": "X1234567"}},
+                 {"title": "First name", "value": {"string": "Ada"}}]}]}},
+            // No overview/details at all: a bare 007 item with a
+            // title is still a 1Password item, not unrecognizable.
+            {"categoryUuid": "007", "title": "Bare"}
+        ]});
+        let r = import(&data.to_string()).unwrap();
+        assert_eq!(r.entries.len(), 4, "{:?}", r.skipped);
+        assert_eq!(r.entries[0].category, Category::Note);
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "12345678" && f.hidden));
+        assert_eq!(r.entries[1].category, Category::Note);
+        assert!(r.entries[1]
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "sk-live-123" && f.hidden));
+        assert_eq!(r.entries[2].category, Category::Identity);
+        assert_eq!(r.entries[2].id_number, "X1234567");
+        assert_eq!(r.entries[3].category, Category::Note);
+        assert_eq!(
+            r.warnings
+                .iter()
+                .filter(|w| w.contains("imported as a note"))
+                .count(),
+            3,
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn csv_wrong_source_and_other_types() {
+        // Chrome / LastPass / title-only files are not
+        // 1Password exports, however many shared words.
+        for csv in [
+            "name,url,username,password,note\nSite,https://x.example.com,u,p,\n",
+            "url,username,password,extra,name,grouping,fav\nhttps://x.example.com,u,p,,Site,,0\n",
+            "title,notes\nSite,hello\n",
+            "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password\n,,login,Site,,,,https://x.example.com,u,p\n",
+        ] {
+            assert!(import(csv).is_err(), "{csv}");
+        }
+        // Other 1Password types in a real export: note or
+        // identity, never a blank login.
+        let r = import(
+            "title,url,username,password,notes,type,Account number\n\
+             Bank,,,,,Bank Account,12345678\n\
+             Passport,,,,,Passport,\n\
+             Site,https://x.example.com,u,p,,Login,\n",
+        )
+        .unwrap();
+        assert_eq!(r.entries[0].category, Category::Note);
+        assert!(r.entries[0]
+            .custom_fields
+            .iter()
+            .any(|f| f.value == "12345678"));
+        assert_eq!(r.entries[1].category, Category::Identity);
+        assert_eq!(r.entries[2].category, Category::Login);
+        assert_eq!(r.entries[2].username, "u");
+        assert!(r.warnings.iter().any(|w| w.contains("Bank")));
     }
 
     #[test]

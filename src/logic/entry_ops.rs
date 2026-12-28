@@ -395,7 +395,12 @@ fn sanitize_imported(mut e: VaultEntry, now: i64) -> VaultEntry {
 /// backup must not overwrite local edits made at the same ms),
 /// and trash state is always the local one: a trashed entry here
 /// stays trashed, and a trashed incoming copy never trashes a
-/// live local entry.
+/// live local entry. A copy stamped in the future never
+/// overwrites an existing entry: clamping it to `now` still
+/// beat every local edit made before this moment, so an old
+/// backup from a fast-clock machine (or a crafted one)
+/// resurrected its passwords over newer local ones. A future
+/// stamp on a NEW entry is still added, clamped to `now`.
 pub fn import_merge(entries: &mut Vec<VaultEntry>, imported: Vec<VaultEntry>, now: i64) {
     let mut index: HashMap<String, usize> = entries
         .iter()
@@ -403,10 +408,11 @@ pub fn import_merge(entries: &mut Vec<VaultEntry>, imported: Vec<VaultEntry>, no
         .map(|(i, e)| (e.id.clone(), i))
         .collect();
     for incoming in imported {
+        let future_stamped = incoming.updated_at > now.max(0);
         let incoming = sanitize_imported(incoming, now);
         match index.get(&incoming.id).copied() {
             Some(i) => {
-                if incoming.updated_at > entries[i].updated_at {
+                if !future_stamped && incoming.updated_at > entries[i].updated_at {
                     let trashed = entries[i].trashed_at;
                     let mut winner = incoming;
                     winner.trashed_at = trashed;
@@ -439,7 +445,11 @@ pub fn restore_counts(
     let (mut added, mut updated, mut unchanged, mut added_trashed) = (0, 0, 0, 0);
     for item in incoming {
         // sanitize_imported clamps: zero stays oldest,
-        // far-future becomes `now`.
+        // far-future becomes `now` — but a future-stamped
+        // copy never overwrites an existing entry (see
+        // `import_merge`), so it counts as unchanged and
+        // does not raise the bar for a later copy either.
+        let future_stamped = item.updated_at > now.max(0);
         let stamp = clamp_imported_time(item.updated_at, now);
         if item.id.is_empty() {
             added += 1;
@@ -456,7 +466,7 @@ pub fn restore_counts(
                 }
                 updated_at.insert(item.id.as_str(), stamp);
             }
-            Some(&local) if stamp > local => {
+            Some(&local) if !future_stamped && stamp > local => {
                 updated += 1;
                 updated_at.insert(item.id.as_str(), stamp);
             }
@@ -1091,37 +1101,56 @@ mod tests {
         import_merge(&mut entries, vec![zero], 200);
         assert_eq!(entries[0].password(), "local");
         assert_eq!(entries[0].updated_at, 100);
-        // Far-future stamps clamp to `now`: the copy wins once
-        // over the older local entry, but is stored as `now`,
-        // not as a date no later edit can beat.
+        // A future stamp never overwrites an existing entry:
+        // clamped to `now` it would still beat every local
+        // edit made before this moment, resurrecting an old
+        // backup's password over a newer local one.
         let mut future = login("x", "future");
         future.created_at = i64::MAX;
         future.updated_at = i64::MAX;
         assert_eq!(
             restore_counts(&entries, std::slice::from_ref(&future), 200),
-            (0, 1, 0, 0)
-        );
-        import_merge(&mut entries, vec![future.clone()], 200);
-        assert_eq!(entries[0].password(), "future");
-        assert_eq!(entries[0].created_at, 200);
-        assert_eq!(entries[0].updated_at, 200);
-        // A later local edit beats that same copy on re-import.
-        entries[0].password = Some("edited".into());
-        entries[0].updated_at = 300;
-        assert_eq!(
-            restore_counts(&entries, std::slice::from_ref(&future), 200),
             (0, 0, 1, 0)
         );
-        import_merge(&mut entries, vec![future], 200);
-        assert_eq!(entries[0].password(), "edited");
+        import_merge(&mut entries, vec![future.clone()], 200);
+        assert_eq!(entries[0].password(), "local");
+        assert_eq!(entries[0].updated_at, 100);
+        // Even a stamp one millisecond ahead is future.
+        let mut barely_future = login("x", "barely");
+        barely_future.updated_at = 201;
+        import_merge(&mut entries, vec![barely_future], 200);
+        assert_eq!(entries[0].password(), "local");
+        // A genuinely newer copy at `now` still wins.
+        let mut current = login("x", "current");
+        current.updated_at = 200;
+        assert_eq!(
+            restore_counts(&entries, std::slice::from_ref(&current), 200),
+            (0, 1, 0, 0)
+        );
+        import_merge(&mut entries, vec![current], 200);
+        assert_eq!(entries[0].password(), "current");
+        // A future-stamped NEW entry is added, clamped to
+        // `now`, not stored at a date no later edit can beat.
+        let mut future_new = login("z", "future-new");
+        future_new.created_at = i64::MAX;
+        future_new.updated_at = i64::MAX;
+        assert_eq!(
+            restore_counts(&entries, std::slice::from_ref(&future_new), 200),
+            (1, 0, 0, 0)
+        );
+        import_merge(&mut entries, vec![future_new], 200);
+        let added_future = entries.iter().find(|e| e.id == "z").unwrap();
+        assert_eq!(added_future.created_at, 200);
+        assert_eq!(added_future.updated_at, 200);
         // A new entry with no timestamps is added as oldest,
         // not stamped `now`.
         let mut added = login("y", "new");
         added.created_at = 0;
         added.updated_at = 0;
         import_merge(&mut entries, vec![added], 200);
-        assert_eq!(entries[1].created_at, 0);
-        assert_eq!(entries[1].updated_at, 0);
+        let added = entries.iter().find(|e| e.id == "y").unwrap();
+        assert_eq!(added.created_at, 0);
+        assert_eq!(added.updated_at, 0);
     }
 
     #[test]

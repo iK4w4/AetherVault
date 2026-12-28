@@ -141,6 +141,11 @@ pub fn default_payload() -> Value {
 /// zxcvbn scores every common-list password 0, and the
 /// interface requires a score of at least 2.
 pub fn validate_master_password(pw: &str) -> Result<()> {
+    // Judge the form that will actually be derived from
+    // (NFKC): eight fullwidth characters are eight characters,
+    // and a breached password typed fullwidth is still breached.
+    let normalized = crypto::normalize_credential(pw);
+    let pw: &str = &normalized;
     if pw.chars().count() < 8 {
         return Err(VaultError::Validation(
             "Master password must be at least 8 characters.".into(),
@@ -229,7 +234,10 @@ impl KeySlot {
         params: KdfParams,
     ) -> Result<KeySlot> {
         let salt = crypto::random_bytes::<SALT_LEN>();
-        let kek = crypto::derive_kek(secret, &salt, &params)?;
+        // New slots always derive from the NFKC form, so the
+        // same password typed in an equivalent form opens them.
+        let normalized = crypto::normalize_credential(secret);
+        let kek = crypto::derive_kek(&normalized, &salt, &params)?;
         let (wrap_nonce, wrapped) = crypto::wrap_master_key(&kek, mk, aad)?;
         Ok(KeySlot {
             salt,
@@ -239,16 +247,49 @@ impl KeySlot {
         })
     }
 
-    fn unlock(&self, secret: &str, aad: &[u8]) -> Result<MasterKey> {
+    fn unlock_form(&self, secret: &str, aad: &[u8]) -> Result<MasterKey> {
         let kek = crypto::derive_kek(secret, &self.salt, &self.params)?;
         crypto::unwrap_master_key(&kek, &self.wrap_nonce, &self.wrapped, aad)
             .map_err(|_| VaultError::InvalidCredentials)
+    }
+
+    /// Unlock, reporting whether only the RAW (pre-normalization)
+    /// form matched. A slot written before NFKC derivation holds
+    /// the raw form of a non-NFKC password: it must still open
+    /// with that exact password, and the caller then re-wraps it
+    /// to the normalized form. Trying normalized first means a
+    /// current slot costs one derivation; the raw retry runs
+    /// only when the typed form differs from its NFKC form, so
+    /// ordinary wrong passwords never pay double.
+    fn unlock_with_form(&self, secret: &str, aad: &[u8]) -> Result<(MasterKey, bool)> {
+        let normalized = crypto::normalize_credential(secret);
+        match self.unlock_form(&normalized, aad) {
+            Ok(mk) => Ok((mk, false)),
+            Err(e) => {
+                if normalized.as_str() == secret {
+                    Err(e)
+                } else {
+                    self.unlock_form(secret, aad).map(|mk| (mk, true))
+                }
+            }
+        }
+    }
+
+    fn unlock(&self, secret: &str, aad: &[u8]) -> Result<MasterKey> {
+        self.unlock_with_form(secret, aad).map(|(mk, _)| mk)
     }
 
     /// Pure probe: does this secret unwrap the slot? No session
     /// change, no throttle recording — for `verify_*` commands.
     fn probes(&self, secret: &str, aad: &[u8]) -> bool {
         self.unlock(secret, aad).is_ok()
+    }
+
+    fn same_slot(&self, other: &KeySlot) -> bool {
+        self.salt == other.salt
+            && self.wrap_nonce == other.wrap_nonce
+            && self.wrapped == other.wrapped
+            && self.params == other.params
     }
 }
 
@@ -800,6 +841,12 @@ pub struct Session {
     /// it for the UI to surface as a toast. Cleared by the
     /// next write that leaves a good backup behind.
     pub backup_warning: Option<String>,
+    /// This session opened only via the raw, pre-NFKC form of
+    /// the password: the slot on disk still holds that form and
+    /// `post_unlock_upgrade` re-wraps it to the normalized form
+    /// (deferred while the session came from the backup copy,
+    /// like every other unlock upgrade).
+    pub credential_legacy_form: bool,
 }
 
 /// Field specs the field-access commands accept. Direct
@@ -984,6 +1031,19 @@ pub enum EraseCredential {
     LockedOut,
     /// The vault is too damaged to judge the secret at all.
     Unprovable,
+}
+
+/// Outcome of `VaultStore::erase_everywhere` for the
+/// beside-exe copy a managed install migrated from.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum BesideErase {
+    /// No beside copy remains: it was erased with the same
+    /// credential, or there never was one.
+    Complete,
+    /// A beside copy in this folder was kept because the
+    /// credential did not prove it; an erase marker stops
+    /// migration from restoring it.
+    BesideKept(PathBuf),
 }
 
 /// What a persist does with `vault.dat.bak`.
@@ -1268,7 +1328,12 @@ impl VaultStore {
                 .map(|s| s.params.below_floor())
                 .unwrap_or(false)
         };
-        if from_backup && (format_upgrade || slot_below_floor) {
+        // A slot that only opened via the raw pre-NFKC form is
+        // re-wrapped to the normalized form here, with the
+        // secret in hand — same deferral and sync rules as a
+        // below-floor slot.
+        let legacy_form = session.credential_legacy_form && aad == SLOT_PASSWORD_AAD;
+        if from_backup && (format_upgrade || slot_below_floor || legacy_form) {
             // Defer the upgrade entirely. Persisting it now
             // would rewrite BOTH files from the backup
             // generation: the corrupt primary (the only copy
@@ -1288,7 +1353,7 @@ impl VaultStore {
             });
             return;
         }
-        if !format_upgrade && !slot_below_floor {
+        if !format_upgrade && !slot_below_floor && !legacy_form {
             // A crash between the primary landing and the backup
             // sync can leave a weak/old-format envelope in
             // `.bak` with no upgrade trigger left. Heal it here.
@@ -1329,7 +1394,7 @@ impl VaultStore {
         // re-wrap used to fall through to the persist and still
         // announce "strengthened".
         let mut strengthened = false;
-        if slot_below_floor {
+        if slot_below_floor || legacy_form {
             match create_slot(secret, session.master_key.expose(), aad) {
                 Ok(new_slot) => {
                     if aad == SLOT_PASSWORD_AAD {
@@ -1377,7 +1442,12 @@ impl VaultStore {
         // generation when `from_backup`): it is healthy again,
         // so the next save may rotate it normally.
         session.from_backup = false;
-        let mut note = if format_upgrade && strengthened {
+        if strengthened {
+            session.credential_legacy_form = false;
+        }
+        let mut note = if legacy_form && strengthened && !format_upgrade && !slot_below_floor {
+            "Your master password was updated to its standard form, so typing it the same way on another keyboard still opens your vault.".to_string()
+        } else if format_upgrade && strengthened {
             "Your vault file was upgraded to the current format, with stronger tamper protection, and your unlock protection was strengthened to the current settings. Older copies of AetherVault can no longer open it.".to_string()
         } else if format_upgrade {
             "Your vault file was upgraded to the current format, with stronger tamper protection. Older copies of AetherVault can no longer open it.".to_string()
@@ -1391,7 +1461,7 @@ impl VaultStore {
         }
         match backup_outcome {
             BackupOutcome::Stale => note.push_str(
-                " But the backup copy (vault.dat.bak) could not be updated, so it may still hold the older, weaker protection. Delete vault.dat.bak next to the app yourself.",
+                " But the backup copy (vault.dat.bak) could not be updated, so it may still hold the older, weaker protection. Delete vault.dat.bak from the vault folder yourself.",
             ),
             BackupOutcome::Removed => note.push_str(
                 " But the backup copy (vault.dat.bak) could not be updated and was removed, so there is no backup copy until your next save.",
@@ -1405,7 +1475,9 @@ impl VaultStore {
     }
 
     /// If `.bak` still holds an older-format or below-floor
-    /// envelope while the primary is current, sync it to the
+    /// envelope while the primary is current, or its credential
+    /// slots differ from the primary's (a crash-split rewrap),
+    /// sync it to the
     /// primary bytes. Best-effort: returns the plain warning
     /// for the caller to surface when the sync fails (a weak
     /// backup copy undoes slot strengthening), instead of
@@ -1431,9 +1503,6 @@ impl VaultStore {
                 (Some(b), Some(s)) => b.params.below_floor() && !s.params.below_floor(),
                 _ => false,
             };
-        if !stale {
-            return None;
-        }
         let bytes = read_capped(&self.path, MAX_VAULT_BYTES).ok()?;
         if bytes.len() as u64 > MAX_VAULT_BYTES {
             return None;
@@ -1443,16 +1512,37 @@ impl VaultStore {
         if assert_envelope_belongs_to(&primary, &session.master_key).is_err() {
             return None;
         }
+        // Credential split: a password/recovery change syncs
+        // `.bak` to the NEW envelope before the primary moves,
+        // so a crash between the two leaves primary=old
+        // credential, .bak=new credential — for recovery
+        // rotation a key that was never shown. Steady state
+        // has identical slots in both files (payload generation
+        // may lag, slots may not), so differing slots in a
+        // `.bak` that provably belongs to this master key mean
+        // a split rewrap: the primary the user just unlocked
+        // with a known credential is authoritative. A foreign
+        // `.bak` is never touched on this ground.
+        let split = assert_envelope_belongs_to(&bak_env, &session.master_key).is_ok()
+            && (!bak_env.password_slot.same_slot(&primary.password_slot)
+                || match (&bak_env.recovery_slot, &primary.recovery_slot) {
+                    (Some(b), Some(p)) => !b.same_slot(p),
+                    (None, None) => false,
+                    _ => true,
+                });
+        if !stale && !split {
+            return None;
+        }
         match sync(&bytes) {
             Ok(BackupOutcome::Synced) => None,
             // Removed is not healed: the weak copy is gone,
             // but so is the backup. Say which happened.
             Ok(_) => Some(
-                "The backup copy (vault.dat.bak) held older, weaker protection and could not be updated, so it was removed. There is no backup copy until your next save."
+                "The backup copy (vault.dat.bak) held older protection or a different password or recovery key and could not be updated, so it was removed. There is no backup copy until your next save."
                     .to_string(),
             ),
             Err(_) => Some(
-                "The backup copy (vault.dat.bak) still holds older, weaker protection and could not be updated. Delete vault.dat.bak next to the app yourself."
+                "The backup copy (vault.dat.bak) still holds older protection or a different password or recovery key and could not be updated. Delete vault.dat.bak from the vault folder yourself."
                     .to_string(),
             ),
         }
@@ -1636,7 +1726,7 @@ impl VaultStore {
             return Ok(BackupOutcome::Removed);
         }
         Err(VaultError::Validation(
-            "Nothing was changed: the backup copy (vault.dat.bak) could not be updated or removed, and finishing would leave the old credential working on that backup copy. Close any program using vault.dat.bak, or delete vault.dat.bak next to the app yourself, then try again."
+            "Nothing was changed: the backup copy (vault.dat.bak) could not be updated or removed, and finishing would leave the old credential working on that backup copy. Close any program using vault.dat.bak, or delete vault.dat.bak from the vault folder yourself, then try again."
                 .into(),
         ))
     }
@@ -1773,7 +1863,7 @@ impl VaultStore {
                     Ok(false)
                 }
                 Err(_) => Err(VaultError::Validation(
-                    "The vault file on disk doesn't match this vault, so nothing was saved. Lock AetherVault, check the vault file next to the app, then unlock again."
+                    "The vault file on disk doesn't match this vault, so nothing was saved. Lock AetherVault, check the vault file in the vault folder, then unlock again."
                         .into(),
                 )),
             },
@@ -1876,7 +1966,7 @@ impl VaultStore {
                     .to_string(),
             ),
             BackupOutcome::Stale => Some(
-                "The backup copy (vault.dat.bak) could not be updated, so it may still hold older data. Delete vault.dat.bak next to the app yourself."
+                "The backup copy (vault.dat.bak) could not be updated, so it may still hold older data. Delete vault.dat.bak from the vault folder yourself."
                     .to_string(),
             ),
         };
@@ -1964,6 +2054,7 @@ impl VaultStore {
             generation: [0u8; GENERATION_LEN],
             upgrade_note: None,
             backup_warning: None,
+            credential_legacy_form: false,
         };
         // Persist with the fresh session; on failure the caller
         // gets the error and no session (nothing half-written —
@@ -2003,7 +2094,9 @@ impl VaultStore {
 
     fn unlock_password_from(&self, password: &str, path: &Path) -> AttemptResult {
         let env = self.read_envelope_from(path)?;
-        let mk = env.password_slot.unlock(password, SLOT_PASSWORD_AAD)?;
+        let (mk, legacy_form) = env
+            .password_slot
+            .unlock_with_form(password, SLOT_PASSWORD_AAD)?;
         // Past the unwrap the credential is proven: MAC or
         // payload failure is damage, never a wrong password.
         verify_header_mac(&env, &mk).map_err(UnlockAttemptErr::CorruptAfterCredential)?;
@@ -2022,6 +2115,7 @@ impl VaultStore {
             generation: env.generation,
             upgrade_note: None,
             backup_warning: None,
+            credential_legacy_form: legacy_form,
         })
     }
 
@@ -2072,6 +2166,7 @@ impl VaultStore {
             generation: env.generation,
             upgrade_note: None,
             backup_warning: None,
+            credential_legacy_form: false,
         })
     }
 
@@ -2552,6 +2647,15 @@ impl VaultStore {
                 self.throttle.record_failure(now);
                 return Err(VaultError::InvalidCredentials);
             }
+            // Same password in an equivalent Unicode form is
+            // still the same password.
+            if crypto::normalize_credential(current).as_str()
+                == crypto::normalize_credential(new_password).as_str()
+            {
+                return Err(VaultError::Validation(
+                    "That's the same as your current password. Pick a different one.".into(),
+                ));
+            }
         }
         let new_slot =
             KeySlot::create(new_password, session.master_key.expose(), SLOT_PASSWORD_AAD)?;
@@ -2572,6 +2676,7 @@ impl VaultStore {
         session.generation = new_env.generation;
         session.from_backup = false;
         session.unlocked_via_recovery = false;
+        session.credential_legacy_form = false;
         Self::note_backup_outcome(session, outcome);
         self.throttle.reset();
         Ok(())
@@ -2637,16 +2742,75 @@ impl VaultStore {
             // key — erase must not leave either behind.
             remaining.extend(crate::platform::files::sweep_export_temps_force(dir));
         }
+        // The same stranded export temp in Downloads / Desktop /
+        // Documents is the same plaintext: sweep those too
+        // (age-gated there — another copy may be exporting).
+        let swept = crate::platform::files::sweep_export_temps_known_folders();
+        if swept > 0 {
+            crate::log::line(&format!(
+                "erase: swept {swept} stranded export temp file(s) from the usual export folders"
+            ));
+        }
         if remaining.is_empty() {
             Ok(())
         } else {
             // never report a successful erase while vault
             // copies remain on disk.
             Err(VaultError::Validation(format!(
-                "AetherVault couldn't delete {} next to the app, so the vault may not be fully erased. Close any program using those files and try again, or delete them yourself.",
-                remaining.join(", ")
+                "AetherVault couldn't delete {} in {}, so the vault may not be fully erased. Close any program using those files and try again, or delete them yourself.",
+                remaining.join(", "),
+                self.path
+                    .parent()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| "the vault folder".to_string())
             )))
         }
+    }
+
+    /// Erase this vault AND the beside-exe copy a managed
+    /// install migrated from, so the erased vault cannot be
+    /// migrated back to life on the next launch. The beside
+    /// copy is deleted only when the same secret proves it
+    /// (`check_erase_credential` on that copy): it may have
+    /// diverged, had its password changed, or belong to a
+    /// different vault entirely, and erase must not delete a
+    /// vault the credential does not prove. An unproven copy
+    /// is kept untouched and an erase marker is left in this
+    /// vault's folder so migration never resurrects it; the
+    /// caller must tell the user it was kept. Portable copies
+    /// (same folder) and a missing beside copy are `Complete`.
+    pub fn erase_everywhere(&self, secret: &str, exe_dir: &Path) -> Result<BesideErase> {
+        let data_dir = self
+            .path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        if crate::install::same_dir(exe_dir, &data_dir) || !crate::install::vault_present(exe_dir) {
+            self.erase()?;
+            let _ = std::fs::remove_file(crate::install::erased_marker_path(&data_dir));
+            return Ok(BesideErase::Complete);
+        }
+        let beside = VaultStore::new(exe_dir.join("vault.dat"));
+        let proven = beside.check_erase_credential(secret) == EraseCredential::Proven;
+        self.erase()?;
+        if !proven {
+            crate::install::mark_erased(&data_dir).map_err(|e| {
+                VaultError::Validation(format!(
+                    "Your vault was erased, but a copy beside the app in {} could not be proven with the same password or recovery key and was kept, and AetherVault could not mark it as erased ({e}). Delete vault.dat and vault.dat.bak in that folder yourself, or it may be restored on the next launch.",
+                    exe_dir.display()
+                ))
+            })?;
+            return Ok(BesideErase::BesideKept(exe_dir.to_path_buf()));
+        }
+        if let Err(e) = beside.erase() {
+            // The main vault is gone; keep the beside copy
+            // from being migrated back while the user deals
+            // with whatever blocked its deletion.
+            let _ = crate::install::mark_erased(&data_dir);
+            return Err(e);
+        }
+        let _ = std::fs::remove_file(crate::install::erased_marker_path(&data_dir));
+        Ok(BesideErase::Complete)
     }
 
     /// Import an encrypted backup through the unlock throttle:
@@ -2749,7 +2913,9 @@ pub fn sweep_temps_force(dir: &Path) -> Vec<String> {
         };
         if s.starts_with(".vault.") && s.ends_with(".tmp") {
             let _ = std::fs::remove_file(entry.path());
-            if entry.path().exists() {
+            // symlink_metadata, not exists(): a dangling link
+            // left behind still counts as remaining.
+            if std::fs::symlink_metadata(entry.path()).is_ok() {
                 remaining.push(s.to_string());
             }
         }
@@ -2792,10 +2958,7 @@ fn reconcile_crashed_rotation(dir: &Path) {
         let Ok(modified) = metadata.modified() else {
             continue;
         };
-        let stale = modified
-            .elapsed()
-            .map(|age| age >= std::time::Duration::from_secs(60))
-            .unwrap_or(false);
+        let stale = crate::platform::files::temp_is_stale(modified, std::time::SystemTime::now());
         if stale {
             candidates.push((modified, path));
         }
@@ -2830,17 +2993,17 @@ pub fn sweep_stale_temps(dir: &Path) {
             // and rename silently loses that write — including
             // throttle sidecar writes, which swallowed the error
             // and dropped the recorded failure. Crash leftovers
-            // are old by definition; 60 s is generous.
-            let fresh = entry
-                .metadata()
+            // are old by definition; 60 s is generous. Judged on
+            // the link itself (symlink_metadata): entry.metadata
+            // follows links, so a dangling link read as fresh
+            // forever and was never swept, and a link to a fresh
+            // file hid a stale temp name. A far-future stamp is
+            // stale too (see temp_is_stale).
+            let stale = std::fs::symlink_metadata(entry.path())
                 .and_then(|m| m.modified())
-                .map(|t| {
-                    t.elapsed()
-                        .map(|age| age < std::time::Duration::from_secs(60))
-                        .unwrap_or(true)
-                })
-                .unwrap_or(true);
-            if !fresh {
+                .map(|t| crate::platform::files::temp_is_stale(t, std::time::SystemTime::now()))
+                .unwrap_or(false);
+            if stale {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -3100,6 +3263,57 @@ mod tests {
         assert!(validate_master_password("  aaaaaaaa  ").is_ok());
         // A strong passphrase still passes.
         assert!(store.create("correct horse battery staple 9!").is_ok());
+    }
+
+    #[test]
+    fn nfkc_password_forms_open_and_legacy_raw_slot_upgrades() {
+        // Created decomposed + fullwidth; the composed / ASCII
+        // typing of the same password must open it.
+        let store = temp_store("nfkc");
+        let decomposed = "cafe\u{301} \u{ff11}\u{ff12}\u{ff13} passphrase!";
+        let composed = "caf\u{e9} 123 passphrase!";
+        let (session, _) = store.create(decomposed).expect("create");
+        drop(session);
+        let s = store.unlock_password(composed).expect("composed opens");
+        assert!(!s.credential_legacy_form);
+        drop(s);
+        assert!(store.unlock_password(decomposed).is_ok());
+
+        // A pre-normalization vault: slot derived from the RAW
+        // decomposed form. Exact form opens it, the unlock
+        // re-wraps to NFKC, and afterwards the composed form
+        // opens primary and backup alike.
+        let store = temp_store("nfkc-legacy");
+        let (session, _) = store.create(composed).expect("create");
+        let mut env = store.read_envelope_from(&store.path).expect("env");
+        let salt = crypto::random_bytes::<SALT_LEN>();
+        let kek = crypto::derive_kek(decomposed, &salt, &KdfParams::DEFAULT).expect("kek");
+        let (wrap_nonce, wrapped) =
+            crypto::wrap_master_key(&kek, session.master_key.expose(), SLOT_PASSWORD_AAD)
+                .expect("wrap");
+        env.password_slot = KeySlot {
+            salt,
+            wrap_nonce,
+            wrapped,
+            params: KdfParams::DEFAULT,
+        };
+        let bytes = serialize_envelope(&env, &session.master_key).expect("serialize");
+        std::fs::write(&store.path, &bytes).expect("write primary");
+        std::fs::write(store.backup_path(), &bytes).expect("write backup");
+        drop(session);
+        // Composed form does NOT open the raw slot yet.
+        assert!(store.unlock_password(composed).is_err());
+        let s = store.unlock_password(decomposed).expect("exact raw opens");
+        assert!(!s.credential_legacy_form, "rewrap cleared the flag");
+        assert!(s.upgrade_note.is_some(), "rewrap is announced");
+        drop(s);
+        assert!(store.unlock_password(composed).is_ok(), "primary upgraded");
+        // Backup copy was synced to the normalized slot too.
+        let bak_env = store.read_envelope_from(&store.backup_path()).expect("bak");
+        assert!(bak_env
+            .password_slot
+            .unlock(composed, SLOT_PASSWORD_AAD)
+            .is_ok());
     }
 
     #[test]
@@ -3792,6 +4006,53 @@ mod tests {
         assert!(!store.backup_path().exists());
         assert!(!store.throttle_path().exists());
     }
+    #[test]
+    fn erase_everywhere_removes_proven_beside_copy_and_keeps_unproven() {
+        // Same credential: the migrated beside-exe copy goes
+        // too, so the next launch cannot resurrect the vault.
+        let data = temp_store("erase-everywhere-data");
+        data.create("correct horse battery staple 9!")
+            .expect("create data");
+        let beside = temp_store("erase-everywhere-beside");
+        beside
+            .create("correct horse battery staple 9!")
+            .expect("create beside");
+        let beside_dir = beside.path.parent().unwrap().to_path_buf();
+        assert_eq!(
+            data.erase_everywhere("correct horse battery staple 9!", &beside_dir)
+                .expect("erase everywhere"),
+            BesideErase::Complete
+        );
+        assert!(!data.exists(), "data vault erased");
+        assert!(!beside.exists(), "beside copy erased, not resurrectable");
+
+        // Different credential: the beside copy is a
+        // different vault as far as proof goes — kept
+        // untouched, marked so migration cannot restore it.
+        let data = temp_store("erase-kept-data");
+        data.create("correct horse battery staple 9!")
+            .expect("create data");
+        let beside = temp_store("erase-kept-beside");
+        beside
+            .create("different passphrase entirely 7!")
+            .expect("create beside");
+        let beside_dir = beside.path.parent().unwrap().to_path_buf();
+        let data_dir = data.path.parent().unwrap().to_path_buf();
+        assert_eq!(
+            data.erase_everywhere("correct horse battery staple 9!", &beside_dir)
+                .expect("erase with kept beside"),
+            BesideErase::BesideKept(beside_dir.clone())
+        );
+        assert!(!data.exists(), "data vault erased");
+        assert!(beside.exists(), "unproven beside copy kept");
+        assert_eq!(
+            crate::install::migrate(&beside_dir, &data_dir),
+            crate::install::Migration::ErasedBesideKept,
+            "kept copy must not migrate back to life"
+        );
+        assert!(!data.exists(), "still erased after migration attempt");
+    }
+
     #[test]
     fn default_payload_palette_is_violet() {
         assert_eq!(default_payload()["settings"]["palette"], "violet");
@@ -4578,6 +4839,51 @@ mod tests {
             .read_envelope_from(&store.backup_path())
             .expect("read healed bak");
         assert_eq!(bak_env.password_slot.params, KdfParams::DEFAULT);
+    }
+
+    #[test]
+    fn credential_split_backup_heals_to_primary_at_unlock() {
+        // Crash after .bak synced to the new recovery slot but
+        // before the primary moved: primary=old key, .bak=new
+        // (never shown) key. Unlocking the primary must heal
+        // .bak back to the primary slots.
+        let store = temp_store("credential-split");
+        let (session, recovery) = store
+            .create("correct horse battery staple 9!")
+            .expect("create");
+        let mut env = store.read_envelope_from(&store.path).expect("env");
+        env.recovery_slot = Some(
+            KeySlot::create(
+                "AEV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX",
+                session.master_key.expose(),
+                SLOT_RECOVERY_AAD,
+            )
+            .expect("new recovery slot"),
+        );
+        std::fs::write(
+            store.backup_path(),
+            serialize_envelope(&env, &session.master_key).expect("serialize"),
+        )
+        .expect("write split bak");
+        drop(session);
+        let s = store
+            .unlock_password("correct horse battery staple 9!")
+            .expect("unlock primary");
+        drop(s);
+        let bak_env = store.read_envelope_from(&store.backup_path()).expect("bak");
+        let primary = store.read_envelope_from(&store.path).expect("primary");
+        assert!(bak_env
+            .recovery_slot
+            .as_ref()
+            .unwrap()
+            .same_slot(primary.recovery_slot.as_ref().unwrap()));
+        // The known old recovery key opens the healed backup.
+        assert!(bak_env
+            .recovery_slot
+            .as_ref()
+            .unwrap()
+            .unlock(&recovery, SLOT_RECOVERY_AAD)
+            .is_ok());
     }
 
     #[test]

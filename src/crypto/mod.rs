@@ -146,9 +146,28 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     b
 }
 
+/// The form a credential is derived from: Unicode NFKC. The
+/// same password typed on different keyboards / IMEs can arrive
+/// as different code points — composed vs decomposed accents,
+/// fullwidth vs ASCII, a ligature vs its letters — and raw-byte
+/// derivation made those different passwords, locking the owner
+/// out for typing what looks identical. New slots and backups
+/// derive from this form; readers also try the raw form so
+/// vaults and backups written before normalization still open
+/// with the exact password they were created with (and a vault
+/// that opens that way is re-wrapped to the normalized form at
+/// unlock). The copy is wiped on drop like any credential.
+pub fn normalize_credential(secret: &str) -> Zeroizing<String> {
+    use unicode_normalization::UnicodeNormalization;
+    Zeroizing::new(secret.nfkc().collect())
+}
+
 /// Derive a 32-byte KEK from a password (or recovery key) + salt
 /// using Argon2id with the given parameters. Callers reading
-/// parameters from a file must `check_bounds()` first.
+/// parameters from a file must `check_bounds()` first. This is
+/// the raw primitive: credential callers pass
+/// `normalize_credential` output (and try the raw form only as
+/// the pre-normalization compatibility path).
 pub fn derive_kek(
     secret: &str,
     salt: &[u8; SALT_LEN],

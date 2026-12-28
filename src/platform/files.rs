@@ -244,15 +244,29 @@ fn own_temp_pid(name: &str) -> Option<u32> {
         .or_else(|| stale_temp_pid(name))
 }
 
+/// Is a temp old enough to sweep? At least a minute old — or
+/// stamped more than a day in the FUTURE, which no in-flight
+/// write can be: a clock set far ahead when the temp was
+/// written (then corrected) otherwise strands plaintext
+/// forever, because its age never reaches a minute.
+pub(crate) fn temp_is_stale(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    match now.duration_since(modified) {
+        Ok(age) => age >= std::time::Duration::from_secs(60),
+        Err(future) => future.duration() >= std::time::Duration::from_secs(24 * 60 * 60),
+    }
+}
+
 /// Remove stranded `write_atomic` temps in `dir`: a crash
 /// between temp create and rename leaves the temp behind
 /// indefinitely, and for a CSV export or recovery sheet that
 /// temp is full plaintext secrets. Only this app's exact temp
 /// shape is touched, never a temp owned by this process, never
 /// a fresh temp (another portable copy may be writing it right
-/// now), and only regular files. `only_base` restricts the
-/// sweep to one destination's temps. Returns how many were
-/// removed.
+/// now), and only regular files or links (removing a link
+/// removes the link, never its target — a dangling link with
+/// our temp name otherwise stayed forever). `only_base`
+/// restricts the sweep to one destination's temps. Returns
+/// how many were removed.
 fn sweep_stale_temps(dir: &Path, only_base: Option<&str>) -> usize {
     sweep_stale_temps_at(dir, only_base, std::time::SystemTime::now())
 }
@@ -282,15 +296,14 @@ fn sweep_stale_temps_at(dir: &Path, only_base: Option<&str>, now: std::time::Sys
         }
         let path = entry.path();
         let metadata = std::fs::symlink_metadata(&path).ok();
-        let is_file = metadata
+        let removable = metadata
             .as_ref()
-            .map(|m| m.file_type().is_file())
+            .map(|m| m.file_type().is_file() || m.file_type().is_symlink())
             .unwrap_or(false);
         let old_enough = metadata
             .and_then(|m| m.modified().ok())
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= std::time::Duration::from_secs(60));
-        if is_file && old_enough && std::fs::remove_file(&path).is_ok() {
+            .is_some_and(|modified| temp_is_stale(modified, now));
+        if removable && old_enough && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -303,17 +316,38 @@ fn sweep_stale_temps_at(dir: &Path, only_base: Option<&str>, now: std::time::Sys
 /// Desktop, Documents). A temp stranded in some other folder is
 /// swept by the next `write_atomic` to that same destination.
 /// Returns how many were removed.
-pub fn sweep_stale_temps_on_startup(app_dir: &Path) -> usize {
-    let mut removed = sweep_stale_temps(app_dir, None);
+fn known_export_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
-    if let Some(home) = home {
-        for sub in ["Downloads", "Desktop", "Documents"] {
-            removed += sweep_stale_temps(&home.join(sub), None);
-        }
+    match home {
+        Some(home) => ["Downloads", "Desktop", "Documents"]
+            .iter()
+            .map(|sub| home.join(sub))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+pub fn sweep_stale_temps_on_startup(app_dir: &Path) -> usize {
+    let mut removed = sweep_stale_temps(app_dir, None);
+    for dir in known_export_dirs() {
+        removed += sweep_stale_temps(&dir, None);
     }
     removed
+}
+
+/// Age-gated sweep of the usual export folders, for vault
+/// erase: erase force-sweeps beside the vault, but a CSV or
+/// recovery-sheet temp stranded in Downloads is the same
+/// plaintext and must not outlive the erase either. Age-gated
+/// (not forced) because another portable copy could be
+/// exporting there right now; its fresh temp is left alone.
+pub fn sweep_export_temps_known_folders() -> usize {
+    known_export_dirs()
+        .iter()
+        .map(|dir| sweep_stale_temps(dir, None))
+        .sum()
 }
 
 /// Force-remove this app's export temps in `dir`, regardless
@@ -335,12 +369,16 @@ pub fn sweep_export_temps_force(dir: &Path) -> Vec<String> {
             continue;
         }
         let path = entry.path();
-        let is_file = std::fs::symlink_metadata(&path)
-            .map(|m| m.file_type().is_file())
+        // Files and links: removing a link removes the link,
+        // never its target. A directory with our temp name is
+        // not something a write stranded; it stays, unreported
+        // (it holds no temp content of ours).
+        let removable = std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_file() || m.file_type().is_symlink())
             .unwrap_or(false);
-        if is_file {
+        if removable {
             let _ = std::fs::remove_file(&path);
-            if path.exists() {
+            if std::fs::symlink_metadata(&path).is_ok() {
                 remaining.push(name.into_owned());
             }
         }
@@ -779,6 +817,38 @@ mod tests {
         assert!(!marked2.exists() && !legacy2.exists());
         assert!(foreign.exists() && foreign2.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn far_future_temp_is_stale_and_dangling_link_sweeps() {
+        let now = std::time::SystemTime::now();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        assert!(!temp_is_stale(now, now));
+        assert!(!temp_is_stale(
+            now + std::time::Duration::from_secs(3600),
+            now
+        ));
+        assert!(temp_is_stale(
+            now + day + std::time::Duration::from_secs(1),
+            now
+        ));
+        assert!(temp_is_stale(now - std::time::Duration::from_secs(61), now));
+        // A dangling link with our temp name: swept by age like
+        // a file (the link itself, never a target).
+        #[cfg(unix)]
+        {
+            let dir = temp_dir("link-sweep");
+            let link = dir.join(".aethervault-tmp-999999-0123456789abcdef-export.csv");
+            std::os::unix::fs::symlink(dir.join("no-such-target"), &link).unwrap();
+            let later = now + std::time::Duration::from_secs(61);
+            assert_eq!(sweep_stale_temps_at(&dir, None, later), 1);
+            assert!(std::fs::symlink_metadata(&link).is_err());
+            // Force sweep (erase) takes a fresh dangling link too.
+            std::os::unix::fs::symlink(dir.join("no-such-target"), &link).unwrap();
+            assert!(sweep_export_temps_force(&dir).is_empty());
+            assert!(std::fs::symlink_metadata(&link).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

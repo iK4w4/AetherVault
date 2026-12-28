@@ -202,6 +202,31 @@ fn list_nav_next(cur: Option<usize>, len: usize, down: bool, home: bool, end: bo
     }
 }
 
+/// A pending Undo Change: the entry as it was before the edit,
+/// plus a fingerprint of the entry as the edit left it. The
+/// fingerprint is what makes Undo safe to offer at all: any
+/// intervening change to that entry (favorite, trash, a second
+/// edit, an import merge) changes it, and Undo then refuses
+/// instead of silently reverting the intervening change too.
+/// The copy lives only while its toast does — `show` wipes it
+/// the frame the toast expires, is dismissed, or is replaced,
+/// so a whole entry (password included) is never held for the
+/// rest of the session just because Undo went unclicked.
+struct UndoEdit {
+    prev: VaultEntry,
+    after_fingerprint: [u8; 32],
+}
+
+/// SHA-256 of an entry's JSON form. The serialized copy is
+/// wiped; only the digest is kept.
+fn entry_fingerprint(e: &VaultEntry) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut json = e.to_json();
+    let text = Zeroizing::new(serde_json::to_string(&json).unwrap_or_default());
+    crate::model::json::wipe_value(&mut json);
+    Sha256::digest(text.as_bytes()).into()
+}
+
 pub struct Vault {
     payload: VaultPayload,
     via_recovery: bool,
@@ -230,7 +255,7 @@ pub struct Vault {
     audit_ui: audit::AuditState,
     confirm: Option<PendingConfirm>,
     confirm_state: ConfirmState,
-    undo_edit: Option<VaultEntry>,
+    undo_edit: Option<UndoEdit>,
     rotated_key: Option<(Zeroizing<String>, Option<Instant>)>,
     focus_search: bool,
     scroll_to_selected: bool,
@@ -349,12 +374,7 @@ impl Vault {
             ed.wipe();
         }
         self.editor = None;
-        // The undo copy is a whole entry: wipe it like one,
-        // not just drop the Option.
-        if let Some(e) = self.undo_edit.as_mut() {
-            wipe_entry(e);
-        }
-        self.undo_edit = None;
+        self.clear_undo_edit();
         // Never drop the only copy of a rotated key on lock:
         // park it in the hold; it re-presents on next unlock
         // and only "I've saved it" clears it.
@@ -364,6 +384,16 @@ impl Vault {
         self.rotated_key = None;
         self.pending_backup_warning = None;
         crate::ui::wipe(&mut self.search);
+    }
+
+    /// Drop the pending Undo copy, wiping the entry it holds.
+    fn clear_undo_edit(&mut self) {
+        if let Some(undo) = self.undo_edit.as_mut() {
+            wipe_entry(&mut undo.prev);
+            use zeroize::Zeroize;
+            undo.after_fingerprint.zeroize();
+        }
+        self.undo_edit = None;
     }
 
     /// Work that locking would wipe: a dirty editor, a settings
@@ -672,6 +702,18 @@ impl Vault {
         let mut event = None;
         if let Some(a) = toast_action {
             event = self.toast_action(a, svc, notices);
+        }
+        // The Undo copy lives only while its toast does: once
+        // the toast expires, is dismissed, or another toast
+        // replaces it, wipe the held entry instead of keeping a
+        // second copy of its secrets for the whole session.
+        if let Some(undo) = &self.undo_edit {
+            let toast_live = notices.toast.as_ref().is_some_and(|t| {
+                matches!(&t.action, Some((_, ToastAction::UndoEdit(id))) if *id == undo.prev.id)
+            });
+            if !toast_live {
+                self.clear_undo_edit();
+            }
         }
         // Any modal — editor, confirm, rotated key, every settings
         // dialog, the audit merge — owns the keyboard; Ctrl+L/K/N
@@ -1360,10 +1402,33 @@ impl Vault {
                 self.commit(svc, notices);
             }
             ToastAction::UndoEdit(id) => {
-                if let Some(prev) = self.undo_edit.take().filter(|p| p.id == id) {
-                    if let Some(slot) = self.payload.entries.iter_mut().find(|e| e.id == id) {
-                        *slot = prev;
-                        self.commit(svc, notices);
+                if let Some(mut undo) = self.undo_edit.take().filter(|u| u.prev.id == id) {
+                    let current = self.payload.entries.iter().find(|e| e.id == id);
+                    // Refuse when anything changed the entry since
+                    // the edit: restoring the snapshot would
+                    // silently revert that intervening change
+                    // (a favorite, a trash, a newer password).
+                    if current.is_some_and(|e| entry_fingerprint(e) == undo.after_fingerprint) {
+                        let after = current.cloned();
+                        if let Some(slot) = self.payload.entries.iter_mut().find(|e| e.id == id) {
+                            *slot = undo.prev;
+                            if !self.commit(svc, notices) {
+                                // The undo did not land: put the
+                                // screen back to what is on disk.
+                                if let (Some(slot), Some(after)) =
+                                    (self.payload.entries.iter_mut().find(|e| e.id == id), after)
+                                {
+                                    *slot = after;
+                                }
+                            } else if let Some(mut after) = after {
+                                wipe_entry(&mut after);
+                            }
+                        }
+                    } else {
+                        wipe_entry(&mut undo.prev);
+                        notices.toast(
+                            "That entry changed since the edit, so Undo was skipped to keep the newer change.",
+                        );
                     }
                 }
             }
@@ -1400,7 +1465,18 @@ impl Vault {
                         self.selected = Some(id.clone());
                         self.scroll_to_selected = true;
                         if updated {
-                            self.undo_edit = before;
+                            // Replace any older Undo copy (wiped,
+                            // not just dropped) and bind this one
+                            // to the entry exactly as saved.
+                            self.clear_undo_edit();
+                            if let (Some(prev), Some(current)) =
+                                (before, self.payload.entries.iter().find(|e| e.id == id))
+                            {
+                                self.undo_edit = Some(UndoEdit {
+                                    after_fingerprint: entry_fingerprint(current),
+                                    prev,
+                                });
+                            }
                             notices.toast_action(
                                 format!("\"{title}\" updated."),
                                 "Undo Change",
@@ -1602,6 +1678,24 @@ impl Vault {
 mod tests {
     use super::*;
     use crate::model::{CustomField, HistoryItem};
+
+    #[test]
+    fn undo_fingerprint_changes_on_any_intervening_change() {
+        let mut e = VaultEntry::new(Category::Login, 1);
+        e.title = "Bank".into();
+        let fp = entry_fingerprint(&e);
+        assert_eq!(entry_fingerprint(&e.clone()), fp);
+        // Changes that do not bump updated_at (favorite is
+        // stamped, trash/mute are not) must still break Undo.
+        let mut trashed = e.clone();
+        trashed.trashed_at = Some(2);
+        assert_ne!(entry_fingerprint(&trashed), fp);
+        let mut muted = e.clone();
+        muted.audit_muted = Some(true);
+        assert_ne!(entry_fingerprint(&muted), fp);
+        e.favorite = true;
+        assert_ne!(entry_fingerprint(&e), fp);
+    }
 
     #[test]
     fn export_saved_message_carries_warnings_and_caps_them() {

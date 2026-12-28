@@ -44,7 +44,7 @@ pub struct GeneratorState {
     separator: usize,
     capitalize: bool,
     number: bool,
-    value: String,
+    value: Zeroizing<String>,
     bits: f64,
     error: String,
     /// Generated passwords: Zeroizing so every clone (the
@@ -91,7 +91,7 @@ impl Default for GeneratorState {
             separator: 0,
             capitalize: false,
             number: true,
-            value: String::new(),
+            value: Zeroizing::new(String::new()),
             bits: 0.0,
             error: String::new(),
             history: Vec::new(),
@@ -153,7 +153,7 @@ impl GeneratorState {
 
     fn record(&mut self) {
         self.record_at = None;
-        let v = Zeroizing::new(self.value.clone());
+        let v = self.value.clone();
         // Values dropped by de-duplication or truncation are
         // Zeroizing: removing/truncating wipes them.
         let mut i = 0;
@@ -435,7 +435,7 @@ fn card_body(
                     ui.set_width(text_w);
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(&st.value)
+                            egui::RichText::new(st.value.as_str())
                                 .font(mono(19.0, Weight::SemiBold))
                                 .color(th.text),
                         )
@@ -456,7 +456,7 @@ fn card_body(
                         st.copied = Some((0, Instant::now()));
                         ui.ctx().request_repaint_after(Duration::from_millis(1650));
                         *action = Some(GeneratorAction::Copy(
-                            Zeroizing::new(st.value.clone()),
+                            st.value.clone(),
                             "Generated Password",
                         ));
                     }
@@ -505,9 +505,7 @@ fn card_body(
                         .show(ui, th)
                         .clicked()
                     {
-                        *action = Some(GeneratorAction::SaveAsLogin(Zeroizing::new(
-                            st.value.clone(),
-                        )));
+                        *action = Some(GeneratorAction::SaveAsLogin(st.value.clone()));
                     }
                 });
             }
@@ -690,7 +688,7 @@ mod tests {
     fn history_truncation_keeps_newest_six() {
         let mut st = GeneratorState::default();
         for i in 0..9 {
-            st.value = format!("password-{i}");
+            st.value = Zeroizing::new(format!("password-{i}"));
             st.record();
         }
         assert_eq!(st.history.len(), 6);
@@ -698,7 +696,7 @@ mod tests {
         assert_eq!(*st.history[5], "password-3");
         // Re-recording a held value moves it to the front
         // without duplicating it.
-        st.value = "password-5".to_string();
+        st.value = Zeroizing::new("password-5".to_string());
         st.record();
         assert_eq!(st.history.len(), 6);
         assert_eq!(*st.history[0], "password-5");
@@ -719,7 +717,7 @@ mod tests {
         // current one) as Zeroizing clones.
         let mut st = GeneratorState::default();
         for i in 0..3 {
-            st.value = format!("password-{i}");
+            st.value = Zeroizing::new(format!("password-{i}"));
             st.record();
         }
         let snap: Vec<Zeroizing<String>> = st.history_snapshot();
@@ -750,7 +748,7 @@ mod tests {
             vec!["pw-0", "pw-1", "pw-2", "pw-3", "pw-4", "pw-5"]
         );
         let mut st = GeneratorState {
-            value: "current".into(),
+            value: Zeroizing::new("current".into()),
             history: vec![Zeroizing::new("old".into())],
             ..Default::default()
         };

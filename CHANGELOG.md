@@ -1,5 +1,36 @@
 # Changelog
 
+## 2.3.4
+
+## What's different since 2.3.3
+
+### Added
+
+- **Both-vaults warning.** When a WinGet or Program Files copy finds vault copies in both its data folder and beside the app, and the beside-app copy looks newer and different, AetherVault now says so plainly and leaves that copy untouched instead of silently opening the older one.
+- **Erase stays erased.** Erasing a vault now records that choice, so a migrated beside-app original can no longer bring the erased vault back on the next launch, and the erase wording says exactly what is removed and what may be kept.
+
+### Changed
+
+- **Master password typing, normalized.** Master passwords and recovery credentials are now compared in Unicode NFKC form, so the same password typed with equivalent characters opens the vault, and an older vault that opens with the raw form is healed to the normalized form.
+- **Backup and export proof expires.** Re-entering your master password or recovery key to export a backup or CSV now covers only a short window instead of staying valid for the rest of the session.
+- **Search keeps secrets out.** Search no longer matches text hidden inside full web addresses or values under sensitive labels, while titles, usernames, hosts, and ordinary fields still search as before.
+- **WinGet wording, honestly.** The README now says the WinGet package is still awaiting approval and gives the portable download first, instead of presenting `winget install` as already live.
+
+### Fixed
+
+- **Auto-lock in the tray.** Hiding or minimizing AetherVault no longer counts the last shown frame as fresh activity every minute, so the idle timeout now locks the vault while it sits in the tray exactly as promised.
+- **Migration and single-copy locks.** A failed migration, a partial migration, a look-alike managed folder, and WinGet link or custom-folder copies now classify and lock the folder that is really opened, so two copies cannot open different vaults or truncate each other's lock.
+- **Tray messages checked.** Tray quit and hide messages from another program are no longer obeyed blindly, so an unrelated window message cannot close or hide AetherVault.
+- **Wrong-source imports say so.** Choosing a Bitwarden or 1Password CSV under the wrong import source no longer imports blank logins as a success, Bitwarden JSON items no longer drop fields across categories silently, and a 1Password value like 007 is no longer mistaken for a login.
+- **CSV export keeps your data.** Plain CSV export no longer loses fields it can carry, a passport number is no longer written as an SSN, and a 1999 expiry is no longer turned into 2099.
+- **Backup restore cannot be backdated or future-dated.** A backup's unauthenticated export time can no longer resurrect older entries over newer ones, and a far-future timestamp no longer wins a restore by itself.
+- **Credential change crash heals.** If changing your master password or recovery key is interrupted between the main vault and its backup copy, the split is now detected and healed instead of silently leaving one copy on the old credential.
+- **Undo holds no secrets.** Undo history no longer keeps typed secrets after locking and no longer reverts edits made after the undone change.
+- **Temp files swept fully.** Stranded export temp files are now swept from every folder AetherVault writes them to, including after a crash mid-export.
+- **Clipboard and generator wiping.** A stalled clipboard clear no longer blocks locking, generated passwords and passphrases are wiped from every intermediate copy, and the clipboard reaper no longer holds a secret after the vault locks.
+- **Update rollback respects a manual install.** Rolling back a failed update no longer undoes a newer copy you installed yourself, and the update-notes recheck now compares the notes you actually read.
+- **Dialogs and screen readers.** The update dialog stays usable in a small window, and screen readers now get the full text of notes and dialog content that was previously skipped.
+
 ## 2.3.3
 
 ## What's different since 2.3.2

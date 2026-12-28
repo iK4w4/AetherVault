@@ -94,9 +94,14 @@ pub fn modal_parts(
                         add(ui, DialogPart::Header);
                     });
                     let header_h = ui.cursor().min.y - top;
+                    // Footer stays visible on short windows: the
+                    // body minimum shrinks instead of pushing the
+                    // footer past the card edge (80 forced header
+                    // + 80 + a tall footer over the window at
+                    // high zoom).
                     let max_body_h =
                         (max_card_h - 2.0 * layout::DIALOG_PAD - header_h - footer_reserve)
-                            .max(80.0);
+                            .max(0.0);
                     ScrollArea::vertical()
                         .id_salt(id.with("modal-body"))
                         .max_height(max_body_h)

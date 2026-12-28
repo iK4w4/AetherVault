@@ -124,7 +124,11 @@ impl Default for RandomOptions {
     }
 }
 
-pub fn generate_random(opts: &RandomOptions) -> Result<String> {
+/// Generated values are credentials: the result and every
+/// intermediate that holds it (required picks, the pre-shuffle
+/// string, the shuffle vector, passphrase parts) live in
+/// `Zeroizing` buffers so no copy is left in freed heap.
+pub fn generate_random(opts: &RandomOptions) -> Result<Zeroizing<String>> {
     if opts.length == 0 || opts.length > 256 {
         return Err(VaultError::Validation(
             "Password length must be between 1 and 256.".into(),
@@ -153,11 +157,11 @@ pub fn generate_random(opts: &RandomOptions) -> Result<String> {
     }
     let chars: Vec<char> = pool.chars().collect();
     let mut rng = UnwrapErr(SysRng);
-    let mut out = String::with_capacity(opts.length);
+    let mut out = Zeroizing::new(String::with_capacity(opts.length));
     // Guarantee at least one character from each enabled class, then
     // fill the rest from the full pool and Fisher–Yates shuffle so the
     // guaranteed characters are not predictably positioned.
-    let mut required: Vec<char> = Vec::new();
+    let mut required: Zeroizing<Vec<char>> = Zeroizing::new(Vec::new());
     let class_sets: Vec<&str> = [
         (opts.lowercase, LOWER),
         (opts.uppercase, UPPER),
@@ -196,12 +200,12 @@ pub fn generate_random(opts: &RandomOptions) -> Result<String> {
         out.push(chars[rng.random_range(0..chars.len())]);
         count += 1;
     }
-    let mut v: Vec<char> = out.chars().collect();
+    let mut v: Zeroizing<Vec<char>> = Zeroizing::new(out.chars().collect());
     for i in (1..v.len()).rev() {
         let j = rng.random_range(0..=i);
         v.swap(i, j);
     }
-    Ok(v.into_iter().collect())
+    Ok(Zeroizing::new(v.iter().collect()))
 }
 
 #[derive(Debug, Clone)]
@@ -245,7 +249,7 @@ fn eligible_words(separator: &str) -> Vec<&'static str> {
         .collect()
 }
 
-pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<String> {
+pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<Zeroizing<String>> {
     if opts.words == 0 || opts.words > 20 {
         return Err(VaultError::Validation(
             "Passphrase must have between 1 and 20 words.".into(),
@@ -253,7 +257,7 @@ pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<String> {
     }
     let eligible = eligible_words(&opts.separator);
     let mut rng = UnwrapErr(SysRng);
-    let mut parts: Vec<String> = Vec::with_capacity(opts.words);
+    let mut parts: Vec<Zeroizing<String>> = Vec::with_capacity(opts.words);
     // Draw without replacement: a repeated word would cost
     // entropy the meter claims (log2(P(7776, words)) assumes
     // distinct draws), and a 20-word draw repeats ~2.4% of
@@ -265,19 +269,31 @@ pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<String> {
         if !used.insert(idx) {
             continue;
         }
-        let mut w = eligible[idx].to_string();
+        let word = eligible[idx];
+        let mut w = Zeroizing::new(String::with_capacity(word.len() + 4));
         if opts.capitalize {
-            let mut cs = w.chars();
+            let mut cs = word.chars();
             if let Some(first) = cs.next() {
-                w = first.to_uppercase().collect::<String>() + cs.as_str();
+                w.extend(first.to_uppercase());
+                w.push_str(cs.as_str());
+            } else {
+                w.push_str(word);
             }
+        } else {
+            w.push_str(word);
         }
         parts.push(w);
     }
-    let mut out = parts.join(&opts.separator);
+    let mut out = Zeroizing::new(String::new());
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push_str(&opts.separator);
+        }
+        out.push_str(part);
+    }
     if opts.append_digit {
         out.push_str(&opts.separator);
-        out.push_str(&rng.random_range(0..10).to_string());
+        out.push(char::from_digit(rng.random_range(0..10), 10).unwrap_or('0'));
     }
     Ok(out)
 }
@@ -574,7 +590,7 @@ mod tests {
             assert_eq!(words.len(), 20);
             words.sort_unstable();
             words.dedup();
-            assert_eq!(words.len(), 20, "repeated word in {pp}");
+            assert_eq!(words.len(), 20, "repeated word");
         }
     }
 
@@ -600,7 +616,7 @@ mod tests {
         assert!((passphrase_entropy_bits(&opts) - exact).abs() < 1e-9);
         for _ in 0..100 {
             let pp = generate_passphrase(&opts).expect("gen");
-            assert_eq!(pp.split('-').count(), 6, "{pp}");
+            assert_eq!(pp.split('-').count(), 6);
         }
         // Rejected options report 0, not a figure (or a panic).
         assert_eq!(
