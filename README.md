@@ -26,13 +26,13 @@
 
 ## Screenshots
 
-![Vault](screenshots/vault.jpg?v=20261230)
+![Vault](screenshots/vault.jpg?v=20261230b)
 *Your vault — entries, TOTP codes, and details in one place.*
 
-![Password Generator](screenshots/password-generator.jpg?v=20261230)
+![Password Generator](screenshots/password-generator.jpg?v=20261230b)
 *Password generator with honest entropy.*
 
-![Health Audit](screenshots/health-audit.jpg?v=20261230)
+![Health Audit](screenshots/health-audit.jpg?v=20261230b)
 *Health audit — vault score, weak and reused passwords, missing 2FA.*
 
 ## Download
