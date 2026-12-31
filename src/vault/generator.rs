@@ -284,7 +284,17 @@ pub fn generate_passphrase(opts: &PassphraseOptions) -> Result<Zeroizing<String>
         }
         parts.push(w);
     }
-    let mut out = Zeroizing::new(String::new());
+    // Exact capacity up front: growing a Zeroizing<String>
+    // reallocates, and the freed earlier allocation held a
+    // partial passphrase Zeroizing cannot wipe.
+    let exact_len: usize = parts.iter().map(|p| p.len()).sum::<usize>()
+        + opts.separator.len() * parts.len().saturating_sub(1)
+        + if opts.append_digit {
+            opts.separator.len() + 1
+        } else {
+            0
+        };
+    let mut out = Zeroizing::new(String::with_capacity(exact_len));
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             out.push_str(&opts.separator);
@@ -367,15 +377,13 @@ pub fn try_normalize_recovery_key(input: &str) -> Result<Zeroizing<String>> {
             .map(|c| c.to_ascii_uppercase())
             .collect(),
     );
-    // A 24-char input starting with AEV is a TRUNCATED full key
-    // (the first 24 chars of AEV + 24), not a bare body — treating
-    // it as a body would silently regroup it into a different key
-    // and report a misleading "wrong key" at unlock.
-    if clean.len() == 24 && clean.starts_with("AEV") {
-        return Err(VaultError::Validation(
-            "That recovery key looks incomplete — the full key is AEV plus 24 characters. Check for a truncated copy.".into(),
-        ));
-    }
+    // A 24-char input starting with AEV is ambiguous: a
+    // truncated full key, OR a legitimate bare body (A, E, V
+    // are all in the recovery alphabet). It is accepted as a
+    // body: rejecting it locked out the rare owner whose
+    // generated body starts with AEV and who typed the bare
+    // form. A truncated copy simply fails verification like
+    // any wrong key.
     let body = match clean.len() {
         24 => clean.as_str(),
         27 if clean.starts_with("AEV") => &clean[3..],
@@ -407,6 +415,13 @@ pub static WORDLIST: std::sync::LazyLock<Vec<&'static str>> =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_recovery_body_may_start_with_aev() {
+        let body = format!("AEV{}", "A".repeat(21));
+        let key = try_normalize_recovery_key(&body).expect("bare AEV body");
+        assert_eq!(key.as_str(), "AEV-AEVA-AAAA-AAAA-AAAA-AAAA-AAAA");
+    }
 
     #[test]
     fn wordlist_is_7776_unique() {

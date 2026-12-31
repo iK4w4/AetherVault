@@ -140,6 +140,13 @@ impl std::fmt::Debug for MasterKey {
     }
 }
 
+/// Bytes from the OS CSPRNG.
+///
+/// # Panics
+/// Panics if the OS RNG fails: there is no safe fallback
+/// randomness for keys, salts or nonces, and continuing with a
+/// weaker source would silently produce predictable secrets.
+/// Callers are infallible by design (see audit 2026-12-31).
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     UnwrapErr(SysRng).fill_bytes(&mut b);
@@ -385,29 +392,25 @@ fn is_common_word(lower: &str) -> bool {
 /// "qwerty" x2. A generated 6-word passphrase is never a
 /// repetition of one unit, so this never fires on it.
 fn is_repeated_common(lower: &str) -> bool {
-    // The scan below is O(n^2) in the input length, and every
-    // true positive has a SHORT unit (the unit must itself be a
-    // common password). A candidate longer than 512 bytes can
-    // therefore be skipped outright — without the cap, a
-    // 100k-character input would hang validation.
-    if lower.len() > 512 {
-        return false;
-    }
+    // Every true positive has a SHORT unit (the unit must
+    // itself be a common password), so cap the UNIT length,
+    // not the input: capping the input let
+    // "password".repeat(65) (520 bytes) skip the check
+    // entirely. The common-word test runs before the chunk
+    // scan, so huge inputs stay linear-ish: at most 512
+    // short list lookups, and a full scan only for a unit
+    // that is actually a common password.
     let b = lower.as_bytes();
     let n = b.len();
-    for unit_len in 1..=n / 2 {
-        if !n.is_multiple_of(unit_len) {
+    for unit_len in 1..=(n / 2).min(512) {
+        if !n.is_multiple_of(unit_len) || !lower.is_char_boundary(unit_len) {
+            continue;
+        }
+        if !is_common_word(&lower[..unit_len]) {
             continue;
         }
         let unit = &b[..unit_len];
-        if !b.chunks(unit_len).all(|c| c == unit) {
-            continue;
-        }
-        // Slicing is safe here: chunk 1 starts at unit_len
-        // with the same leading byte as chunk 0, so unit_len
-        // is a char boundary whenever the chunks are equal.
-        let unit_str = &lower[..unit_len];
-        if is_common_word(unit_str) {
+        if b.chunks(unit_len).all(|c| c == unit) {
             return true;
         }
     }
@@ -444,6 +447,16 @@ pub fn evaluate_strength(password: &str) -> StrengthEval {
         // report more bits after its "penalty" than before).
         bits = (bits * 0.52).max(10.0).min(bits);
     }
+    // A periodic password ("a" x33, "abcabcabc...") carries
+    // only its unit's entropy plus the repeat count, however
+    // long it is: the pool estimate above scored "a" x33 as
+    // Excellent (~81 bits). Cap at unit entropy + log2(repeats).
+    if let Some(unit_chars) = periodic_unit_chars(password) {
+        let total = password.chars().count() as f64;
+        let unit_bits = bits * unit_chars as f64 / total;
+        let repeats = total / unit_chars as f64;
+        bits = bits.min(unit_bits + repeats.log2() + 1.0);
+    }
     if breached {
         return StrengthEval {
             score: 0,
@@ -468,8 +481,25 @@ pub fn evaluate_strength(password: &str) -> StrengthEval {
     }
 }
 
+/// Smallest period (in chars) when the whole password is a
+/// repetition of one unit at least twice, else None. The char
+/// copy is wiped on drop like every credential copy.
+fn periodic_unit_chars(s: &str) -> Option<usize> {
+    let chars = Zeroizing::new(s.chars().collect::<Vec<char>>());
+    let n = chars.len();
+    if n < 4 {
+        return None;
+    }
+    for unit in 1..=n / 2 {
+        if (unit..n).all(|i| chars[i] == chars[i % unit]) {
+            return Some(unit);
+        }
+    }
+    None
+}
+
 fn has_sequence(s: &str, n: usize) -> bool {
-    let chars: Vec<char> = s.chars().collect();
+    let chars = Zeroizing::new(s.chars().collect::<Vec<char>>());
     if chars.len() < n {
         return false;
     }
@@ -724,6 +754,12 @@ mod tests {
         // ...but repeating one is: "passwordpassword" is just
         // "password" twice, and export validation rejects it.
         assert!(evaluate_strength("passwordpassword").breached);
+        // Repetition past the old 512-byte cap is still breached.
+        assert!(evaluate_strength(&"password".repeat(65)).breached);
+        assert_eq!(evaluate_strength(&"password".repeat(65)).score, 0);
+        // Periodic passwords are not Excellent however long.
+        assert!(evaluate_strength(&"a".repeat(33)).score <= 1);
+        assert!(evaluate_strength(&"abc".repeat(20)).score <= 2);
         assert_eq!(evaluate_strength("passwordpassword").score, 0);
         assert!(evaluate_strength("qwertyqwerty").breached);
         // A generated-style passphrase built from list words

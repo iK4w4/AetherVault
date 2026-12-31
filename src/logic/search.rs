@@ -86,6 +86,9 @@ pub fn normalize(input: &str) -> String {
             '٠'..='٩' => out.push(char::from(b'0' + (c as u32 - 0x660) as u8)),
             '۰'..='۹' => out.push(char::from(b'0' + (c as u32 - 0x6f0) as u8)),
             // Letters NFKD does not decompose.
+            // Greek final sigma folds to sigma (case folding,
+            // not lowercasing: "ΟΔΟΣ" vs typed "οδος").
+            'ς' => out.push('σ'),
             'ß' | 'ẞ' => out.push_str("ss"),
             'æ' | 'Æ' => out.push_str("ae"),
             'œ' | 'Œ' => out.push_str("oe"),
@@ -241,14 +244,24 @@ pub fn index_entry(e: &VaultEntry) -> Indexed {
     // card expiry; the phone is shown in plain text in the
     // detail view, so indexing its digits adds no exposure.
     // Skipped when it duplicates the stored form.
-    let phone_digits: String = e.phone.chars().filter(char::is_ascii_digit).collect();
+    // From the folded form, so Arabic-Indic/Persian digits
+    // count too (extracting from the raw phone missed them).
+    let phone_digits: String = phone_normalized
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
     if phone_digits.len() > 2 && phone_normalized != phone_digits {
         // ASCII digits: normalize is the identity on them.
         add_normalized!(phone_digits, 2);
     }
     add!(&e.address, 1);
     add!(&e.notes, 1);
-    let digits: String = e.card_number.chars().filter(char::is_ascii_digit).collect();
+    let digits = zeroize::Zeroizing::new(
+        e.card_number
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>(),
+    );
     // Last 4 only, and only when there is more than that to
     // hide: a 4–5 digit "card number" would be indexed whole.
     if digits.len() >= 6 {
@@ -373,7 +386,7 @@ fn value_looks_like_url(value: &str) -> bool {
     if v.is_empty() || v.chars().any(char::is_whitespace) {
         return false;
     }
-    let lower = v.to_ascii_lowercase();
+    let lower = zeroize::Zeroizing::new(v.to_ascii_lowercase());
     if lower.contains("://")
         || lower.starts_with("//")
         || lower.starts_with("\\\\")
@@ -406,14 +419,18 @@ fn value_looks_like_url(value: &str) -> bool {
         }
     }
     // Bare host with a path, query or fragment
-    // ("example.com/reset?t=…"): a dot before the first
-    // delimiter, and a query/fragment or userinfo present —
-    // a plain "docs/readme" path stays searchable text.
+    // ("example.com/reset/TOKEN", "example.com/reset?t=…"):
+    // a dot before the first delimiter makes it URL-shaped,
+    // so the path secret is not indexed whole. A plain
+    // "docs/readme" path (no dot) stays searchable text.
     let first_delim = v.find(['/', '\\', '?', '#']);
     match first_delim {
         Some(i) => {
             let head = &v[..i];
-            head.contains('.') && (v[i..].contains(['?', '#']) || head.contains('@'))
+            head.contains('.')
+                && (matches!(v.as_bytes()[i], b'/' | b'\\')
+                    || v[i..].contains(['?', '#'])
+                    || head.contains('@'))
         }
         None => false,
     }
@@ -447,12 +464,16 @@ pub fn tokens(query: &str) -> Vec<String> {
     // as "bank,github" or "bank/github" is two tokens, not one
     // unmatchable blob. Fields keep their punctuation, so a split
     // token still matches inside "h.example" via `contains`.
+    // HashSet dedupe (linear) + a token cap: a pasted query
+    // with tens of thousands of unique tokens made dedupe
+    // and per-token scoring hang the UI.
+    let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for t in normalize(query).split(|c: char| !c.is_alphanumeric()) {
-        if t.is_empty() {
+        if t.is_empty() || out.len() >= 64 {
             continue;
         }
-        if !out.iter().any(|x| x == t) {
+        if seen.insert(t.to_string()) {
             out.push(t.to_string());
         }
     }
@@ -1273,6 +1294,17 @@ mod tests {
         assert_eq!(run(&[a.clone(), b.clone()], "favourite"), vec![0]);
         // Not a favorite: no match.
         assert!(run(std::slice::from_ref(&b), "favorite").is_empty());
+    }
+
+    #[test]
+    fn bare_host_path_secret_is_url_shaped_and_tokens_capped() {
+        assert!(value_looks_like_url("example.com/reset/SECRETTOKEN"));
+        assert!(!value_looks_like_url("docs/readme"));
+        let many = (0..500)
+            .map(|i| format!("tok{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(tokens(&many).len(), 64);
     }
 
     #[test]

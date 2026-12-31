@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.3.5
+
+## What's different since 2.3.4
+
+### Added
+
+- **Unverified writes say so.** If a saved vault cannot be verified by reading it back, AetherVault now warns you plainly instead of reporting plain success, including after creating a vault or upgrading it after unlock.
+- **Erase reports leftovers.** Erasing now also sweeps stranded export temp files from Downloads, Desktop, and Documents, and names anything it could not remove.
+
+### Changed
+
+- **Import proof no longer resets lockout.** Decrypting a backup or an encrypted export with its own password no longer clears failed unlock attempts against your vault.
+- **Password strength, honest about repeats.** Repeated or periodic passwords no longer score as strong just for being long, and a repeated common password is flagged at any length.
+- **Damaged timer settings fall back.** A fractional auto-lock value in settings now falls back to the default instead of silently becoming "never".
+- **Malformed backups refused early.** Exporting a backup from damaged vault data now fails plainly instead of producing a backup that could never be restored.
+
+### Fixed
+
+- **Clipboard cleanup, serialized.** Copying, clearing, and the timed clipboard sweep can no longer interleave in a way that strands a secret with no cleanup, text that cannot round-trip safely is refused, and clearing only removes the clipboard content AetherVault put there.
+- **Auto-lock clears the clipboard.** Locking from the idle timer now clears a tracked copied secret exactly like locking by hand, and a save that was in flight when the vault locked no longer lands in the next session.
+- **Backup copies verified before replacing.** A backup copy is checked to decrypt before it replaces a good one, and a foreign backup file is never overwritten silently.
+- **Erase proof is the vault itself.** A beside-app vault copy is erased only when it is proven to be the same vault, not merely when the same password opens it.
+- **Single-copy lock held.** The lock file is now held so it cannot be renamed or replaced under a running copy to let a second copy open the same vault.
+- **Imports keep more, safely.** Bitwarden, 1Password, Proton, and generic CSV imports keep fields that were dropped across categories, keep the newest password history, deduplicate addresses and one-time-code secrets, and survive hostile oversized or deeply repeated files without hanging.
+- **Search and audit edge cases.** Search no longer indexes secrets hidden in bare-host paths, handles Greek final sigma and non-Latin phone digits, and caps huge pasted queries, and the health audit handles unusual address shapes without slowing down.
+- **Secrets wiped from memory.** Decrypted exports, one-time-code seeds, generated values, card digits, and recovery-key edits are wiped from intermediate copies instead of lingering in freed memory.
+- **Update install checked twice.** A staged update file is rechecked by size and hash at install time, so a swapped file is never installed.
+- **Lock screen races closed.** A finished unlock or recovery step no longer opens if the vault locked in the meantime, and undo history is cleared after those steps.
+
 ## 2.3.4
 
 ## What's different since 2.3.3

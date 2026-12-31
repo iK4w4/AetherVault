@@ -175,7 +175,7 @@ pub struct SettingsState {
     import_pending: bool,
     paste_focused: bool,
     preview_opened_frame: Option<u64>,
-    decrypt_job: Job<Result<String, String>>,
+    decrypt_job: Job<Result<Zeroizing<String>, String>>,
     preview: Option<Preview>,
     skip_dupes: bool,
     import_error: String,
@@ -1351,7 +1351,6 @@ fn poll(st: &mut SettingsState, entries: &[VaultEntry], svc: &Service) -> Option
     if let Some(r) = st.decrypt_job.poll().map(|r| r.and_then(|x| x)) {
         match r {
             Ok(plain) => {
-                let plain = Zeroizing::new(plain);
                 st.encrypted = None;
                 parse_import(st, Source::Bitwarden, &plain);
             }

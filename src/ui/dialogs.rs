@@ -541,6 +541,7 @@ pub fn credential(
                         .show(ui, th);
                     if out.changed {
                         let formatted = crate::logic::recovery_input::format_input(&st.secret);
+                        super::wipe(&mut st.secret);
                         st.secret = formatted;
                         st.error.clear();
                     }

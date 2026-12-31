@@ -61,6 +61,15 @@ use crate::errors::{Result, VaultError};
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 fn check_clipboard_cap(text: &str) -> Result<()> {
+    // Windows CF_UNICODETEXT stops at the first NUL: copying
+    // "pw\0suffix" would land "pw" while every comparison
+    // against the full string fails and tracking is dropped
+    // as "gone". Refuse text that cannot round-trip.
+    if text.contains('\0') {
+        return Err(VaultError::Clipboard(
+            "That text can't be copied safely.".to_string(),
+        ));
+    }
     if text.len() > MAX_CLIPBOARD_BYTES {
         return Err(VaultError::Clipboard(
             "That text is too large to copy.".to_string(),
@@ -85,6 +94,20 @@ static LAST_SECRET: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
 /// FIRST A's reaper wipe the second A's clipboard early
 /// (same value, unexpired TTL).
 static LAST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Serializes complete copy/clear transactions. copy_secret
+/// already held LAST_SECRET across its write, but
+/// copy_persistent and clear_clipboard did not: a persistent
+/// write interleaved with a secret copy could bump the
+/// generation and drop tracking AFTER the secret landed,
+/// stranding it with no TTL/lock cleanup. Reaper and sweep
+/// paths never take this lock (they must run while a copy
+/// waits), so lock order is OP -> LAST_SECRET only.
+static CLIPBOARD_OP: Mutex<()> = Mutex::new(());
+
+fn clipboard_op() -> std::sync::MutexGuard<'static, ()> {
+    CLIPBOARD_OP.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Test seam: production talks to the OS clipboard; tests
 /// use an in-memory clipboard.
@@ -264,22 +287,17 @@ fn clip_set_no_cloud(text: &str) -> std::result::Result<(), WriteError> {
 /// sitting there unexcluded.
 fn clear_if_holds(text: &str) -> bool {
     for attempt in 0..3 {
-        match clip_get() {
-            Some(current) => {
-                if clipboard_eq(current.as_bytes(), text.as_bytes()) {
-                    if clip_clear() {
-                        crate::log::line(
-                            "clipboard write failed after landing; unexcluded copy cleared",
-                        );
-                        return false;
-                    }
-                    crate::log::line(
-                        "clipboard write failed after landing and clearing it failed; tracking it for retry",
-                    );
-                    return true;
-                }
+        // Atomic compare-and-clear where the OS allows it:
+        // check-then-clear could wipe a foreign write that
+        // landed between the read and the clear.
+        match clip_clear_if_matching(text.as_bytes()) {
+            Some(true) => {
+                crate::log::line("clipboard write failed after landing; unexcluded copy cleared");
                 return false;
             }
+            // Conclusively not ours: the write did not land
+            // (or is already gone). Nothing to track.
+            Some(false) => return false,
             None => {
                 if attempt < 2 {
                     std::thread::sleep(Duration::from_millis(50));
@@ -287,26 +305,50 @@ fn clear_if_holds(text: &str) -> bool {
             }
         }
     }
-    crate::log::line("clipboard write failed; could not verify whether it landed");
-    false
+    // Landing could not be disproved: track it for retry
+    // rather than strand a possibly-unexcluded secret.
+    crate::log::line("clipboard write failed; landing unverified; tracking for retry");
+    true
+}
+
+/// Clipboard read outcome. Empty/non-text is conclusive
+/// (the secret is gone); an unreadable clipboard is not —
+/// conflating them made the reaper retry forever, retaining
+/// the secret, after the user copied an image.
+#[cfg_attr(test, allow(dead_code))]
+enum ClipRead {
+    Text(Zeroizing<String>),
+    NoText,
+    Unreadable,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn classify_clip_text(result: std::result::Result<String, arboard::Error>) -> ClipRead {
+    match result {
+        Ok(text) => ClipRead::Text(Zeroizing::new(text)),
+        Err(arboard::Error::ContentNotAvailable) => ClipRead::NoText,
+        Err(_) => ClipRead::Unreadable,
+    }
 }
 
 /// Read the clipboard text into a Zeroizing buffer: comparison
 /// copies of a secret must not linger in freed heap after the
 /// check (previously `clip_get` returned a plain String that
 /// callers dropped un-wiped).
-fn clip_get() -> Option<Zeroizing<String>> {
+fn clip_get() -> ClipRead {
     #[cfg(test)]
     {
-        TEST_CLIPBOARD.lock().unwrap().clone().map(Zeroizing::new)
+        match TEST_CLIPBOARD.lock().unwrap().clone() {
+            Some(text) => ClipRead::Text(Zeroizing::new(text)),
+            None => ClipRead::NoText,
+        }
     }
     #[cfg(not(test))]
     {
-        arboard::Clipboard::new()
-            .ok()?
-            .get_text()
-            .ok()
-            .map(Zeroizing::new)
+        match arboard::Clipboard::new() {
+            Ok(mut cb) => classify_clip_text(cb.get_text()),
+            Err(_) => ClipRead::Unreadable,
+        }
     }
 }
 
@@ -372,14 +414,15 @@ fn clipboard_holds_state(expected: &[u8]) -> Holds {
         }
     }
     match clip_get() {
-        Some(current) => {
+        ClipRead::Text(current) => {
             if clipboard_eq(current.as_bytes(), expected) {
                 Holds::Yes
             } else {
                 Holds::No
             }
         }
-        None => Holds::Unknown,
+        ClipRead::NoText => Holds::No,
+        ClipRead::Unreadable => Holds::Unknown,
     }
 }
 
@@ -401,6 +444,89 @@ fn clip_clear() -> bool {
             Ok(mut cb) => cb.clear().is_ok(),
             Err(_) => false,
         }
+    }
+}
+
+/// Atomic compare-and-clear where the OS allows it.
+/// Some(true): cleared. Some(false): conclusively not ours.
+/// None: unknown/failed, tracking must survive.
+///
+/// Windows: the clipboard is held open across the content
+/// check and EmptyClipboard, so a foreign write cannot land
+/// between them and be wiped. Elsewhere there is no such
+/// primitive through arboard; check-then-clear is repeated
+/// immediately before clearing (residual race documented).
+#[cfg(all(windows, not(test)))]
+fn clip_clear_if_matching(expected: &[u8]) -> Option<bool> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(handle: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(handle: *mut c_void) -> i32;
+        fn GlobalSize(handle: *mut c_void) -> usize;
+    }
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: standard clipboard sequence; every handle is
+    // checked, the lock is released before CloseClipboard,
+    // and reads are bounded by GlobalSize.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let result = (|| {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+                return Some(false);
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_units = GlobalSize(handle) / 2;
+            let mut units = Zeroizing::new(Vec::<u16>::new());
+            let mut i = 0;
+            while i < max_units {
+                let u = *ptr.add(i);
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+                i += 1;
+            }
+            GlobalUnlock(handle);
+            let current = Zeroizing::new(String::from_utf16_lossy(&units));
+            if clipboard_eq(current.as_bytes(), expected) {
+                if EmptyClipboard() != 0 {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                Some(false)
+            }
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+#[cfg(any(test, not(windows)))]
+fn clip_clear_if_matching(expected: &[u8]) -> Option<bool> {
+    match clipboard_holds_state(expected) {
+        Holds::Yes if clip_clear() => Some(true),
+        Holds::Yes | Holds::Unknown => None,
+        Holds::No => Some(false),
     }
 }
 
@@ -487,8 +613,11 @@ fn verify_exclusion_formats(names: &[&str]) -> Result<()> {
 /// one deliberate plain-String copy: the user asked to paste
 /// this text into a field.
 pub fn read_clipboard_text() -> Result<String> {
-    let text = clip_get()
-        .ok_or_else(|| VaultError::Clipboard("Clipboard is empty or unavailable".to_string()))?;
+    let ClipRead::Text(text) = clip_get() else {
+        return Err(VaultError::Clipboard(
+            "Clipboard is empty or unavailable".to_string(),
+        ));
+    };
     // The OS read already allocated it; the cap still stops
     // the paste path from multiplying a huge clipboard into
     // field state. The Zeroizing buffer wipes on drop.
@@ -505,6 +634,11 @@ fn untrack_if_current(expected: &[u8], gen: u64) -> bool {
         return false;
     }
     if let Ok(mut last) = LAST_SECRET.lock() {
+        // A copy may have bumped the generation while this
+        // thread waited for the lock: never untrack its secret.
+        if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
+            return false;
+        }
         let matches = last
             .as_deref()
             .map(|t| clipboard_eq(t.as_bytes(), expected))
@@ -605,6 +739,15 @@ fn sleep_unless_superseded(gen: u64, delay: Duration) {
 /// and never gives up: a clear failure or an unreadable
 /// clipboard keeps the tracking and retries with backoff.
 fn reap(expected: Zeroizing<String>, gen: u64, first_delay: Duration) {
+    reap_many(vec![expected], gen, first_delay);
+}
+
+/// Sweep until NONE of `expected` values remain. The
+/// failed-write cleanup needs this: when landing was
+/// unverified, either the previous secret or the new text
+/// may be on the clipboard, and tracking only the new one
+/// stranded the old secret permanently.
+fn reap_many(expected: Vec<Zeroizing<String>>, gen: u64, first_delay: Duration) {
     #[cfg(test)]
     let _live = {
         struct LiveGuard;
@@ -631,34 +774,47 @@ fn reap(expected: Zeroizing<String>, gen: u64, first_delay: Duration) {
             sleep_unless_superseded(gen, inflight_delay());
             continue;
         }
-        match clipboard_holds_state(expected.as_bytes()) {
-            Holds::Yes => {
-                // Re-check right before clearing: a same-value
-                // re-copy during the holds check restarted
-                // the TTL.
-                if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen || copy_inflight() {
-                    sleep_unless_superseded(gen, inflight_delay());
-                    continue;
+        // Which expected value (if any) is on the clipboard?
+        let mut held: Option<&Zeroizing<String>> = None;
+        let mut unknown = false;
+        for value in &expected {
+            match clipboard_holds_state(value.as_bytes()) {
+                Holds::Yes => {
+                    held = Some(value);
+                    break;
                 }
-                if clip_clear() {
-                    if untrack_if_current(expected.as_bytes(), gen) {
-                        stand_down_reapers(gen);
+                Holds::Unknown => unknown = true,
+                Holds::No => {}
+            }
+        }
+        if let Some(value) = held {
+            // Re-check right before clearing: a same-value
+            // re-copy during the holds check restarted
+            // the TTL.
+            if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen || copy_inflight() {
+                sleep_unless_superseded(gen, inflight_delay());
+                continue;
+            }
+            match clip_clear_if_matching(value.as_bytes()) {
+                Some(_) => {
+                    for value in &expected {
+                        if untrack_if_current(value.as_bytes(), gen) {
+                            stand_down_reapers(gen);
+                        }
                     }
                     return;
                 }
-                crate::log::line("clipboard clear failed; secret still tracked, retrying");
+                None => crate::log::line("clipboard clear failed; secret still tracked, retrying"),
             }
-            Holds::No => {
-                if untrack_if_current(expected.as_bytes(), gen) {
+        } else if unknown {
+            crate::log::line("clipboard unreadable during sweep; secret still tracked, retrying");
+        } else {
+            for value in &expected {
+                if untrack_if_current(value.as_bytes(), gen) {
                     stand_down_reapers(gen);
                 }
-                return;
             }
-            Holds::Unknown => {
-                crate::log::line(
-                    "clipboard unreadable during sweep; secret still tracked, retrying",
-                );
-            }
+            return;
         }
         sleep_unless_superseded(gen, retry_delay(attempt));
         attempt = attempt.saturating_add(1);
@@ -711,13 +867,36 @@ fn spawn_reap(expected: &str, gen: u64, delay: Duration) -> bool {
 fn arm_failed_write_cleanup(text: &str) {
     let gen = LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     drop_sequence();
-    if let Ok(mut last) = LAST_SECRET.lock() {
+    // Landing was unverified: the clipboard may still hold
+    // the PREVIOUS secret (write never landed) or the new
+    // text. Replacing tracking with only the new text let
+    // the retry see the old secret as "not ours" and strand
+    // it. Sweep for both values in one reaper.
+    let previous = {
+        let mut last = LAST_SECRET.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = last.clone();
         *last = Some(Zeroizing::new(text.to_string()));
+        previous.filter(|prev| !clipboard_eq(prev.as_bytes(), text.as_bytes()))
+    };
+    match previous {
+        Some(previous) => {
+            let values = vec![Zeroizing::new(text.to_string()), previous];
+            let spawned = std::thread::Builder::new()
+                .name("aethervault-clipboard-reaper".to_string())
+                .spawn(move || reap_many(values, gen, sweep_retry_delay()));
+            if spawned.is_err() {
+                crate::log::line(
+                    "clipboard cleanup reaper could not start; tracking kept for lock sweep",
+                );
+            }
+        }
+        None => {
+            // Spawn failure leaves the tracking in place: the
+            // lock/exit/final sweep is the fallback, and this
+            // copy already reported its failure to the caller.
+            spawn_reap(text, gen, sweep_retry_delay());
+        }
     }
-    // Spawn failure leaves the tracking in place: the
-    // lock/exit/final sweep is the fallback, and this copy
-    // already reported its failure to the caller.
-    spawn_reap(text, gen, sweep_retry_delay());
 }
 
 /// Clearable secret: TTL reaper + lock/exit tracking (see the
@@ -728,6 +907,7 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
     // leave the previous secret's reaper armed, exactly like
     // a failed write does.
     check_clipboard_cap(secret)?;
+    let _op = clipboard_op();
     let _inflight = InflightGuard::new();
     // Write FIRST, and touch the generation counter and the
     // tracking only after the write lands:
@@ -742,10 +922,10 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
     //   updated" and miss the new secret (the sweep clones the
     //   tracked value under the same lock; it now waits for the
     //   copy to finish, then sweeps the new secret).
-    let write = {
+    let (write, gen) = {
         let mut last = LAST_SECRET.lock().unwrap_or_else(|e| e.into_inner());
         let write = clip_set_excluding(secret);
-        if write.is_ok() {
+        let gen = if write.is_ok() {
             // Known residual race, accepted: the sequence snapshot
             // necessarily happens after the write (the number only
             // exists once the write lands), so a foreign write
@@ -757,9 +937,18 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
             // multi-second clipboard stalls the fast path exists
             // to avoid.
             record_sequence();
+            // Generation and tracking become visible in the
+            // same order as the serialized writes: concurrent
+            // copies can no longer invert generation vs
+            // clipboard order and strand the newer copy
+            // without TTL cleanup.
+            let gen = LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             *last = Some(Zeroizing::new(secret.to_string()));
-        }
-        write
+            gen
+        } else {
+            0
+        };
+        (write, gen)
     };
     if let Err(e) = write {
         // Lock released first: arming cleanup takes it again.
@@ -768,11 +957,6 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
         }
         return Err(e.error);
     }
-    // Bump the generation AFTER the write. An older reaper
-    // firing in the gap is still safe: it finds the clipboard
-    // holding a value that is not its own secret and stands
-    // down without clearing anything.
-    let gen = LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     if !clear_after.is_zero() && !spawn_reap(secret, gen, clear_after) {
         // The write landed but no reaper could start: never
         // report a clean TTL that does not exist. Take the
@@ -782,7 +966,9 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
         // lock/exit/final sweep.
         match clipboard_holds_state(secret.as_bytes()) {
             Holds::Yes => {
-                if clip_clear() && untrack_if_current(secret.as_bytes(), gen) {
+                if matches!(clip_clear_if_matching(secret.as_bytes()), Some(true))
+                    && untrack_if_current(secret.as_bytes(), gen)
+                {
                     stand_down_reapers(gen);
                 }
             }
@@ -810,6 +996,7 @@ pub fn copy_secret(secret: &str, clear_after: Duration) -> Result<()> {
 /// Microsoft account. Never call this for entry data.
 pub fn copy_persistent(secret: &str) -> Result<()> {
     check_clipboard_cap(secret)?;
+    let _op = clipboard_op();
     let _inflight = InflightGuard::new();
     // Write first, then bump the generation so any pending
     // clearable-secret reaper stands down, and drop tracking:
@@ -838,29 +1025,47 @@ pub fn copy_persistent(secret: &str) -> Result<()> {
 /// drop lock/exit tracking, and clear. This is the explicit
 /// "Clear now" action — it clears persistent copies too.
 pub fn clear_clipboard() {
+    let _op = clipboard_op();
     let _inflight = InflightGuard::new();
     // Snapshot first: if the clear fails, the retry may only
     // wipe the clipboard while it still holds this snapshot,
-    // never whatever the user copies next.
-    let snapshot = clip_get();
+    // never whatever the user copies next. An over-cap
+    // snapshot is not tracked (a hostile multi-GB clipboard
+    // must not force unbounded clones); prior tracking is
+    // retained instead, like an unreadable clipboard.
+    let snapshot = match clip_get() {
+        ClipRead::Text(text) if text.len() > MAX_CLIPBOARD_BYTES => ClipRead::Unreadable,
+        other => other,
+    };
     LAST_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     drop_sequence();
-    if let Ok(mut last) = LAST_SECRET.lock() {
-        *last = None;
+    if clip_clear() {
+        if let Ok(mut last) = LAST_SECRET.lock() {
+            *last = None;
+        }
+        return;
     }
-    if !clip_clear() {
-        crate::log::line("clipboard clear failed; retrying");
-        if let Some(snapshot) = snapshot {
-            let gen = LAST_GEN.load(std::sync::atomic::Ordering::SeqCst);
-            if !spawn_reap(&snapshot, gen, sweep_retry_delay()) {
-                // No reaper: hand the snapshot to the tracked
-                // sweep instead of dropping it. The user asked
-                // for this content to be cleared, so the
-                // lock/exit/final sweep clearing it later is
-                // their intent, persistent copy or not.
-                if let Ok(mut last) = LAST_SECRET.lock() {
-                    *last = Some(snapshot);
-                }
+    // Clear failed: tracking survives until a clear is
+    // known to have landed. Track the snapshot (the user
+    // asked for this content gone, persistent or not) and
+    // arm the retry BEFORE any lock/exit sweep can run;
+    // with no readable snapshot, keep the previous tracking.
+    crate::log::line("clipboard clear failed; retrying");
+    let gen = LAST_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    match snapshot {
+        ClipRead::Text(snapshot) => {
+            if let Ok(mut last) = LAST_SECRET.lock() {
+                *last = Some(Zeroizing::new(snapshot.as_str().to_owned()));
+            }
+            let _ = spawn_reap(&snapshot, gen, sweep_retry_delay());
+        }
+        ClipRead::NoText | ClipRead::Unreadable => {
+            let tracked = LAST_SECRET
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(tracked) = tracked {
+                let _ = spawn_reap(&tracked, gen, sweep_retry_delay());
             }
         }
     }
@@ -952,7 +1157,7 @@ fn clear_tracked_secret_inner(final_sweep: bool, expected: Option<&str>) {
                 if LAST_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen || copy_inflight() {
                     continue;
                 }
-                if clip_clear() {
+                if clip_clear_if_matching(tracked.as_bytes()).is_some() {
                     if untrack_if_current(tracked.as_bytes(), gen) {
                         stand_down_reapers(gen);
                     }
@@ -1321,18 +1526,44 @@ mod tests {
     fn oversize_copy_is_refused_and_previous_reaper_stays_armed() {
         let _g = lock_tests();
         reset();
-        copy_secret("small-placeholder", Duration::from_millis(30)).unwrap();
+        // 500ms, not 30ms: under load the reaper could fire
+        // before the still-present assert below and flake.
+        copy_secret("small-placeholder", Duration::from_millis(500)).unwrap();
         let huge = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
         assert!(copy_secret(&huge, Duration::from_secs(60)).is_err());
         assert!(copy_persistent(&huge).is_err());
         // Clipboard and tracking still hold the small secret,
         // and its TTL reaper still clears it.
         assert_eq!(clip_now().as_deref(), Some("small-placeholder"));
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(clip_now(), None);
+        wait_until_cleared();
         // A huge clipboard is refused on the paste read too.
         *TEST_CLIPBOARD.lock().unwrap() = Some(huge);
         assert!(read_clipboard_text().is_err());
+        reset();
+    }
+
+    #[test]
+    fn nul_text_copy_is_refused_and_previous_secret_kept() {
+        let _g = lock_tests();
+        reset();
+        copy_secret("keep-placeholder", Duration::from_secs(60)).unwrap();
+        assert!(copy_secret("pw\0suffix", Duration::from_secs(60)).is_err());
+        assert!(copy_persistent("pw\0suffix").is_err());
+        assert_eq!(clip_now().as_deref(), Some("keep-placeholder"));
+        reset();
+    }
+
+    #[test]
+    fn failed_write_cleanup_sweeps_previous_secret_too() {
+        // Landing unverified shape: clipboard still holds the
+        // OLD secret, cleanup armed for the NEW text. The old
+        // secret must still be swept, not stranded as
+        // "not ours".
+        let _g = lock_tests();
+        reset();
+        copy_secret("old-placeholder", Duration::from_secs(60)).unwrap();
+        arm_failed_write_cleanup("new-placeholder");
+        wait_until_cleared();
         reset();
     }
 }

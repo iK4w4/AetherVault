@@ -162,7 +162,7 @@ fn parse_lastpass_structured(notes: &str) -> Option<StructuredNote> {
         cvv: String::new(),
         pin: String::new(),
     };
-    if !is_card && !note_type.is_empty() && lower_type != "generic" {
+    if !is_card && !has_no_visible_characters(&note_type) && lower_type != "generic" {
         out.fields
             .push(field("Note type", note_type.clone(), false));
     }
@@ -296,7 +296,7 @@ pub fn import(raw: &str) -> Imported {
         // the host / URL / "Imported Login" instead.
         if has_no_visible_characters(&title) {
             title = match hostname(&url) {
-                Some(h) if !h.is_empty() => h,
+                Some(h) if !has_no_visible_characters(&h) => h,
                 _ if !url.is_empty() => url.clone(),
                 _ => "Imported Login".to_string(),
             };

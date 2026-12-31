@@ -309,7 +309,17 @@ pub(crate) fn normalize_expiry(raw: &str) -> String {
             && all_digits(b)
             && (1..=12).contains(&a.parse::<u32>().unwrap_or(0))
         {
-            return format!("{a:0>2}/{}", &b[b.len() - 2..]);
+            // Stored form is MM/YY; split_expiry's pivot
+            // (70-99 -> 19xx, else 20xx) round-trips years
+            // 1970-2069. Outside that range keep the full
+            // year: truncating 1969 to 69 resurrects it as
+            // 2069.
+            let year = if b.len() == 4 && !(1970..=2069).contains(&b.parse::<u32>().unwrap_or(0)) {
+                b
+            } else {
+                &b[b.len() - 2..]
+            };
+            return format!("{a:0>2}/{year}");
         }
         if a.len() == 4
             && all_digits(a)
@@ -317,21 +327,32 @@ pub(crate) fn normalize_expiry(raw: &str) -> String {
             && all_digits(b)
             && (1..=12).contains(&b.parse::<u32>().unwrap_or(0))
         {
-            return format!("{b:0>2}/{}", &a[2..]);
+            let year = if (1970..=2069).contains(&a.parse::<u32>().unwrap_or(0)) {
+                &a[2..]
+            } else {
+                a
+            };
+            return format!("{b:0>2}/{year}");
         }
     }
     if s.len() == 6 && all_digits(s) {
+        let yyyymm_year: u32 = s[..4].parse().unwrap_or(0);
         let month: u32 = s[4..].parse().unwrap_or(0);
-        if (1..=12).contains(&month) {
+        let compact_month: u32 = s[..2].parse().unwrap_or(0);
+        let compact_year: u32 = s[2..].parse().unwrap_or(0);
+        let compact_valid = (1..=12).contains(&compact_month);
+        let plausible = |y: u32| (1900..=2099).contains(&y);
+        // Both readings can have a valid month ("112005" =
+        // Nov 2005 as MMYYYY, or year 1120 month 05 as
+        // YYYYMM). Prefer MMYYYY only when its year is
+        // plausible and YYYYMM's is not; otherwise the
+        // legacy YYYYMM winner stands ("120112" -> "12/01").
+        if (1..=12).contains(&month)
+            && (plausible(yyyymm_year) || !compact_valid || !plausible(compact_year))
+        {
             return format!("{}/{}", &s[4..], &s[2..4]);
         }
-        // MMYYYY compact ("122030"): the YYYYMM reading above
-        // failed, so the first two digits are the month and the
-        // last four the year. YYYYMM still wins when both read
-        // (e.g. "120112" stays "12/01"), so the old shape is
-        // untouched.
-        let month: u32 = s[..2].parse().unwrap_or(0);
-        if (1..=12).contains(&month) {
+        if compact_valid {
             return format!("{}/{}", &s[..2], &s[4..]);
         }
     }
@@ -346,7 +367,18 @@ pub(crate) fn normalize_expiry(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_sensitive_label, Source};
+    use super::{is_sensitive_label, normalize_expiry, Source};
+
+    #[test]
+    fn expiry_century_and_compact_disambiguation() {
+        assert_eq!(normalize_expiry("12/1969"), "12/1969");
+        assert_eq!(normalize_expiry("1969-12"), "12/1969");
+        assert_eq!(normalize_expiry("12/2030"), "12/30");
+        assert_eq!(normalize_expiry("112005"), "11/05");
+        assert_eq!(normalize_expiry("203012"), "12/30");
+        assert_eq!(normalize_expiry("122030"), "12/30");
+        assert_eq!(normalize_expiry("120112"), "12/01");
+    }
 
     #[test]
     fn invalid_imported_totp_warns_instead_of_importing_silently() {

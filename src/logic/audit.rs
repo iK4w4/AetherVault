@@ -293,17 +293,18 @@ pub fn normalize_domain(raw_url: &str) -> Option<String> {
             };
             if port_like && !SPECIAL_SCHEMES.contains(&scheme_lower.as_str()) {
                 raw
+            } else if SPECIAL_SCHEMES.contains(&scheme_lower.as_str()) {
+                // Browsers fold every leading slash/backslash
+                // run for special schemes: "https:////host"
+                // is host, not an empty authority. Checked
+                // before the generic two-delimiter branch.
+                after.trim_start_matches(['/', '\\'])
             } else if after.starts_with("//")
                 || after.starts_with("\\\\")
                 || after.starts_with("/\\")
                 || after.starts_with("\\/")
             {
                 &after[2..]
-            } else if SPECIAL_SCHEMES.contains(&scheme_lower.as_str()) {
-                // Browsers read "https:example.com",
-                // "https:/example.com" and the backslash forms
-                // as the same hierarchical URL.
-                after.trim_start_matches(['/', '\\'])
             } else {
                 // scheme:path with no authority — opaque.
                 return None;
@@ -318,6 +319,15 @@ pub fn normalize_domain(raw_url: &str) -> Option<String> {
     }
     let host = if host.starts_with('[') {
         let end = host.find(']')?;
+        // Validate the tail: "[::1]junk" / "[::1]:not-a-port"
+        // must not normalize to the valid "[::1]".
+        let tail = &host[end + 1..];
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':')?;
+            if !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
         &host[..=end]
     } else {
         match host.find(':') {
@@ -389,20 +399,25 @@ struct Collector {
     /// separately, matching the denominator that counts both.
     worst: HashMap<usize, u32>,
     used_ids: HashSet<String>,
+    next_suffix: HashMap<String, usize>,
 }
 
 impl Collector {
     fn uid(&mut self, base: String) -> String {
         if self.used_ids.insert(base.clone()) {
+            self.next_suffix.insert(base.clone(), 2);
             return base;
         }
-        let mut n = 2;
+        // Resume from the last suffix tried for this base:
+        // restarting at 2 made duplicate-id vaults quadratic.
+        let mut n = *self.next_suffix.get(&base).unwrap_or(&2);
         loop {
             let candidate = format!("{base}-{n}");
+            n += 1;
             if self.used_ids.insert(candidate.clone()) {
+                self.next_suffix.insert(base, n);
                 return candidate;
             }
-            n += 1;
         }
     }
 
@@ -463,6 +478,7 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
         muted: Vec::new(),
         worst: HashMap::new(),
         used_ids: HashSet::new(),
+        next_suffix: HashMap::new(),
     };
 
     // Reuse groups, in first-seen order.
@@ -526,11 +542,16 @@ pub fn compute(entries: &[VaultEntry], cache: &StrengthCache) -> HealthReport {
     }
 
     for (i, e) in active.iter().enumerate() {
-        // Case-insensitive prefix without lowercasing the URL.
-        let url = e.url.trim();
+        // Scheme from the cleaned URL, like normalize_domain:
+        // "http:host", "http:/host", backslash forms and
+        // invisible marks in the prefix are the same
+        // unencrypted address a browser would open.
+        let cleaned: String = e.url.chars().filter(|c| !is_invisible_format(*c)).collect();
+        let url = cleaned.trim();
         if url
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http:"))
+            && normalize_domain(url).is_some()
         {
             c.push(
                 e,
@@ -843,6 +864,20 @@ mod tests {
         ] {
             assert_eq!(normalize_domain(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn normalize_domain_special_scheme_slash_run_and_bracket_tail() {
+        assert_eq!(
+            normalize_domain("https:////github.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(normalize_domain("https://[::1]junk"), None);
+        assert_eq!(normalize_domain("https://[::1]:not-a-port"), None);
+        assert_eq!(
+            normalize_domain("https://[::1]:8443/x").as_deref(),
+            Some("[::1]")
+        );
     }
 
     #[test]

@@ -142,11 +142,20 @@ pub(crate) fn decode_fields_cell(raw: &str) -> Vec<CustomField> {
             match line.find(": ") {
                 Some(sep) => {
                     let label = line[..sep].trim();
-                    let label = if label.is_empty() { "Field" } else { label };
+                    // An empty label is unknown data too:
+                    // nothing to classify, so it imports
+                    // hidden like other unlabelled lines
+                    // (": recovery-code" was visible).
+                    let unlabelled = label.is_empty();
+                    let label = if unlabelled { "Field" } else { label };
                     // Genuine Bitwarden fields lines carry no
                     // hidden flag: a secret-named label imports
                     // hidden, like every other importer.
-                    super::field(label, &line[sep + 2..], is_sensitive_label(label))
+                    super::field(
+                        label,
+                        &line[sep + 2..],
+                        unlabelled || is_sensitive_label(label),
+                    )
                 }
                 // No label at all: unknown data, hidden by default.
                 None => super::field("Field", line, true),

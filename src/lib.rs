@@ -1,4 +1,4 @@
-//! AetherVault 2.3.4 — local-first password manager.
+//! AetherVault 2.3.5 — local-first password manager.
 //!
 //! * `crypto`, `vault`, `errors`, `log` — the vault engine.
 //!   Vault, backup and recovery-key formats stay compatible

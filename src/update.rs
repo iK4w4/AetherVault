@@ -1314,6 +1314,12 @@ fn rollback_to_old_with_notice(exe: &Path, notice_code: &str) -> bool {
             path = PathBuf::from(candidate);
             n += 1;
         }
+        // Exhaustion must not select an existing .failed999:
+        // rename would replace it, breaking the never-delete
+        // promise above. Rollback refuses instead.
+        if path.exists() {
+            return false;
+        }
         path
     };
     if std::fs::rename(exe, &failed).is_err() {
@@ -1743,7 +1749,8 @@ fn download_and_install_staged(
         let _ = std::fs::remove_file(&staged);
         return Err("cancelled".into());
     }
-    let result = install_staged(exe, &staged, &release.version, progress);
+    let expected_staged = (staged_bytes.len() as u64, sha256_hex(&staged_bytes));
+    let result = install_staged(exe, &staged, &release.version, &expected_staged, progress);
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
@@ -1760,17 +1767,29 @@ fn install_staged(
     exe: &Path,
     staged: &Path,
     version: &str,
+    expected_staged: &(u64, String),
     progress: &mut dyn FnMut(UpdateProgress) -> bool,
 ) -> Result<(), String> {
     if !progress(UpdateProgress::Installing) {
         return Err("cancelled".into());
     }
+    // Re-verify inside the install step: the caller's path
+    // check does not cover a staged-file replacement between
+    // verification and swap. The journal must record the
+    // VERIFIED fingerprint, never a replacement's.
+    let staged_fingerprint = exe_fingerprint(staged);
+    if staged_fingerprint.as_ref() != Some(expected_staged) {
+        return Err(
+            "the downloaded update changed before it could be installed; nothing was installed"
+                .into(),
+        );
+    }
     // Record what the exe must look like after the swap and
     // what it looks like now, so recovery can tell a partial
     // copy-fallback exe from the intact previous or new exe.
-    write_pending_marker(exe, version, exe_fingerprint(staged), exe_fingerprint(exe)).map_err(
-        |_| "the update could not be prepared next to the app, so it was not installed".to_string(),
-    )?;
+    write_pending_marker(exe, version, staged_fingerprint, exe_fingerprint(exe)).map_err(|_| {
+        "the update could not be prepared next to the app, so it was not installed".to_string()
+    })?;
     // A short-lived watcher copy of this exe: if this process
     // dies between the two renames (power cut, crash), the
     // watcher restores the marked .old and reopens it, so the
@@ -2895,7 +2914,8 @@ mod tests {
         std::fs::write(&staged, b"MZ-new").unwrap();
         // Cancel in Installing, before the swap: nothing moves,
         // no journal is left.
-        let err = install_staged(&exe, &staged, "2.2.0", &mut |phase| {
+        let expected = (6u64, sha256_hex(b"MZ-new"));
+        let err = install_staged(&exe, &staged, "2.2.0", &expected, &mut |phase| {
             phase != UpdateProgress::Installing
         })
         .unwrap_err();
@@ -2904,7 +2924,7 @@ mod tests {
         assert!(!pending_marker_path(&exe).exists());
         // Success: journal written, exe swapped, .old kept.
         let mut phases = Vec::new();
-        install_staged(&exe, &staged, "2.2.0", &mut |phase| {
+        install_staged(&exe, &staged, "2.2.0", &expected, &mut |phase| {
             phases.push(phase);
             true
         })
@@ -2921,9 +2941,25 @@ mod tests {
         assert_eq!(pending.new_exe, Some((6, sha256_hex(b"MZ-new"))));
         assert_eq!(pending.prev_exe, Some((6, sha256_hex(b"MZ-old"))));
         // Failed swap (staged file gone): journal removed again.
-        let err =
-            install_staged(&exe, &dir.join("missing.exe"), "2.2.1", &mut |_| true).unwrap_err();
+        let err = install_staged(
+            &exe,
+            &dir.join("missing.exe"),
+            "2.2.1",
+            &expected,
+            &mut |_| true,
+        )
+        .unwrap_err();
         assert!(!err.contains("cancelled"), "{err}");
+        // Refused before journaling: the previous swap's
+        // journal is untouched (still awaiting confirmation).
+        assert!(pending_marker_path(&exe).exists());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
+        std::fs::remove_file(pending_marker_path(&exe)).unwrap();
+        // Staged file replaced after verification: refused
+        // before journaling, exe untouched.
+        std::fs::write(&staged, b"MZ-evil").unwrap();
+        let err = install_staged(&exe, &staged, "2.2.2", &expected, &mut |_| true).unwrap_err();
+        assert!(err.contains("changed"), "{err}");
         assert!(!pending_marker_path(&exe).exists());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-new");
         let _ = std::fs::remove_dir_all(&dir);

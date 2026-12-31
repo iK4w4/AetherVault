@@ -199,9 +199,10 @@ fn import_json(data: &Value) -> Imported {
         // The first is the entry URL, the rest are kept as
         // Additional URL fields instead of dropped.
         let mut urls: Vec<String> = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
         let mut push_url = |u: String| {
             let u = u.trim().to_string();
-            if !has_no_visible_characters(&u) && !urls.contains(&u) {
+            if !has_no_visible_characters(&u) && seen_urls.insert(u.clone()) {
                 urls.push(u);
             }
         };
@@ -293,6 +294,7 @@ fn import_json(data: &Value) -> Imported {
                 password_history.len() - 15,
                 if password_history.len() - 15 == 1 { "" } else { "s" },
             ));
+            password_history.sort_by_key(|a| std::cmp::Reverse(a.changed_at));
             password_history.truncate(15);
         }
         let created = parse_imported_time(item.get("createdAt")).unwrap_or(now);
@@ -448,28 +450,50 @@ fn import_json(data: &Value) -> Imported {
                     // Object-shaped values (address, SSH key,
                     // document metadata): keep scalar leaves as
                     // hidden fields instead of dropping them.
-                    fn collect(prefix: &str, value: &Value, out: &mut Vec<(String, String)>) {
+                    // Budgeted: every leaf duplicates its whole
+                    // ancestor prefix, so a deeply prefixed
+                    // array of short strings could expand a
+                    // small field into gigabytes of labels.
+                    fn collect(
+                        prefix: &str,
+                        value: &Value,
+                        out: &mut Vec<(String, String)>,
+                        budget: &mut usize,
+                    ) {
+                        if out.len() >= 1_000 || prefix.len() > 512 {
+                            return;
+                        }
                         match value {
                             Value::String(text) if !has_no_visible_characters(text) => {
-                                out.push((prefix.to_string(), text.clone()))
+                                let cost = prefix.len() + text.len();
+                                if cost <= *budget {
+                                    *budget -= cost;
+                                    out.push((prefix.to_string(), text.clone()));
+                                }
                             }
                             Value::Number(_) | Value::Bool(_) => {
-                                out.push((prefix.to_string(), js_str(Some(value))))
+                                let text = js_str(Some(value));
+                                let cost = prefix.len() + text.len();
+                                if cost <= *budget {
+                                    *budget -= cost;
+                                    out.push((prefix.to_string(), text));
+                                }
                             }
                             Value::Object(map) => {
                                 for (key, child) in map {
-                                    collect(&format!("{prefix} {key}"), child, out);
+                                    collect(&format!("{prefix} {key}"), child, out, budget);
                                 }
                             }
                             Value::Array(list) => {
                                 for (index, child) in list.iter().enumerate() {
-                                    collect(&format!("{prefix} {}", index + 1), child, out);
+                                    collect(&format!("{prefix} {}", index + 1), child, out, budget);
                                 }
                             }
                             _ => {}
                         }
                     }
                     let mut leaves = Vec::new();
+                    let mut collect_budget = 1_000_000usize;
                     for (key, child) in obj {
                         if !known.contains(&key.as_str()) && key != "totp" && key != "date" {
                             collect(
@@ -483,6 +507,7 @@ fn import_json(data: &Value) -> Imported {
                                 ),
                                 child,
                                 &mut leaves,
+                                &mut collect_budget,
                             );
                         }
                     }
@@ -701,6 +726,11 @@ fn import_json(data: &Value) -> Imported {
             entries.push(e);
         } else if cat_hint == "002"
             || cat_hint.contains("CREDIT_CARD")
+            || cat_hint
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .contains("CREDITCARD")
             || (!card_number.is_empty() && username.is_empty() && password.is_empty())
         {
             let mut e = entry(

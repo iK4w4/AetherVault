@@ -69,6 +69,12 @@ pub struct ThrottleStore {
     /// (a save/reset failed to land), so memory wins over
     /// whatever older state the file still holds.
     memory: std::sync::Mutex<MemoryState>,
+    /// Serializes whole check/record/reset operations
+    /// (read-modify-write incl. the disk write): without it,
+    /// concurrent failures could both save count+1 (lost
+    /// attempts), and an in-flight failure save could
+    /// overwrite a concurrent reset.
+    op: std::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -91,6 +97,7 @@ impl ThrottleStore {
             path: throttle_path(vault_path),
             lockout_secs,
             memory: std::sync::Mutex::new(MemoryState::default()),
+            op: std::sync::Mutex::new(()),
         }
     }
 
@@ -224,6 +231,7 @@ impl ThrottleStore {
     /// in the message (the UI shows the wait instead of a bare
     /// failure).
     pub fn check(&self, now_unix: i64) -> Result<()> {
+        let _op = self.op.lock().unwrap_or_else(|e| e.into_inner());
         let (state, clamped) = self.effective_clamped(now_unix);
         if clamped {
             self.save(&state);
@@ -242,6 +250,7 @@ impl ThrottleStore {
     /// alone (no lockout extension — the deadline is fixed from
     /// the 5th failure).
     pub fn record_failure(&self, now_unix: i64) {
+        let _op = self.op.lock().unwrap_or_else(|e| e.into_inner());
         let (mut state, clamped) = self.effective_clamped(now_unix);
         if state.is_locked_out(now_unix) {
             if clamped {
@@ -259,6 +268,7 @@ impl ThrottleStore {
 
     /// Successful unlock: the sidecar is removed entirely.
     pub fn reset(&self) {
+        let _op = self.op.lock().unwrap_or_else(|e| e.into_inner());
         self.remove();
     }
 }
@@ -283,6 +293,28 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let vault = dir.join("vault.dat");
         (ThrottleStore::with_lockout(&vault, lockout_secs), dir)
+    }
+
+    #[test]
+    fn concurrent_failures_are_not_lost() {
+        let (store, _dir) = temp_store("concurrent", 30);
+        store.reset();
+        let store = std::sync::Arc::new(store);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(9));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.record_failure(1_700_000_000);
+            }));
+        }
+        barrier.wait();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(store.check(1_700_000_001).is_err(), "lockout engaged");
     }
 
     #[test]

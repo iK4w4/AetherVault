@@ -155,12 +155,15 @@ pub fn export_backup(payload_json: &str, password: &str) -> Result<String> {
     let kek = crypto::derive_kek(password, &salt, &params)?;
     let exported_at = iso8601_utc(crate::vault::now_unix());
     // Authenticated copy of the export date inside the
-    // payload (see module docs). A payload that is not a
-    // JSON object is encrypted as-is; import rejects it
-    // there, as before.
+    // payload (see module docs). Encrypt only what import
+    // can restore: export used to report success for a
+    // malformed payload, producing a backup that could
+    // never be imported.
     let json = Zeroizing::new(
         match serde_json::from_str::<serde_json::Value>(payload_json) {
-            Ok(serde_json::Value::Object(mut map)) => {
+            Ok(serde_json::Value::Object(mut map))
+                if matches!(map.get("entries"), Some(serde_json::Value::Array(_))) =>
+            {
                 map.insert(
                     EXPORTED_AT_KEY.to_string(),
                     serde_json::Value::String(exported_at.clone()),
@@ -172,7 +175,17 @@ pub fn export_backup(payload_json: &str, password: &str) -> Result<String> {
                 crate::vault::wipe_json_value(&mut value);
                 std::mem::take(&mut *text).into_bytes()
             }
-            _ => payload_json.as_bytes().to_vec(),
+            Ok(mut value) => {
+                crate::vault::wipe_json_value(&mut value);
+                return Err(VaultError::Validation(
+                    "Vault data is malformed — no backup was created.".into(),
+                ));
+            }
+            Err(_) => {
+                return Err(VaultError::Validation(
+                    "Vault data is malformed — no backup was created.".into(),
+                ));
+            }
         },
     );
     let mut aad = EXPORT_AAD_V2.to_vec();
@@ -399,10 +412,10 @@ mod tests {
             err2.to_string(),
             "Incorrect backup password or corrupted backup file."
         );
-        // Payload without an entries array is rejected.
-        let bad_payload =
-            export_backup(r#"{"nope":true}"#, "export passphrase 42!").expect("export bad");
-        assert!(import_backup(&bad_payload, "export passphrase 42!").is_err());
+        // Payload without an entries array is refused at
+        // EXPORT: no unrestorable backup is ever produced.
+        assert!(export_backup(r#"{"nope":true}"#, "export passphrase 42!").is_err());
+        assert!(export_backup("not json", "export passphrase 42!").is_err());
     }
 
     #[test]

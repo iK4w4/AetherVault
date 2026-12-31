@@ -45,6 +45,11 @@ removes that original too when the same password or recovery
 key proves it, and a copy that cannot be proven is kept but
 never restored automatically.
 
+Release 2.3.5:
+
+- Size: 12,521,472 bytes
+- SHA-256: `32795fc328d9e6478a32c51fa0d8d7809a35a3a4934aa935fee8659445286873`
+
 Release 2.3.4:
 
 - Size: 12,465,152 bytes

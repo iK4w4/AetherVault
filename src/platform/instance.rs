@@ -106,14 +106,26 @@ fn open_lock_file(path: &Path) -> LockOpen {
         }
         _ => {}
     }
-    let file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    // Windows: share_mode(0) while the claim lives, so the
+    // held lock file cannot be renamed/deleted/replaced
+    // under us (a renamed lock let a second session create
+    // and lock a fresh file at the same path, and both
+    // copies ran). A second claimant's open then fails with
+    // ERROR_SHARING_VIOLATION (32) = Held, not Unavailable.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(windows)]
     {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    let file = match opts.open(path) {
         Ok(file) => file,
         Err(e) => {
+            #[cfg(windows)]
+            if e.raw_os_error() == Some(32) {
+                return LockOpen::Held;
+            }
             crate::log::line(&format!(
                 "single-instance lock file unavailable ({e}); continuing without it"
             ));

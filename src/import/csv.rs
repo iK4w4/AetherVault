@@ -178,10 +178,16 @@ fn starts_with_formula_char(value: &str) -> bool {
 }
 
 fn importer_would_strip(value: &str) -> bool {
-    match value.strip_prefix('\'') {
-        Some(rest) => starts_with_formula_char(rest) || importer_would_strip(rest),
-        None => false,
+    // Loop, not recursion: a cell of tens of thousands of
+    // apostrophes overflowed the stack and aborted import.
+    let mut rest = value;
+    while let Some(next) = rest.strip_prefix('\'') {
+        if starts_with_formula_char(next) {
+            return true;
+        }
+        rest = next;
     }
+    false
 }
 
 /// Exporter side: one apostrophe in front of a formula start, or in
@@ -224,6 +230,14 @@ mod tests {
         assert_eq!(cols.idx("name"), Some(0));
         assert_eq!(cols.get(&row, "missing"), "");
         assert_eq!(cols.headers().count(), 3);
+    }
+
+    #[test]
+    fn apostrophe_flood_does_not_overflow_the_stack() {
+        let cell = "'".repeat(100_000);
+        assert!(!importer_would_strip(&cell));
+        assert_eq!(unsanitize_cell(&cell), cell);
+        assert!(importer_would_strip(&format!("{cell}=1+1")));
     }
 
     #[test]

@@ -350,6 +350,19 @@ pub fn sweep_export_temps_known_folders() -> usize {
         .sum()
 }
 
+/// Force variant for vault erase: a fresh export temp in
+/// Downloads/Desktop/Documents is the same plaintext (or live
+/// recovery key) as one beside the vault, and erase must not
+/// report success while it remains just because it is under
+/// the age gate. Only this app's exact temp shapes are
+/// touched. Returns names that could not be removed.
+pub fn sweep_export_temps_known_folders_force() -> Vec<String> {
+    known_export_dirs()
+        .iter()
+        .flat_map(|dir| sweep_export_temps_force(dir))
+        .collect()
+}
+
 /// Force-remove this app's export temps in `dir`, regardless
 /// of age or owning pid — for vault erase, where a stranded
 /// CSV/recovery/backup temp beside the vault is plaintext (or

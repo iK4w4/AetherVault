@@ -267,8 +267,17 @@ impl LockScreen {
                 self.refresh_throttle(svc);
             }
             Some(Ok((result, via_recovery))) => match result {
-                Ok(unlocked) => {
+                Ok(mut unlocked) => {
                     self.wipe_inputs();
+                    // Auto-lock may have fired after the worker
+                    // installed the session but before this
+                    // poll: never hand plaintext to the vault
+                    // screen for a session that is gone.
+                    if !svc.is_unlocked() {
+                        crate::model::json::wipe_value(&mut unlocked.payload);
+                        self.stage = Stage::Unlock;
+                        return LockOutcome::None;
+                    }
                     self.error.clear();
                     self.damaged = false;
                     return LockOutcome::Unlocked(unlocked, via_recovery);
@@ -291,7 +300,7 @@ impl LockScreen {
             .map(|r| r.unwrap_or_else(|e| Err((e, 0))))
         {
             match r {
-                Ok((key, payload)) => {
+                Ok((key, mut payload)) => {
                     self.wipe_inputs();
                     self.saved_confirmed = false;
                     // Park the only copy in the hold before the
@@ -299,7 +308,16 @@ impl LockScreen {
                     // refused while held, and a lock before the
                     // user confirms re-presents it on unlock.
                     park_created_recovery_key(&key);
-                    self.stage = Stage::RecoveryCard { key, payload };
+                    if svc.is_unlocked() {
+                        self.stage = Stage::RecoveryCard { key, payload };
+                    } else {
+                        // Locked before the result was polled:
+                        // the held key re-presents on unlock;
+                        // the plaintext payload must not render.
+                        crate::model::json::wipe_value(&mut payload);
+                        self.stage = Stage::Unlock;
+                        self.copied_at = None;
+                    }
                 }
                 // 0: general, 1: backup password, 2: new password.
                 Err((e, 1)) => {
@@ -382,6 +400,10 @@ impl LockScreen {
         }
         let polled = self.poll(svc);
         if !matches!(polled, LockOutcome::None) {
+            // Inputs were wiped in poll; their egui undo
+            // history must go too, or Ctrl+Z in a same-id
+            // field after locking could restore the secret.
+            field::clear_all_undoers(&ctx);
             return polled;
         }
         let mut outcome = LockOutcome::None;
@@ -684,7 +706,9 @@ impl LockScreen {
                 .focus(focus)
                 .show(ui, th);
             if out.changed {
-                self.recovery = crate::logic::recovery_input::format_input(&self.recovery);
+                let formatted = crate::logic::recovery_input::format_input(&self.recovery);
+                wipe(&mut self.recovery);
+                self.recovery = formatted;
                 self.error.clear();
             }
             submitted = out.submitted;

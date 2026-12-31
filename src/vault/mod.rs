@@ -682,7 +682,23 @@ fn parse_envelope_v3(bytes: &[u8], verify_header_hash: bool) -> Result<Envelope>
 /// order, no spaces), so the on-disk format is unchanged. The
 /// returned buffer is `Zeroizing` — it is the full plaintext.
 fn wrap_payload(payload: &Value) -> Result<Zeroizing<Vec<u8>>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(64));
+    // Measure first, allocate once: growing from 64 bytes
+    // reallocates, and freed earlier allocations held
+    // plaintext Zeroizing cannot wipe.
+    struct SizeWriter(usize);
+    impl std::io::Write for SizeWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = SizeWriter(0);
+    serde_json::to_writer(&mut size, payload)
+        .map_err(|e| VaultError::Serialization(e.to_string()))?;
+    let mut out = Zeroizing::new(Vec::with_capacity(size.0 + 64));
     out.extend_from_slice(b"{\"canary\":\"");
     out.extend_from_slice(CANARY.as_bytes());
     out.extend_from_slice(b"\",\"payload\":");
@@ -1072,8 +1088,13 @@ enum BackupMode {
 /// reporting plain success while the only backup copy was
 /// deleted (or left a generation behind) is how a later
 /// primary failure becomes unrecoverable without warning.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum BackupOutcome {
+    /// The write landed but re-read verification failed
+    /// twice. Wraps the backup outcome so a concurrent
+    /// backup problem still warns too. Never an Err: the
+    /// rename landed and callers must not diverge.
+    Unverified(Box<BackupOutcome>),
     /// `.bak` deliberately untouched (repair save, or no
     /// primary existed to rotate).
     Kept,
@@ -1459,6 +1480,18 @@ impl VaultStore {
                 " Your unlock protection could not be strengthened this time; AetherVault will try again at the next unlock.",
             );
         }
+        // Unverified wraps the inner outcome: surface both,
+        // never let a successful-looking upgrade note hide a
+        // landed write that could not be read back.
+        let backup_outcome = match backup_outcome {
+            BackupOutcome::Unverified(inner) => {
+                note.push_str(
+                    " The new vault file could not be read back and verified. Export a backup before locking, and check the disk.",
+                );
+                *inner
+            }
+            other => other,
+        };
         match backup_outcome {
             BackupOutcome::Stale => note.push_str(
                 " But the backup copy (vault.dat.bak) could not be updated, so it may still hold the older, weaker protection. Delete vault.dat.bak from the vault folder yourself.",
@@ -1532,6 +1565,25 @@ impl VaultStore {
                 });
         if !stale && !split {
             return None;
+        }
+        // The stale branch alone never proved `.bak` is ours:
+        // a foreign older-format vault at that path was
+        // overwritten with this session's bytes. Only sync
+        // over a backup that provably belongs to this key
+        // (damaged-but-proven included); leave a foreign
+        // file untouched and say so.
+        let bak_belongs = assert_envelope_belongs_to(&bak_env, &session.master_key).is_ok()
+            || envelope_belongs_but_damaged(
+                &bak_env,
+                &session.master_key,
+                &session.password_slot,
+                session.recovery_slot.as_ref(),
+            );
+        if !bak_belongs {
+            return Some(
+                "The backup file (vault.dat.bak) does not belong to this vault, so it was left untouched. Move it away yourself, then save again to make a fresh backup."
+                    .to_string(),
+            );
         }
         match sync(&bytes) {
             Ok(BackupOutcome::Synced) => None,
@@ -1809,7 +1861,7 @@ impl VaultStore {
         // Ok, and a spurious Err would silently diverge disk
         // from session — for a recovery rotation, the new key
         // would be lost for good while the old one is dead.
-        verify_landed(|| {
+        let verified = verify_landed(|| {
             let written = self.read_envelope_from(&self.path)?;
             verify_header_mac(&written, mk)?;
             decrypt_payload_verify(&written, mk)
@@ -1821,12 +1873,21 @@ impl VaultStore {
             // failure is reported to the caller as a stale (or
             // removed) backup to warn about — never as plain
             // failure and never silently.
-            return Ok(match self.sync_backup(&bytes) {
+            let outcome = match self.sync_backup(&bytes) {
                 Ok(outcome) => outcome,
                 Err(_) => BackupOutcome::Stale,
+            };
+            return Ok(if verified {
+                outcome
+            } else {
+                BackupOutcome::Unverified(Box::new(outcome))
             });
         }
-        Ok(outcome)
+        Ok(if verified {
+            outcome
+        } else {
+            BackupOutcome::Unverified(Box::new(outcome))
+        })
     }
 
     /// belongs-to gate for every write path. Returns whether
@@ -1955,6 +2016,14 @@ impl VaultStore {
     /// surface. A clean outcome clears any earlier warning.
     fn note_backup_outcome(session: &mut Session, outcome: BackupOutcome) {
         session.backup_warning = match outcome {
+            BackupOutcome::Unverified(inner) => {
+                Self::note_backup_outcome(session, *inner);
+                const MSG: &str = "Your changes saved, but the vault file could not be verified by reading it back. Export a backup before closing, and check the disk.";
+                Some(match session.backup_warning.take() {
+                    Some(backup) => format!("{MSG} {backup}"),
+                    None => MSG.to_string(),
+                })
+            }
             BackupOutcome::Rotated | BackupOutcome::Synced => None,
             BackupOutcome::Kept => session.backup_warning.take(),
             BackupOutcome::RotationFailed => Some(
@@ -1994,6 +2063,10 @@ impl VaultStore {
             }
             let env = parse_envelope(&bytes)?;
             assert_envelope_belongs_to(&env, &session.master_key)?;
+            // Header ownership is not payload health: never
+            // copy a primary with corrupted ciphertext over
+            // a good backup.
+            decrypt_payload_verify(&env, &session.master_key)?;
             self.sync_backup(&bytes)
         })();
         match outcome {
@@ -2061,12 +2134,18 @@ impl VaultStore {
         // atomic_write either lands the whole envelope or not).
         let persisted = self.persist_payload(&mut session, &payload);
         wipe_json_value(&mut payload);
-        persisted?;
+        let persisted_outcome = persisted?;
         // A fresh vault starts with a backup copy of itself,
         // not with no backup until the second save. (The
         // service re-syncs after the caller's final payload
         // lands — see `sync_backup_to_primary`.)
         self.sync_backup_to_primary(&mut session);
+        // An unverified landed create must stay surfaced:
+        // the backup sync above would otherwise clear the
+        // warning with its own Synced outcome.
+        if matches!(persisted_outcome, BackupOutcome::Unverified(_)) {
+            Self::note_backup_outcome(&mut session, persisted_outcome);
+        }
         Ok((session, recovery_key))
     }
 
@@ -2262,7 +2341,8 @@ impl VaultStore {
     /// Pure probe for the password slot: no session change, no
     /// throttle recording. For v3 this is unwrap + header MAC,
     /// not unwrap alone.
-    pub fn verify_password(&self, password: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn verify_password(&self, password: &str) -> bool {
         matches!(self.probe_detailed(password, false), ProbeOutcome::Verified)
     }
 
@@ -2294,7 +2374,7 @@ impl VaultStore {
     /// Pure probe for the recovery slot (unwrap + v3 header
     /// MAC, like the password probe). A malformed key is
     /// simply "does not verify" (false), not an error.
-    pub fn verify_recovery(&self, key: &str) -> bool {
+    pub(crate) fn verify_recovery(&self, key: &str) -> bool {
         let Ok(normalized) = generator::try_normalize_recovery_key(key) else {
             return false;
         };
@@ -2330,6 +2410,44 @@ impl VaultStore {
     /// with the correct credential; one too damaged to
     /// judge reports `Unprovable` instead of a false
     /// "wrong password".
+    /// Master key this secret unwraps from this vault
+    /// (password slot, else recovery slot; primary, else
+    /// backup copy), for identity comparison in
+    /// `erase_everywhere`. None when nothing unwraps.
+    fn master_key_for_secret(&self, secret: &str) -> Option<MasterKey> {
+        let normalized = generator::try_normalize_recovery_key(secret).ok();
+        for path in [self.path.clone(), self.backup_path()] {
+            let Ok(env) = self.read_envelope_from(&path) else {
+                continue;
+            };
+            if let Ok(mk) = env.password_slot.unlock(secret, SLOT_PASSWORD_AAD) {
+                return Some(mk);
+            }
+            if let (Some(slot), Some(key)) = (&env.recovery_slot, &normalized) {
+                if let Ok(mk) = slot.unlock(key, SLOT_RECOVERY_AAD) {
+                    return Some(mk);
+                }
+            }
+        }
+        None
+    }
+
+    fn same_master_key(&self, other: &VaultStore, secret: &str) -> bool {
+        match (
+            self.master_key_for_secret(secret),
+            other.master_key_for_secret(secret),
+        ) {
+            (Some(a), Some(b)) => {
+                let (a, b) = (a.expose(), b.expose());
+                a.iter()
+                    .zip(b.iter())
+                    .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+                    == 0
+            }
+            _ => false,
+        }
+    }
+
     pub fn check_erase_credential(&self, secret: &str) -> EraseCredential {
         let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_unix();
@@ -2743,14 +2861,11 @@ impl VaultStore {
             remaining.extend(crate::platform::files::sweep_export_temps_force(dir));
         }
         // The same stranded export temp in Downloads / Desktop /
-        // Documents is the same plaintext: sweep those too
-        // (age-gated there — another copy may be exporting).
-        let swept = crate::platform::files::sweep_export_temps_known_folders();
-        if swept > 0 {
-            crate::log::line(&format!(
-                "erase: swept {swept} stranded export temp file(s) from the usual export folders"
-            ));
-        }
+        // Documents is the same plaintext: force-sweep those
+        // too. Age-gating left a fresh temp (crash during
+        // export, erase a minute later) behind while erase
+        // reported success.
+        remaining.extend(crate::platform::files::sweep_export_temps_known_folders_force());
         if remaining.is_empty() {
             Ok(())
         } else {
@@ -2791,7 +2906,14 @@ impl VaultStore {
             return Ok(BesideErase::Complete);
         }
         let beside = VaultStore::new(exe_dir.join("vault.dat"));
-        let proven = beside.check_erase_credential(secret) == EraseCredential::Proven;
+        // Same password is NOT identity: a different vault
+        // beside the exe can share the password. Delete the
+        // beside copy only when the secret unwraps the SAME
+        // master key from both vaults (a true migrated copy
+        // keeps the MK across saves/password changes). If
+        // either MK cannot be derived, keep the copy.
+        let proven = beside.check_erase_credential(secret) == EraseCredential::Proven
+            && self.same_master_key(&beside, secret);
         self.erase()?;
         if !proven {
             crate::install::mark_erased(&data_dir).map_err(|e| {
@@ -2817,7 +2939,11 @@ impl VaultStore {
     /// this is a password-guessing surface exactly like unlock
     /// (Argon2-priced, offline file), so failures record in the
     /// same bucket and an active lockout refuses the attempt.
-    pub fn import_backup_throttled(&self, backup_json: &str, password: &str) -> Result<String> {
+    pub fn import_backup_throttled(
+        &self,
+        backup_json: &str,
+        password: &str,
+    ) -> Result<Zeroizing<String>> {
         let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_unix();
         self.throttle.check(now)?;
@@ -2827,13 +2953,13 @@ impl VaultStore {
         // must not lock the owner out of unlocking. The user
         // still sees the single shared message either way.
         match backup::import_backup_classified(backup_json, password) {
-            // L9: a successful import proves the password and
-            // clears the failure bucket, like a successful
-            // unlock.
-            Ok(payload) => {
-                self.throttle.reset();
-                Ok(payload)
-            }
+            // Success proves only the BACKUP password, not
+            // this vault's: resetting here let an attacker
+            // alternate wrong unlock guesses with decrypting
+            // their own known-password backup and never trip
+            // the lockout. Failures still record (same
+            // guessing surface); success leaves the bucket.
+            Ok(payload) => Ok(Zeroizing::new(payload)),
             Err(backup::ImportFailure::Credential) => {
                 self.throttle.record_failure(now);
                 Err(VaultError::Validation(
@@ -2850,20 +2976,18 @@ impl VaultStore {
     /// as backup import: it is the same password-guessing
     /// surface, and leaving it ungated made it the way around
     /// the lockout. Only the MAC/padding verdict records a
-    /// failure; success resets the bucket.
+    /// failure; success does NOT reset the bucket (it proves
+    /// the export's password, not this vault's).
     pub fn decrypt_bitwarden_export_throttled(
         &self,
         json_text: &str,
         password: &str,
-    ) -> Result<String> {
+    ) -> Result<Zeroizing<String>> {
         let _guard = self.attempt_lock.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_unix();
         self.throttle.check(now)?;
         match bwimport::decrypt_bitwarden_export_classified(json_text, password) {
-            Ok(text) => {
-                self.throttle.reset();
-                Ok(text)
-            }
+            Ok(text) => Ok(Zeroizing::new(text)),
             Err(bwimport::BwFailure::Credential(e)) => {
                 self.throttle.record_failure(now);
                 Err(e)
@@ -2877,13 +3001,13 @@ impl VaultStore {
 /// for a torn re-read, then success-with-warning. See
 /// `persist_envelope_inner` for why a landed write never
 /// reports failure.
-fn verify_landed(mut verify: impl FnMut() -> Result<()>) {
+fn verify_landed(mut verify: impl FnMut() -> Result<()>) -> bool {
     for attempt in 0..2 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         match verify() {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(e) => {
                 crate::log::line(&format!("vault write verification failed: {e}"));
             }
@@ -2892,6 +3016,7 @@ fn verify_landed(mut verify: impl FnMut() -> Result<()>) {
     crate::log::line(
         "vault write landed but could not be verified on re-read; treating it as saved",
     );
+    false
 }
 
 /// Delete stranded `.*.tmp` temp files left in `dir` by crashed
@@ -4008,16 +4133,14 @@ mod tests {
     }
     #[test]
     fn erase_everywhere_removes_proven_beside_copy_and_keeps_unproven() {
-        // Same credential: the migrated beside-exe copy goes
-        // too, so the next launch cannot resurrect the vault.
+        // True migrated copy (same master key): goes too, so
+        // the next launch cannot resurrect the vault.
         let data = temp_store("erase-everywhere-data");
         data.create("correct horse battery staple 9!")
             .expect("create data");
         let beside = temp_store("erase-everywhere-beside");
-        beside
-            .create("correct horse battery staple 9!")
-            .expect("create beside");
         let beside_dir = beside.path.parent().unwrap().to_path_buf();
+        std::fs::copy(&data.path, &beside.path).expect("copy vault beside");
         assert_eq!(
             data.erase_everywhere("correct horse battery staple 9!", &beside_dir)
                 .expect("erase everywhere"),
@@ -4025,6 +4148,27 @@ mod tests {
         );
         assert!(!data.exists(), "data vault erased");
         assert!(!beside.exists(), "beside copy erased, not resurrectable");
+
+        // Same password, DIFFERENT vault: password match is
+        // not identity — kept untouched.
+        let data = temp_store("erase-samepw-data");
+        data.create("correct horse battery staple 9!")
+            .expect("create data");
+        let beside = temp_store("erase-samepw-beside");
+        beside
+            .create("correct horse battery staple 9!")
+            .expect("create beside");
+        let beside_dir = beside.path.parent().unwrap().to_path_buf();
+        assert_eq!(
+            data.erase_everywhere("correct horse battery staple 9!", &beside_dir)
+                .expect("erase with same-password beside"),
+            BesideErase::BesideKept(beside_dir.clone())
+        );
+        assert!(!data.exists(), "data vault erased");
+        assert!(
+            beside.exists(),
+            "different vault kept despite same password"
+        );
 
         // Different credential: the beside copy is a
         // different vault as far as proof goes — kept
@@ -4110,11 +4254,13 @@ mod tests {
         // re-read must not report failure (callers would
         // diverge disk from session / lose the recovery key).
         let mut attempts = 0;
-        verify_landed(|| {
+        let verified = verify_landed(|| {
             attempts += 1;
             Err(VaultError::CorruptVault("torn re-read".into()))
         });
         assert_eq!(attempts, 2, "one retry, then success-with-warning");
+        assert!(!verified, "unverified outcome surfaces to the caller");
+        assert!(verify_landed(|| Ok(())));
     }
 
     #[test]
@@ -4359,7 +4505,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_import_success_resets_throttle_and_short_ct_is_structural() {
+    fn backup_import_success_preserves_throttle_and_short_ct_is_structural() {
         // L9.
         let store = temp_store_with_lockout("l9-import-reset", 30);
         let (_session, _) = store
@@ -4383,11 +4529,15 @@ mod tests {
             4,
             "structural failure not recorded"
         );
-        // Successful import clears the bucket.
+        // Successful import must NOT clear the bucket: it
+        // proves the backup password, not the vault's.
         assert!(store
             .import_backup_throttled(&doc, "export passphrase 42!")
             .is_ok());
-        assert_eq!(store.throttle_status().0, 0);
+        assert_eq!(store.throttle_status().0, 4, "success preserves failures");
+        // One more wrong unlock trips the lockout.
+        assert!(store.unlock_password("wrong password here").is_err());
+        assert!(store.throttle_status().1 > now_unix(), "lockout engaged");
     }
 
     fn make_bw_export(password: &str, plaintext: &str) -> String {

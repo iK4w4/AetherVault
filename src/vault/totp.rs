@@ -8,6 +8,20 @@
 //! with its own `isValidTotpSecret` before saving.
 
 use totp_rs::{Algorithm, Secret, TOTP};
+use zeroize::{Zeroize, Zeroizing};
+
+/// Move the seed out of its guard into totp-rs (which owns a
+/// plain Vec): no clone, and `generate_wiping` zeroes it
+/// after use.
+fn take_secret(mut secret: Zeroizing<Vec<u8>>) -> Vec<u8> {
+    std::mem::take(&mut *secret)
+}
+
+fn generate_wiping(totp: &mut TOTP, now: u64) -> String {
+    let code = totp.generate(now);
+    totp.secret.zeroize();
+    code
+}
 
 use crate::errors::{Result, VaultError};
 use crate::logic::totp_input::{
@@ -73,7 +87,7 @@ pub fn parse_algorithm(raw: &str) -> Result<Algorithm> {
 /// authenticators do — one mistyped character should not
 /// silently produce wrong codes forever. Anything else outside
 /// the base32 alphabet still fails decoding below.
-pub fn sanitize_secret(raw: &str) -> String {
+pub fn sanitize_secret(raw: &str) -> Zeroizing<String> {
     // A BOM (U+FEFF) or zero-width space (U+200B) pasted in from
     // a web page is not `is_whitespace`, so it is dropped
     // explicitly — same rule as `logic::totp_input::clean_secret`,
@@ -82,25 +96,30 @@ pub fn sanitize_secret(raw: &str) -> String {
     // the same set the editor refuses in URLs): a soft hyphen,
     // bidi control or variation selector pasted into a secret
     // used to fail validation and never generate a code.
-    let compact: String = raw
-        .chars()
-        .filter(|c| {
-            !c.is_whitespace() && *c != '-' && !crate::logic::validate::is_invisible_paste_mark(*c)
-        })
-        .collect();
-    compact
-        .trim_end_matches('=')
-        .chars()
-        .map(|c| match c.to_ascii_uppercase() {
-            '0' => 'O',
-            '1' => 'L',
-            '8' => 'B',
-            other => other,
-        })
-        .collect()
+    let compact = Zeroizing::new(
+        raw.chars()
+            .filter(|c| {
+                !c.is_whitespace()
+                    && *c != '-'
+                    && !crate::logic::validate::is_invisible_paste_mark(*c)
+            })
+            .collect::<String>(),
+    );
+    Zeroizing::new(
+        compact
+            .trim_end_matches('=')
+            .chars()
+            .map(|c| match c.to_ascii_uppercase() {
+                '0' => 'O',
+                '1' => 'L',
+                '8' => 'B',
+                other => other,
+            })
+            .collect(),
+    )
 }
 
-fn decode_secret(cleaned: &str) -> Result<Vec<u8>> {
+fn decode_secret(cleaned: &str) -> Result<Zeroizing<Vec<u8>>> {
     // Canonical length only, the validator's exact rule
     // (`is_valid_base32_secret`): remainder 1/3/6 mod 8 cannot
     // encode whole bytes, and the base32 decoder silently
@@ -112,13 +131,16 @@ fn decode_secret(cleaned: &str) -> Result<Vec<u8>> {
             "not valid base32 (check for typos — the secret itself is never shown)".into(),
         ));
     }
-    let secret = Secret::Encoded(cleaned.to_string())
-        .to_bytes()
-        .map_err(|_| {
-            VaultError::InvalidTotpSecret(
-                "not valid base32 (check for typos — the secret itself is never shown)".into(),
-            )
-        })?;
+    let mut encoded = Secret::Encoded(cleaned.to_string());
+    let decoded = encoded.to_bytes();
+    if let Secret::Encoded(value) = &mut encoded {
+        value.zeroize();
+    }
+    let secret = Zeroizing::new(decoded.map_err(|_| {
+        VaultError::InvalidTotpSecret(
+            "not valid base32 (check for typos — the secret itself is never shown)".into(),
+        )
+    })?);
     if secret.len() < 10 {
         return Err(VaultError::InvalidTotpSecret(format!(
             "TOTP secret is only {} bytes — at least 10 bytes (80 bits) are required",
@@ -142,11 +164,16 @@ fn decode_secret(cleaned: &str) -> Result<Vec<u8>> {
 /// unpadded base64 value that is also canonical-length base32 —
 /// is inherent; base32-first is the documented choice there,
 /// and the validator reads it the same way.
-fn decode_steam_secret(raw: &str) -> Result<Vec<u8>> {
+fn decode_steam_secret(raw: &str) -> Result<Zeroizing<Vec<u8>>> {
     use base64::Engine as _;
-    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = Zeroizing::new(
+        raw.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>(),
+    );
     let cleaned = sanitize_secret(raw);
-    if !steam_padding_is_base64(&compact.replace('-', "")) && is_valid_base32_secret(&cleaned) {
+    let shape = Zeroizing::new(compact.replace('-', ""));
+    if !steam_padding_is_base64(&shape) && is_valid_base32_secret(&cleaned) {
         if let Ok(secret) = decode_secret(&cleaned) {
             return Ok(secret);
         }
@@ -154,22 +181,22 @@ fn decode_steam_secret(raw: &str) -> Result<Vec<u8>> {
     // Padded base32 that failed base32 decoding (bad length, too
     // short) must not fall through to base64: that silently
     // produced different bytes — and wrong Steam codes.
-    if looks_like_padded_base32(&compact.replace('-', "")) {
+    if looks_like_padded_base32(&shape) {
         return Err(VaultError::InvalidTotpSecret(
             "not valid base32 (check for typos — the secret itself is never shown)".into(),
         ));
     }
     let engine = base64::engine::general_purpose::STANDARD;
-    let decoded = engine.decode(&compact).or_else(|_| {
+    let decoded = engine.decode(compact.as_bytes()).or_else(|_| {
         // Tolerate missing padding, like the interface validator.
-        let mut padded = compact.clone();
+        let mut padded = Zeroizing::new(compact.as_str().to_owned());
         while !padded.len().is_multiple_of(4) {
             padded.push('=');
         }
-        engine.decode(&padded)
+        engine.decode(padded.as_bytes())
     });
     match decoded {
-        Ok(bytes) if bytes.len() >= 10 => Ok(bytes),
+        Ok(bytes) if bytes.len() >= 10 => Ok(Zeroizing::new(bytes)),
         _ => Err(VaultError::InvalidTotpSecret(
             "not valid base32 or base64 (check for typos — the secret itself is never shown)"
                 .into(),
@@ -218,16 +245,23 @@ pub fn code_with_params_sampled(
     if field.is_empty() {
         return Err(VaultError::InvalidTotpSecret("empty secret".into()));
     }
-    let lower = field.to_lowercase();
-    let totp = if lower.starts_with("steam://") {
+    // Prefix check without copying the whole secret field.
+    let is_steam = field
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("steam://"));
+    let is_otpauth = field
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("otpauth://"));
+    let mut totp = if is_steam {
         // Steam Guard: the whole remainder is the secret (base32,
         // or base64 as Steam itself issues it).
-        let secret = decode_steam_secret(&field["steam://".len()..])?;
+        let secret = take_secret(decode_steam_secret(&field["steam://".len()..])?);
         TOTP::new_unchecked(Algorithm::Steam, 5, 1, TOTP_PERIOD, secret)
-    } else if lower.starts_with("otpauth://") {
+    } else if is_otpauth {
         build_from_uri_with_params(field, period, digits, algorithm)?
     } else {
-        let secret = decode_secret(&sanitize_secret(field))?;
+        let cleaned = sanitize_secret(field);
+        let secret = take_secret(decode_secret(&cleaned)?);
         TOTP::new_unchecked(
             parse_algorithm(algorithm)?,
             clamp_digits(digits),
@@ -239,7 +273,7 @@ pub fn code_with_params_sampled(
     // One clock sample for the code, the countdown, and the
     // caller's cache expiry.
     let now = now_unix_secs();
-    let code = totp.generate(now);
+    let code = generate_wiping(&mut totp, now);
     let remaining = seconds_remaining_in(now, totp.step);
     Ok((code, remaining, totp.step, now))
 }
@@ -272,7 +306,7 @@ fn build_from_uri_with_params(
         return Err(VaultError::InvalidTotpSecret("missing secret".into()));
     }
     if parsed.host == "steam" {
-        let secret = decode_steam_secret(secret_raw)?;
+        let secret = take_secret(decode_steam_secret(secret_raw)?);
         return Ok(TOTP::new_unchecked(
             Algorithm::Steam,
             5,
@@ -286,7 +320,8 @@ fn build_from_uri_with_params(
             "not an otpauth://totp URI".into(),
         ));
     }
-    let secret = decode_secret(&sanitize_secret(secret_raw))?;
+    let cleaned = sanitize_secret(secret_raw);
+    let secret = take_secret(decode_secret(&cleaned)?);
     // URI params win when present, but they are VALIDATED, not
     // silently clamped: a pasted URI saying digits=7.5 or
     // period=0 is broken input, and quietly substituting other
@@ -350,19 +385,19 @@ mod tests {
         // Engine side of the validator's clean_secret: the same
         // full set, so a secret that validates also generates.
         assert_eq!(
-            sanitize_secret("JBSW\u{00ad}Y3DPEHPK3PXP"),
+            sanitize_secret("JBSW\u{00ad}Y3DPEHPK3PXP").as_str(),
             "JBSWY3DPEHPK3PXP"
         );
         assert_eq!(
-            sanitize_secret("JBSW\u{202a}Y3DPEHPK3PXP"),
+            sanitize_secret("JBSW\u{202a}Y3DPEHPK3PXP").as_str(),
             "JBSWY3DPEHPK3PXP"
         );
         assert_eq!(
-            sanitize_secret("JBSW\u{200c}Y3DPEHPK3PXP"),
+            sanitize_secret("JBSW\u{200c}Y3DPEHPK3PXP").as_str(),
             "JBSWY3DPEHPK3PXP"
         );
         assert_eq!(
-            sanitize_secret("JBSW\u{fe0f}Y3DPEHPK3PXP"),
+            sanitize_secret("JBSW\u{fe0f}Y3DPEHPK3PXP").as_str(),
             "JBSWY3DPEHPK3PXP"
         );
         let (code, _, _) =
@@ -562,10 +597,10 @@ mod tests {
         let bytes = decode_secret(&sanitize_secret("63BEDWCQZKTQWPESARIERL5DTTQFCJTK"))
             .expect("base32 bytes");
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        assert_eq!(decode_steam_secret(&b64).expect("base64 steam"), bytes);
+        assert_eq!(*decode_steam_secret(&b64).expect("base64 steam"), *bytes);
         // Unpadded base64 is tolerated too.
         let unpadded = b64.trim_end_matches('=');
-        assert_eq!(decode_steam_secret(unpadded).expect("unpadded"), bytes);
+        assert_eq!(*decode_steam_secret(unpadded).expect("unpadded"), *bytes);
         // And through the public path it yields a Steam code.
         let (code, _, _) =
             code_with_params(&format!("steam://{b64}"), 30, 6, "SHA1").expect("steam base64 code");
@@ -581,13 +616,13 @@ mod tests {
         // base32-first decode truncated it to 16 wrong bytes.
         let shared = "AAECAwQFBgcICQoLDA0ODxAREhM=";
         let bytes = decode_steam_secret(shared).expect("base64 steam secret");
-        assert_eq!(bytes, (0u8..20).collect::<Vec<_>>());
-        let totp = TOTP::new_unchecked(Algorithm::Steam, 5, 1, 30, bytes);
+        assert_eq!(*bytes, (0u8..20).collect::<Vec<_>>());
+        let totp = TOTP::new_unchecked(Algorithm::Steam, 5, 1, 30, take_secret(bytes));
         assert_eq!(totp.generate(1_511_200_518), "463TY");
         // `==` padding with a canonical-length base32 body is
         // base64 too (13 bytes), not base32.
         assert_eq!(
-            decode_steam_secret("AAECAwQFBgcICQoLDA==").expect("== steam secret"),
+            *decode_steam_secret("AAECAwQFBgcICQoLDA==").expect("== steam secret"),
             (0u8..13).collect::<Vec<_>>()
         );
         // Round-trip: every 20-byte secret's base64 form decodes
@@ -604,7 +639,7 @@ mod tests {
                 })
                 .collect();
             let encoded = base64::engine::general_purpose::STANDARD.encode(&secret);
-            assert_eq!(decode_steam_secret(&encoded).expect("round trip"), secret);
+            assert_eq!(*decode_steam_secret(&encoded).expect("round trip"), secret);
         }
     }
 
@@ -666,7 +701,7 @@ mod tests {
         assert_eq!(a, b);
         let (c, _, _) = code_with_params("JBSWY3DPEHPK3PXP ", 30, 6, "SHA1").expect("c");
         assert_eq!(a, c);
-        assert_eq!(sanitize_secret("0 1 8"), "OLB");
+        assert_eq!(sanitize_secret("0 1 8").as_str(), "OLB");
         // Garbage still fails — the sanitizer maps known
         // confusables only, it does not drop unknown characters.
         assert!(code_with_params("!!!not-base32!!!", 30, 6, "SHA1").is_err());
@@ -716,7 +751,10 @@ mod tests {
         let bare = code_with_params("JBSWY3DPEHPK3PXP", 30, 6, "SHA1").expect("bare");
         let padded = code_with_params("JBSWY3DPEHPK3PXP====", 30, 6, "SHA1").expect("padded");
         assert_eq!(bare.0, padded.0);
-        assert_eq!(sanitize_secret("jbswy3dp-ehpk3pxp===="), "JBSWY3DPEHPK3PXP");
+        assert_eq!(
+            sanitize_secret("jbswy3dp-ehpk3pxp====").as_str(),
+            "JBSWY3DPEHPK3PXP"
+        );
         let steam_bare =
             code_with_params("steam://63BEDWCQZKTQWPESARIERL5DTTQFCJTK", 30, 6, "SHA1")
                 .expect("steam bare");

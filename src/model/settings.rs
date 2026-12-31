@@ -78,7 +78,10 @@ impl VaultSettings {
                 _ => None,
             };
             match parsed {
-                Some(v) if v.is_finite() && v >= 0.0 => v as i64,
+                // Fractional values are damaged data: 0.5 must
+                // not truncate to 0 ("never") and silently
+                // disable auto-lock.
+                Some(v) if v.is_finite() && v >= 0.0 && v.fract() == 0.0 => v as i64,
                 _ => fallback,
             }
         };
@@ -175,5 +178,15 @@ mod tests {
         // store 20 so Settings never shows "0 seconds".
         let zero = VaultSettings::from_json(Some(&json!({"clipboardClearSeconds": 0})));
         assert_eq!(zero.clipboard_clear_seconds, 20);
+    }
+
+    #[test]
+    fn fractional_timers_fall_back_not_truncate_to_never() {
+        for value in [json!(0.5), json!("0.5"), json!(2.5)] {
+            let s = VaultSettings::from_json(Some(&json!({"autoLockMinutes": value})));
+            assert_eq!(s.auto_lock_minutes, 5);
+        }
+        let explicit = VaultSettings::from_json(Some(&json!({"autoLockMinutes": 0.0})));
+        assert_eq!(explicit.auto_lock_minutes, 0);
     }
 }

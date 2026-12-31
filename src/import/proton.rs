@@ -54,23 +54,22 @@ pub fn import(raw: &str) -> Imported {
     if data.get("encrypted") == Some(&Value::Bool(true)) {
         return Err("That Proton Pass export is locked with PGP, which AetherVault can't open. In Proton Pass, export again without encryption (plain JSON) and import that file.".into());
     }
-    let mut items: Vec<(Value, Option<String>)> = data
+    // Borrowed, not cloned: cloning the vault name (and item)
+    // per item let a 1 MB name x 200k null items request
+    // gigabytes from a size-compliant file.
+    let mut items: Vec<(&Value, Option<&str>)> = data
         .get("items")
         .and_then(Value::as_array)
-        .map(|list| list.iter().cloned().map(|item| (item, None)).collect())
+        .map(|list| list.iter().map(|item| (item, None)).collect())
         .unwrap_or_default();
     if let Some(vaults) = data.get("vaults").and_then(Value::as_object) {
         for v in vaults.values() {
-            let vault_name = {
-                let name = s(v.get("name"));
-                if has_no_visible_characters(&name) {
-                    None
-                } else {
-                    Some(name)
-                }
-            };
+            let vault_name = v
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !has_no_visible_characters(name));
             if let Some(list) = v.get("items").and_then(Value::as_array) {
-                items.extend(list.iter().cloned().map(|item| (item, vault_name.clone())));
+                items.extend(list.iter().map(|item| (item, vault_name)));
             }
         }
     }
@@ -83,6 +82,7 @@ pub fn import(raw: &str) -> Imported {
     let mut warnings = Vec::new();
     let empty = Value::Object(Default::default());
     for (item, vault_name) in &items {
+        let item = *item;
         if !item.is_object() {
             skipped.push("Skipped one item that couldn't be read.".to_string());
             continue;
@@ -98,6 +98,9 @@ pub fn import(raw: &str) -> Imported {
                 t
             }
         };
+        // Bounded copy for warnings: repeating a huge title
+        // in thousands of warnings was quadratic allocation.
+        let warn_title: String = title.chars().take(128).collect();
         let note = s(meta.and_then(|m| m.get("note")));
         let note = if has_no_visible_characters(&note) {
             String::new()
@@ -183,7 +186,7 @@ pub fn import(raw: &str) -> Imported {
         e.created_at = created;
         e.updated_at = updated;
         if let Some(name) = vault_name {
-            e.tags = vec![name.clone()];
+            e.tags = vec![(*name).to_string()];
         }
         // Content fields the item's own branch does not consume
         // are preserved, never dropped for being "known": a
@@ -232,7 +235,10 @@ pub fn import(raw: &str) -> Imported {
             };
             for (key, value) in content {
                 if key == "passkeys" {
-                    if value.as_array().is_some_and(|list| !list.is_empty()) {
+                    // Any non-empty shape is reported, not just
+                    // a nonempty array: a malformed passkeys
+                    // object was silently discarded.
+                    if !value.as_array().is_some_and(|list| list.is_empty()) {
                         // The item itself imports: a warning, not a skipped/failed item.
                         warnings.push(format!("\"{title}\" — its passkey could not be imported."));
                     }
@@ -345,7 +351,10 @@ pub fn import(raw: &str) -> Imported {
                 // Extra TOTP fields beyond the chosen secret are
                 // kept hidden, not dropped.
                 for f in hidden_totp {
-                    if f.value != chosen_totp {
+                    // Compare normalized: an otpauth URI and
+                    // its bare secret are the same secret.
+                    let normalized = normalize_totp(&f.value);
+                    if normalized.is_empty() || normalized != chosen_totp {
                         fields.push(f);
                     }
                 }
@@ -422,11 +431,22 @@ pub fn import(raw: &str) -> Imported {
                     None => "undefined".to_string(),
                     Some(v) => crate::model::json::js_str(Some(v)),
                 };
-                skipped.push(format!("\"{title}\" — unsupported Proton item type {ty}."));
+                skipped.push(format!(
+                    "\"{warn_title}\" — unsupported Proton item type {ty}."
+                ));
                 continue;
             }
         }
         entries.push(e);
+    }
+    // Bound report size: thousands of attacker-shaped
+    // warnings/skips must not become the payload.
+    for list in [&mut skipped, &mut warnings] {
+        if list.len() > 1_000 {
+            let omitted = list.len() - 1_000;
+            list.truncate(1_000);
+            list.push(format!("…and {omitted} more like these."));
+        }
     }
     Ok(ImportResult {
         entries,

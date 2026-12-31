@@ -544,6 +544,9 @@ fn import_json(data: &Value) -> Imported {
             ));
         }
         let mut history = history;
+        // Keep the NEWEST 15 as the warning promises, whatever
+        // order the export used.
+        history.sort_by_key(|a| std::cmp::Reverse(a.changed_at));
         history.truncate(15);
         let entries_before = entries.len();
         let ty = type_num(item.get("type"));
@@ -734,14 +737,17 @@ fn split_uri_cell(cell: &str) -> Vec<String> {
         let mut split_at = None;
         for (i, _) in rest.match_indices(',') {
             let next = rest[i + 1..].trim_start();
-            let scheme_end = next.find("://");
-            let starts_uri = next.to_lowercase().starts_with("www.")
-                || scheme_end.is_some_and(|e| {
-                    e > 0
-                        && next[..e]
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-                });
+            // Bounded checks only: scanning/lowercasing the
+            // whole suffix at every comma was quadratic on a
+            // large cell with no "://" in it.
+            let scheme_len = next
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+                .count();
+            let starts_uri = next
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("www."))
+                || (scheme_len > 0 && next[scheme_len..].starts_with("://"));
             if starts_uri {
                 split_at = Some(i);
                 break;
@@ -1162,6 +1168,46 @@ fn import_csv(raw: &str) -> Imported {
                     passport
                 };
             }
+            // Cross-category values with no slot left: both
+            // passport AND SSN (id_number holds one), identity
+            // extras on a non-identity row, a partial card
+            // expiry, and the card brand outside the card
+            // branch. Consumed columns must not just vanish.
+            {
+                let mut preserve = |label: &str, value: String, hidden: bool| {
+                    if !value.is_empty()
+                        && !e
+                            .custom_fields
+                            .iter()
+                            .any(|f| f.label == label && f.value == value)
+                    {
+                        e.custom_fields.push(field(label, value, hidden));
+                    }
+                };
+                let (passport, ssn) = (g("identity_passportnumber"), g("identity_ssn"));
+                if !passport.is_empty() && !ssn.is_empty() && e.id_number == passport {
+                    preserve("SSN", ssn, true);
+                }
+                if ty != "identity" {
+                    for (label, col, hidden) in [
+                        ("Title", "identity_title", false),
+                        ("Company", "identity_company", false),
+                        ("License Number", "identity_licensenumber", true),
+                        ("Address 2", "identity_address2", false),
+                        ("Address 3", "identity_address3", false),
+                        ("Country", "identity_country", false),
+                    ] {
+                        preserve(label, g(col), hidden);
+                    }
+                }
+                if ty != "card" {
+                    preserve("Brand", g("card_brand"), false);
+                    let (m, y) = (g("card_expmonth"), g("card_expyear"));
+                    for f in partial_expiry_fields(&m, &y) {
+                        preserve(&f.label.clone(), f.value.clone(), f.hidden);
+                    }
+                }
+            }
             if own_export {
                 // Extension columns from our own export: the
                 // entry data Bitwarden's layout has no column
@@ -1215,6 +1261,7 @@ fn import_csv(raw: &str) -> Imported {
                                 history.len() - 15,
                                 if history.len() - 15 == 1 { "" } else { "s" },
                             ));
+                            history.sort_by_key(|a| std::cmp::Reverse(a.changed_at));
                             history.truncate(15);
                         }
                         e.password_history = history;

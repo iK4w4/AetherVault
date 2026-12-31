@@ -408,10 +408,14 @@ impl Service {
     /// a fresh session for a stale save's failure would block
     /// its backups for no reason.
     fn mark_save_failed(&self, epoch_at_start: u64) {
+        // Guard first, then epoch: checking epoch before taking
+        // the guard let a lock+unlock slip in between and mark
+        // the fresh session for a stale save.
+        let mut guard = self.guard();
         if self.epoch.load(Ordering::SeqCst) != epoch_at_start {
             return;
         }
-        if let Some(session) = self.guard().as_mut() {
+        if let Some(session) = guard.as_mut() {
             session.save_failed = true;
         }
     }
@@ -462,6 +466,8 @@ impl Service {
             overflow: false,
         };
         if serde_json::to_writer(&mut writer, payload).is_err() {
+            // Partial plaintext must not drop un-wiped.
+            zeroize::Zeroize::zeroize(&mut writer.buf);
             self.mark_save_failed(epoch_at_start);
             return Err(if writer.overflow {
                 "Your vault has grown too large to save. Remove some entries and try again."
@@ -473,12 +479,23 @@ impl Service {
         // serde_json writes valid UTF-8 by construction.
         let payload_str = match String::from_utf8(writer.buf) {
             Ok(text) => zeroize::Zeroizing::new(text),
-            Err(_) => {
+            Err(e) => {
+                let mut buf = e.into_bytes();
+                zeroize::Zeroize::zeroize(&mut buf);
                 self.mark_save_failed(epoch_at_start);
                 return Err("Those changes couldn't be saved. Try again.".to_string());
             }
         };
         let mut guard = self.guard();
+        // Epoch recheck under the guard: a lock/erase + fresh
+        // unlock during serialization must not receive this
+        // stale payload into the new session.
+        if self.epoch.load(Ordering::SeqCst) != epoch_at_start {
+            return Err(
+                "Those changes couldn't be saved because the vault was locked or replaced. Unlock it and try again."
+                    .to_string(),
+            );
+        }
         let Some(session) = guard.as_mut() else {
             return Err("Vault is locked.".to_string());
         };
@@ -509,6 +526,11 @@ impl Service {
         }
         self.epoch.fetch_add(1, Ordering::SeqCst);
         *guard = None;
+        drop(guard);
+        // Auto-lock sweeps the tracked clipboard secret exactly
+        // like lock(): leaving it would keep a copied password
+        // available after the vault locked.
+        clipboard::clear_tracked_secret();
         true
     }
 
@@ -576,8 +598,7 @@ impl Service {
             .store
             .import_backup_throttled(backup_json, password)
             .map_err(|e| plain_error(&e))?;
-        let payload_str = Zeroizing::new(payload_str);
-        serde_json::from_str(&payload_str).map_err(|_| {
+        serde_json::from_str(payload_str.as_str()).map_err(|_| {
             "That backup opened, but what is inside is damaged, so it can't be restored."
                 .to_string()
         })
@@ -809,12 +830,18 @@ impl Service {
         crate::autolock::set_minutes(minutes.min(1440));
     }
 
-    pub fn decrypt_bitwarden_export(&self, json_text: &str, password: &str) -> Outcome<String> {
+    pub fn decrypt_bitwarden_export(
+        &self,
+        json_text: &str,
+        password: &str,
+    ) -> Outcome<Zeroizing<String>> {
         if json_text.len() > MAX_BW_EXPORT_BYTES {
             return Err("That export file is too large to open.".to_string());
         }
         // Throttled like backup import: same guessing
         // surface, same lockout bucket.
+        // Keep the Zeroizing guard across the UI boundary:
+        // taking the String out of it dropped the wipe.
         self.store
             .decrypt_bitwarden_export_throttled(json_text, password)
             .map_err(|e| plain_error(&e))
