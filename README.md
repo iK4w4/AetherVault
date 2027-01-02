@@ -40,11 +40,14 @@
 Get `AetherVault.exe` from the
 [latest release](https://github.com/iK4w4/AetherVault/releases/latest)
 and run it. One file, no installer, no admin rights.
-A WinGet package (`iK4w4.AetherVault`) has been submitted and is
-still awaiting approval, so `winget install` does not work yet;
-once it is approved, a WinGet copy will keep its vault in
-`%LOCALAPPDATA%\AetherVault` and update with
-`winget upgrade --id iK4w4.AetherVault --exact`. It draws
+Or install it with WinGet:
+
+```powershell
+winget install --id iK4w4.AetherVault --exact
+```
+
+A WinGet copy keeps its vault in `%LOCALAPPDATA%\AetherVault` and
+updates with `winget upgrade --id iK4w4.AetherVault --exact`. It draws
 with OpenGL, so it needs a normal Windows 10/11 graphics driver;
 a virtual machine on the Microsoft Basic Display Adapter may not
 be able to open it.
